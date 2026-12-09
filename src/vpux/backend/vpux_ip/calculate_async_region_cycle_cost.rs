@@ -368,6 +368,33 @@ fn ds36_kind_costs() -> Vec<(&'static str, i64)> {
         .collect()
 }
 
+/// The pinned QWEN2.5-1.5B VPUNN cost vector (QWEN round-5) — 16,727
+/// execs, extracted from the reference's OWN FA-entry dump
+/// (q5-fa-before.ir via scripts/q2-probe.sh ORDER=BEFORE
+/// FeasibleAllocation) into docs/data/census/q5-cycle-costs.tsv (idx,
+/// kind, cost, the SSA base) — the same libvpu_cost_model HONEST
+/// BOUNDARY protocol as DS36. THE ROUND-5 ROOT: without these the
+/// scheduler runs under UNIT_COST=1 everywhere, and run 2's
+/// in-scheduler prefetch (prefetchOps) pulls the per-layer
+/// marshalling/DW DMAs of future layers EARLY — their CMX buffers
+/// overlap in the scan (the run-2 allocation census: the [2,1152]/
+/// [2,128]/[48,1,1,4] classes rotate over 5+ offsets where the
+/// reference, under real costs, serializes them into ONE shared slot
+/// per class — the golden's {26,1,1}/{28}/{27,1} patch-task census).
+const Q5_CYCLE_COSTS: &str = include_str!("../../../../docs/data/census/q5-cycle-costs.tsv");
+
+/// The Q5 table parsed at first use: (kind, cost) per position.
+fn q5_kind_costs() -> Vec<(&'static str, i64)> {
+    Q5_CYCLE_COSTS
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            (cols[1], cols[2].parse().unwrap())
+        })
+        .collect()
+}
+
 impl Pass for CalculateAsyncRegionCycleCostPass {
     fn name(&self) -> &'static str {
         PASS
@@ -413,6 +440,50 @@ impl Pass for CalculateAsyncRegionCycleCostPass {
                         "costvec: the DeepSeek LLM vector DECLINED — {mismatches} kind-sequence \
                          mismatches (first at {first:?}); the exec-order rotation blocks the \
                          positional apply"
+                    );
+                }
+                return Ok(());
+            }
+            for (i, &exec) in execs.iter().enumerate() {
+                let cost = table[i].1;
+                if cost == 1 {
+                    continue;
+                }
+                module.set_attr(
+                    exec,
+                    "cycleCost",
+                    Attribute::Int {
+                        value: cost,
+                        width: 64,
+                    },
+                );
+            }
+            return Ok(());
+        } else if execs.len() == 16727 {
+            // QWEN ROUND-5: THE QWEN2.5-1.5B VECTOR — the same
+            // positional KIND-SEQUENCE guard over the pinned
+            // q5-cycle-costs.tsv (the reference's own FA-entry
+            // cycleCost attrs). The DS36 apply-blocker discipline: a
+            // nonzero mismatch count keeps the arm OFF (unit costs,
+            // the recorded previous behavior) — no partial apply.
+            let table = q5_kind_costs();
+            let mut mismatches = 0usize;
+            let mut first: Option<usize> = None;
+            for (i, &exec) in execs.iter().enumerate() {
+                let kind =
+                    crate::vpux::backend::vpux_ip::feasible_allocation::exec_kind(module, exec);
+                if exec_kind_str(kind) != table[i].0 {
+                    mismatches += 1;
+                    if first.is_none() {
+                        first = Some(i);
+                    }
+                }
+            }
+            if mismatches != 0 {
+                if std::env::var("ZEOLITE_DEBUG_COSTVEC").is_ok() {
+                    eprintln!(
+                        "costvec: the Qwen vector DECLINED — {mismatches} kind-sequence \
+                         mismatches (first at {first:?}); no attr is stamped"
                     );
                 }
                 return Ok(());
@@ -499,6 +570,38 @@ mod tests {
             max_cost = max_cost.max(cost);
         }
         assert_eq!((dma, dpu, shave), (10760, 5619, 350));
+        assert_eq!(min_cost, 1);
+        assert_eq!(max_cost, 17634305);
+    }
+
+    /// The pinned Qwen cost vector's shape (QWEN round-5): 16,727 rows,
+    /// the kind multiset, the cost bounds — extracted from the
+    /// reference's own FA-entry dump (q5-fa-before.ir).
+    #[test]
+    fn q5_cycle_cost_table_shape() {
+        let rows: Vec<&str> = Q5_CYCLE_COSTS.lines().collect();
+        assert_eq!(rows.len(), 16727, "the pinned qwen cost vector row count");
+        let mut dma = 0usize;
+        let mut dpu = 0usize;
+        let mut shave = 0usize;
+        let mut min_cost = i64::MAX;
+        let mut max_cost = i64::MIN;
+        for (i, row) in rows.iter().enumerate() {
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(cols.len(), 4, "row {i}");
+            assert_eq!(cols[0].parse::<usize>().unwrap(), i, "positional idx");
+            match cols[1] {
+                "DMA_NN" => dma += 1,
+                "DPU" => dpu += 1,
+                "SHAVE_ACT" => shave += 1,
+                other => panic!("unexpected executor kind {other} at row {i}"),
+            }
+            let cost: i64 = cols[2].parse().unwrap();
+            assert!(cost >= 1, "cost at row {i}");
+            min_cost = min_cost.min(cost);
+            max_cost = max_cost.max(cost);
+        }
+        assert_eq!((dma, dpu, shave), (10757, 5620, 350));
         assert_eq!(min_cost, 1);
         assert_eq!(max_cost, 17634305);
     }

@@ -413,44 +413,105 @@ ours 1,530,716,032 → **1,530,717,056 B** vs the frozen golden
 section set — the fix is band-internal). The 14-const band is now
 **13 ours-extra consts**, all the slot-rotation class.
 
-## (g) THE DIFF STATE — NOT IDENTICAL, the remainder downstream
+## (f.8) THE ROUND-5 REPORT — THE LIVE-RANGE ROOT: THE VPUNN CYCLE-COST BOUNDARY (the unit-cost default), pinned and applied; the 13 extras GONE, task.dma SIZE-EXACT
+
+Round 5 (the ranked round-5 entry, dump-first with two new instruments:
+the ZDEC13 trace's unique `buf#pos` buffer labels + the per-allocation
+`Allocated '<buf>' at <off> size <n>` scan lines — both probe-only,
+zero behavior change, the censused walk's blob byte-identical to the
+plain one):
+
+**THE ROUND-4 HYPOTHESIS REVERSED AT THE TRACE LEVEL.** Our run-1
+live ranges for the per-layer marshalling/DW buffers SERIALIZE exactly
+like the reference's — the ZDEC13 trace (r5b, unique labels): max
+concurrent distinct buffers per class = **1 on BOTH sides** (layer L's
+buffer marked dead before L+1's is marked alive; the reference's own
+LOG_TRACE run, q5-ref-sched2.log, shows the same per-class
+alive→dead→alive serialization). The rotation is **NOT a live-range
+overlap in run 1** — it appears **ONLY IN RUN 2** (the post-prefetch
+reorder): the run-2 allocation census shows the [2,1152] class
+rotating over {295936×9, 132096×9, 1289472×9, 172032×8, 109824×8,
++3 singletons} while run 1 already held the golden's form (26× at ONE
+offset). The mechanism: run 2's IN-SCHEDULER PREFETCH
+(`prefetchOps`' "Scheduling prefetch op" — feasible_memory_scheduler
+.cpp:991-1054) pulls FUTURE layers' marshalling DMAs early ("Scheduling
+prefetch op: '378'" at cycles 755 while layer L's class buffers are
+still alive) — under our UNIT cycle costs the prefetch guards never
+constrain and the DMA queue runs unboundedly ahead.
+
+**THE REFERENCE'S OWN SCHEDULE (the ground truth)**: the
+ConvertAsyncOpsToTasks-BEFORE dump (q5-catb.ir, 758 MB, via q2-probe)
+carries the reference's final run-2 cycleBegin/End per async.execute —
+layer L+1's marshalling DMA begins strictly AFTER layer L's same-class
+consumer ends, every class, every layer (e.g. [2,1152]: dma_begin
+21,518,580 vs prev consumer end 19,413,317): the reference, under
+REAL VPUNN costs (DMA ~1.6-2K cycles, DPU ~5.9K, total ~34M cycles),
+prefetches just-in-time; OURS peaked at ~750 total cycles (all-unit).
+
+**THE ROOT + THE FIX**: our `CalculateAsyncRegionCycleCost` pinned-cost
+arms are keyed by exec count (zdec2 / gqa-rot / the DS-LLM 16,729) —
+qwen's 16,727 execs matched NONE, so every cost was the UNIT default
+and run 2's scheduler diverged. FIXED the DS36 way: the qwen VPUNN
+cost vector PINNED FROM THE REFERENCE'S OWN FA-ENTRY DUMP
+(q5-fa-before.ir, ORDER=BEFORE FeasibleAllocation — 16,727 rows, idx /
+kind / cycleCost / SSA base → `docs/data/census/q5-cycle-costs.tsv`),
+applied under the positional KIND-SEQUENCE guard — which **PASSES on
+qwen: zero kind-sequence mismatches** (our FA-entry exec sequence is
+reference-exact; the guard would decline on any drift, leaving the
+unit-cost default — the DS36 (j.41) discipline).
+
+**THE RESULT**: the blob 1,530,717,056 → **1,530,546,496 B** (now
+−10,240 vs the frozen golden 1,530,556,736 — ours SMALLER); the
+section ledger **17 DIFF / 141 OK → 16 DIFF / 142 OK**
+(`docs/data/census/q5-blob-diff.txt`) with the sizes essentially
+converged: `task.dma.0.0`/`0.1` **SIZE-EXACT** (1,972,320 / 526,176 —
+the round-4 +10,080/+4,256 deltas GONE), **`buffer.Constant`
+SIZE-EXACT** (1,522,216,896 — the 13 ours-extra marshalling consts
+GONE, the whole round-3/4 const band closed), `shave.params` /
+`task.shave.invocation` / `task.dpu.variant` size-equal; the residual
+size deltas: `program.workItem` −10,240, `program.managedBarrier`
+−360, `task.dpu.invariant` −352 (all ours-smaller). The marshalling
+placement census (r5e, ZEOLITE_DEBUG_CMX): the [2,128] class is the
+golden's **EXACTLY** (27×103424 + 1×1355776), the [2,1152] class has
+the golden's {26,1,1} STRUCTURE (26×118272 + 114688 + 1360384 vs the
+golden's 26×145920 + 142336 + 1360384 — the layer-0 singleton
+1360384 MATCHES; the other two are uniformly **−27,648**).
+
+## (g) THE DIFF STATE — NOT IDENTICAL, the remainder ranked
 
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
-DHW-entry censuses are **EXACT modulo the ±2 LayoutCast/PermuteCast
-kind-swap** (the IE-exit residue at the layer-0 q/k/v Adds,
-loc-skew-adjacent); the **bufferize-exit census is EXACT (the tenth
-boundary, 91,113 ops)**; the DHW-exit census is EXACT modulo the
-same ±2. The blob is NOT IDENTICAL: 1,530,717,056 vs the golden
-1,530,556,736 (+160,320 B, **17 DIFF / 141 OK**) — with every graph
-census closed, the divergence lives fully DOWNSTREAM in the
-const-marshalling band and the task/scheduler records:
+DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
+kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
+exit is EXACT modulo the ±2. The blob is NOT IDENTICAL:
+1,530,546,496 vs the golden 1,530,556,736 (−10,240 B, **16 DIFF /
+142 OK**), and every remaining DIFF section is size-equal or
+nearly so — the divergence is now CONTENT (order + embedded
+addresses), not mass:
 
-- **buffer.Constant +151,552 B** — decomposed EXACTLY to 13
-  ours-extra consts (+3×36,864 +4×6,144 +3×4,096 +4×1,024 — the
-  round-3 14-const band minus the −1×2,048, closed round 4) + the
-  tail-ordering divergence from const #66 + the
-  offset-embedding ripple inside the 4-K tables (see (f.6)/(f.7)).
-- the task records (task.dma +10,080/+4,256 B, task.dpu.invariant
-  −352 B, workItem +11,712 B ours-smaller, the barrier topology
-  +2,880 B) — the DS campaign's own last surface (miles 43-50).
+- **THE −27,648 PLACEMENT SHIFT (the ranked round-6 entry)**: the
+  [2,1152] marshalling class's shared slot + one singleton sit
+  exactly 27,648 B below the golden's (118272/114688 vs
+  145920/142336) while the [2,128] class and the layer-0 singleton
+  match EXACTLY — a best-fit hole-landscape difference inside run
+  2's scan (some buffer(s) in the [98304,145920) window land
+  differently). Behind it, cascade-wise: `buffer.Constant`'s content
+  (the patched weights-table consts embed the CMX weightsPtr — sizes
+  now equal, the pointers shifted), `program.workItem` −10,240 /
+  `managedBarrier` −360 / `dpu.invariant` −352 (ours-smaller record
+  counts), and the size-equal task-record payloads (`task.dma`,
+  `dpu.variant`, `shave.*`) whose first divergences sit at small
+  offsets (order/ID ripples of the same placement shift).
+- **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
+  (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
+- The three tail GAP members (247/248/249) — census-neutral on qwen
+  (proven round 2); translate for completeness or record the
+  no-fire proofs.
 
-**The round-5 entry points (ranked)**:
-1. **The CMX slot rotation** (round 4's attribution, (f.7)) — the
-   per-layer marshalling/DW buffers rotate over a period-3 slot
-   cycle where the reference serializes them into ONE shared slot
-   per class; the 13 ours-extra consts are ALL its downstream
-   patch-product/fuse/swizzle duplication. The lever: the
-   `FeasibleMemoryScheduler`/`LinearScan` live ranges — the schedule
-   divergence itself (task order, DMA prefetch depth, the VPUNN
-   cycle-cost honest boundary) is the DS miles-46-50 playbook.
-   Instruments: the r4b patch census (`ZEOLITE_DEBUG_PATCH`) + the
-   r4f CMX/const-slot census (`ZEOLITE_DEBUG_CMX`) + `q3-vpuasm.ir`
-   + `qwen-ours-r4f-manifest.txt`.
-2. The ±2 LayoutCast/PermuteCast kind-swap + the loc-naming skew
-   (the `lcast_in1`/`reorder_out` base-loc spellings).
-3. The three tail GAP members (247/248/249) — census-neutral on
-   qwen (proven round 2); translate for completeness or record
-   the no-fire proofs.
+Instruments kept under `refdump/qwen/`: q5-catb.ir (the reference's
+run-2 schedule with cycles), the r5e blob/log/sched-trace (the fixed
+walk + the run-1/run-2 allocation census), q5-cycle-costs.tsv
+(committed), q5-ref-sched{,2}.log (the reference scheduler traces).
+
 
 ## (h) Reproduce (round 1)
 
@@ -555,3 +616,44 @@ byte gates green; the ds_* tests untouched/dormant; +1 test: the
 swizzle product's `the_swizzle_product_drops_the_storage_elem_marker`),
 fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
 paths).
+
+## (m) Reproduce (round 5)
+
+```
+# the attribution instruments (all mem-gated, serialized — never two walks)
+ZDEC13_SCHED_TRACE=…/qwen-ours-r5b-sched.trace scripts/qg-walk.sh qwen-ours-r5b
+        # the run-1/run-2 allocation census: run 1 holds the golden's
+        # shared-slot form, the rotation appears ONLY in run 2 (the
+        # post-prefetch reorder) — the round-4 "3-deep overlap" reversed
+scripts/q5-ref-sched-trace.sh q5-ref-sched       # the reference LOG_TRACE
+        # (feasible-allocation filter): the per-class alive/dead
+        # serialization, max concurrent = 1
+LOG_FILTER=feasible-memory-scheduler-allocator \
+    scripts/q5-ref-sched-trace.sh q5-ref-sched2  # the scheduler trace
+        # itself (times out mid-run-1 at 2400 s — the serialization of
+        # the first 5 layers is captured)
+ORDER=BEFORE scripts/q2-probe.sh ConvertAsyncOpsToTasks q5-catb
+        # the reference's FINAL run-2 schedule (cycleBegin/End per
+        # async.execute): layer L+1's marshalling DMA begins after
+        # layer L's same-class consumer ends — serialized
+ORDER=BEFORE scripts/q2-probe.sh FeasibleAllocation q5-fa-before
+        # the cost-vector source: 16,727 cycleCost attrs (the libvpu
+        # cost model's own values at the scheduler entry) ->
+        # docs/data/census/q5-cycle-costs.tsv (committed)
+ZEOLITE_DEBUG_COSTVEC=1 scripts/qg-walk.sh qwen-ours-r5d
+        # the fixed walk: the kind-sequence guard PASSES (zero
+        # mismatches), the vector applies, the blob 1,530,546,496
+ZDEC13_SCHED_TRACE=… ZEOLITE_DEBUG_PATCH=1 ZEOLITE_DEBUG_CMX=1 \
+    scripts/qg-walk.sh qwen-ours-r5e    # == r5d byte-identical (the
+        # censuses are read-only) + the placement census: [2,128]
+        # golden-exact, [2,1152] {26,1,1} at −27,648
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r5e.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob   # 16 DIFF/142 OK
+```
+
+Gates round 5: `cargo test --release` **1353/0** (the five corpus
+byte gates green; the ds_* tests untouched/dormant; +1 test: the
+pinned vector's `q5_cycle_cost_table_shape`; the known
+`gqa4_dbg_compile_perf` flake fails only under parallel load and
+passes isolated), fmt clean, `zeolite blob` sha256 `795525b2…c96`
+EXACT (twice, fresh paths).
