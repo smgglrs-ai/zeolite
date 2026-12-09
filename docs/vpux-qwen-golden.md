@@ -263,33 +263,131 @@ remaining graph divergence, not a packing/alignment/marshalling-form
 bug. The per-const attribution instrument (the ds34 vpuasm-probe +
 manifest port) is the round-3 tool.
 
+## (f.6) THE ROUND-3 REPORT — ALL FIVE BOUNDARY CENSUSES LIVE; THE TENTH BOUNDARY EXACT; THE −3 VPU.Copy ROOT CLOSED
+
+Round 3 (the round-3 entry #1, the boundary censuses): the five
+reference boundary dumps captured under `refdump/qwen/` via
+`scripts/q2-probe.sh` (one mem-gated compile each) and censused into
+the previously-empty stubs `refdump/qwen/census/*.txt`:
+
+| boundary | reference dump point | ours vs ref |
+|---|---|---|
+| NCE exit | AFTER ConvertIEToVPUNCE (`q3-nce-after.ir`, deleted after census) | **15,881 = 15,881, 2 type diffs** (the ±2 residue only) |
+| SHAVE exit | AFTER ConvertLayers2VPU | **15,881 = 15,881, 2 type diffs** |
+| DHW entry | BEFORE ConcatRepeatingBlocksOutlining | **15,743 = 15,743, 2 type diffs** |
+| DHW exit | AFTER OutlineEntireMainContent (`q3-dhw-exit.ir`, kept) | 41,886 vs **41,889**: **−3 VPU.Copy** + the ±2 |
+| bufferize exit | AFTER OneShotBufferizeVPU2VPUIP | the −3 ripple (−3 VPUIP.Copy, −3 memref.alloc) |
+
+Two instrument findings on the way (recorded, they change how the
+stubs must be built):
+
+1. **The bufferize dump's print forms**: the qwen reference dump
+   prints the census-relevant population in forms the DS census regex
+   misses — bare `DPUTask {` region ops (5,693), `VPUIP.SW.Kernel.run`
+   in TWO forms (prefixed call `run(...)` ×208 + bare region
+   `run {attrs...}` ×143), and `VPURT.SW.Runtime` (our census's
+   `VPURT.SWRunTime`). `scripts/q3-ref-census.py` (NEW) applies the
+   DS OP_RE plus those three mappings; with it every bufferize type
+   row matched ours except the −3 ripple.
+2. **The (name,loc) multiset census is loc-skew-noisy at the DHW
+   exit** (the recorded lcast/reorder naming-skew class): the
+   attribution instrument is the op-TYPE-SEQUENCE alignment
+   (`scripts/q3-seq-diff.py`, NEW — our walk# order vs the ref dump's
+   4-indent op lines, difflib opcodes). It pinned the −3 to THREE
+   true Copy insertions at the model-root mask Equal + one
+   count-neutral ±62-Copy tail block-ordering difference + a
+   count-neutral per-layer Slice-position skew.
+
+**THE −3 ROOT** (dump-first, probe-pinned): the three Copies are
+inserted by **`AdjustMemorySpaceForSHVOps`** — probe
+`q3-amssho-{before,after}`: before, the Equal consumes the
+Add-chain value and `Constant_66180` directly; after, it consumes
+two operand copies + produces one result copy. The owner: our
+`SOFTWARE_LAYER_OPS` attach list (the corpus-scoped subset of
+dialect/VPUIP/IR/ops.cpp:795-905) **lacked `Equal`** — the reference
+attaches `VPU::EqualOp` at **ops.cpp:898**, and the qwen2 mask idiom
+(`aten::eq`) is the first corpus carrier. FIXED 1:1 (the `"Equal"`
+arm + the `equal_io_moves_into_cmx` unit test). With the fix the
+walk's member 78 inserts +903 (was +900); **the DHW-exit census is
+41,889 = 41,889 (2 type diffs = the ±2 residue only) and the
+BUFFERIZE-EXIT CENSUS GATE PASSES — the TENTH BOUNDARY EXACT
+(91,113 ops)**, every type row closed.
+
+**THE CONST BAND RE-MEASURED** (the round-3 entry #2): the
+`ds33-const-band` decomposition on the r3b pair — the common prefix
+is no longer 515 B (the round-2 pair) but **467,229,313 B** (~30.7%
+of the 1.52-GB section, everything before IDENTICAL): round 2's
+members already closed the early-pool divergence; the remaining band
+is ONE late insertion class at the post-weights population. The
+`ds34` per-const attribution (the reference VPUASM dump
+`q3-vpuasm.ir` — AFTER convert-VPUMI40XX-to-VPUASM, 5,200 consts,
+layout model calibrated EXACT to the golden section size — + our
+`ZEOLITE_CONST_MANIFEST` sidecar, 5,214 consts) decomposes the
++150,528 B **EXACTLY** to 14 ours-extra consts:
+
+| size | count | bytes |
+|---|---|---|
+| 36,864 | +3 | 110,592 |
+| 6,144 | +4 | 24,576 |
+| 4,096 | +3 | 12,288 |
+| 1,024 | +5 | 5,120 |
+| 2,048 | −1 | −2,048 |
+| | | **+150,528** |
+
+plus a TAIL-ORDERING divergence from const #66 on (golden
+[4K×3, 36K×3, small…] vs ours [4K×3, 4K×3, 36K×6, 1K-8bit…]) and a
+first content divergence INSIDE const #63 (a 4,096-B 32-bit table at
+the section's 467,229,312 — the offset-embedding class: tables whose
+bytes carry downstream const offsets shift with the insertion).
+NOTE: the content-hash matching (`ds34-const-attribute.py`) is
+defeated by the embedded offsets (only 78 content matches) — the
+sequence/multiset decomposition above is the working instrument.
+
+**THE LEDGER, before/after** (`docs/data/census/q3-blob-diff.txt`):
+ours 1,530,680,288 → **1,530,716,032 B** vs the frozen golden
+1,530,556,736 B — the byte gap +123,552 → **+159,296 B** (the fix's
+own task mass: the 3 new DMA tasks + barriers + invocation records,
+expected — the reference graph carries them too); the section ledger
+**17 DIFF / 141 OK** (same section set as r2b: task.shave.range +
+shave.params stayed closed; the band moved entirely into
+buffer.Constant +150,528, the task records, and the barrier
+topology).
+
 ## (g) THE DIFF STATE — NOT IDENTICAL, the remainder downstream
 
-The IE-exit census is **EXACT (12,433 = 12,433, every type row)**;
-the remaining census residue is a ±2 LayoutCast/PermuteCast kind-swap
-at the layer-0 q/k/v Adds (loc-skew-adjacent). The blob is NOT
-IDENTICAL: 1,530,680,288 vs the golden 1,530,556,736 (+123,552 B,
-**17 DIFF / 139 OK**) — with the graph census closed, the divergence
-lives fully DOWNSTREAM: the task-graph/scheduler surface (task.dma
-+10,304/+4,480 B, workItem −11,712 B, the barrier topology) and the
-const-marshalling band (buffer.Constant +114,624 B — the
-early-pool insertion class, see (f)).
+The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
+DHW-entry censuses are **EXACT modulo the ±2 LayoutCast/PermuteCast
+kind-swap** (the IE-exit residue at the layer-0 q/k/v Adds,
+loc-skew-adjacent); the **bufferize-exit census is EXACT (the tenth
+boundary, 91,113 ops)**; the DHW-exit census is EXACT modulo the
+same ±2. The blob is NOT IDENTICAL: 1,530,716,032 vs the golden
+1,530,556,736 (+159,296 B, **17 DIFF / 141 OK**) — with every graph
+census closed, the divergence lives fully DOWNSTREAM in the
+const-marshalling band and the task/scheduler records:
 
-**The round-3 entry points (ranked)**:
-1. **The NCE/SHAVE/DHW boundary censuses** — with the IE exit EXACT,
-   the next boundary dumps (the reference's own
-   ConvertIEToVPUNCE.AFTER + the SHAVE/DHW legs) localize where the
-   task mass diverges; the qwen census stubs
-   (`refdump/qwen/census/*.txt`) get filled here.
-2. **The per-const band instrument** — the ds34 vpuasm-probe +
-   const-manifest port to qwen (the +114,624-B insertion band's
-   per-const owners).
-3. **The scheduler-fidelity surface** (the DS miles-46-50 playbook,
-   fresh instances — task.dma/workItem/managedBarrier).
-4. The ±2 LayoutCast/PermuteCast kind-swap + the loc-naming skew
+- **buffer.Constant +150,528 B** — decomposed EXACTLY to 14
+  ours-extra consts (+3×36,864 +4×6,144 +3×4,096 +5×1,024 −1×2,048)
+  + the tail-ordering divergence from const #66 + the
+  offset-embedding ripple inside the 4-K tables (see (f.6)).
+- the task records (task.dma +10,080/+4,256 B, task.dpu.invariant
+  −352 B, workItem +11,712 B ours-smaller, the barrier topology
+  +2,880 B) — the DS campaign's own last surface (miles 43-50).
+
+**The round-4 entry points (ranked)**:
+1. **The 14-const band** — identify the 3 extra 36,864-B consts (the
+   weights-table class) + the 11 small ones and the #66-on ordering
+   divergence: our `elf_lowering_const_order` (the OperationFolder
+   hoist simulation) vs the reference's, at the post-weights
+   population. Instruments: `q3-vpuasm.ir` (kept),
+   `qwen-ours-r3c-manifest.txt`, the sequence-diff method of (f.6).
+2. **The scheduler-fidelity surface** (the DS miles-46-50 playbook) —
+   task.dma/workItem/managedBarrier, fresh instances; the
+   ±62-Copy tail block-ordering difference (count-neutral) found by
+   q3-seq-diff is the first member of this class.
+3. The ±2 LayoutCast/PermuteCast kind-swap + the loc-naming skew
    (the `lcast_in1`/`reorder_out` base-loc spellings).
-5. The three tail GAP members (247/248/249) — census-neutral on
-   qwen (proven this round); translate for completeness or record
+4. The three tail GAP members (247/248/249) — census-neutral on
+   qwen (proven round 2); translate for completeness or record
    the no-fire proofs.
 
 ## (h) Reproduce (round 1)
@@ -336,3 +434,35 @@ sha256 `795525b2…c96` EXACT (twice, fresh paths),
 had not been re-committed; the translated rows now include
 `IE.adapt-shapes-for-scale-shift` at member 97, `IE.convert-scatter`
 at member 125, and the five ConvertToEfficientOps fidelity members).
+
+## (j) Reproduce (round 3)
+
+```
+# the five reference boundary dumps -> the census stubs (all mem-gated)
+ORDER=AFTER  scripts/q2-probe.sh ConvertIEToVPUNCE        q3-nce-after
+ORDER=AFTER  scripts/q2-probe.sh ConvertLayers2VPU        q3-shave-after
+ORDER=BEFORE scripts/q2-probe.sh ConcatRepeatingBlocksOutlining q3-dhw-entry
+ORDER=AFTER  scripts/q2-probe.sh OutlineEntireMainContent q3-dhw-exit     # KEPT
+ORDER=AFTER  scripts/q2-probe.sh OneShotBufferizeVPU2VPUIP q3-bufferize-after
+python3 scripts/ds-ie-census.py  <nce/shave/dhw dumps>  # the plain-OP_RE stubs
+python3 scripts/q3-ref-census.py q3-bufferize-after.ir  # the form-aware stub
+# the -3 attribution (dump-first)
+ORDER=AFTER  scripts/q2-probe.sh AdjustMemorySpaceForSHVOps q3-amssho-after
+ORDER=BEFORE scripts/q2-probe.sh AdjustMemorySpaceForSHVOps q3-amssho-before
+python3 scripts/q3-seq-diff.py qwen-ours-r3-dhwexit.dump q3-dhw-exit.ir
+# the const band (the reference VPUASM table + our manifest sidecar)
+ORDER=AFTER  scripts/q2-probe.sh convert-VPUMI40XX-to-VPUASM q3-vpuasm    # KEPT
+ZEOLITE_CONST_MANIFEST=… scripts/qg-walk.sh qwen-ours-r3c    # blob == r3b
+python3 scripts/ds33-const-band.py qwen-ours-r3b.blob …/qwen-genai.blob
+python3 scripts/ds34-const-attribute.py q3-vpuasm.ir …/qwen-genai.blob \
+    qwen-ours-r3c.blob qwen-ours-r3c-manifest.txt            # sequence mode
+scripts/qg-walk.sh qwen-ours-r3b    # the DHW-exit census 41889=41889 + the
+                                    # BUFFERIZE-EXIT GATE PASS (tenth boundary)
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r3b.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob         # 17 DIFF/141 OK
+```
+
+Gates round 3: `cargo test --release` **1352/0** (the five corpus
+byte gates green; the ds_* tests untouched/dormant; +1 test: the
+Equal arm's `equal_io_moves_into_cmx`), fmt clean, `zeolite blob`
+sha256 `795525b2…c96` EXACT (twice, fresh paths).

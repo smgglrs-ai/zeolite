@@ -87,6 +87,15 @@ const SOFTWARE_LAYER_OPS: &[&str] = &[
     // the converted_to_f16 chains keep their DDR round trips.
     "Greater",
     "Select",
+    // QWEN ROUND-3 (the -3 VPU.Copy root): the reference's attach list
+    // carries VPU::EqualOp (ops.cpp:898) — the qwen2 mask idiom's
+    // aten::eq is the first corpus carrier. Without the arm member 78
+    // leaves the Equal's io DDR-rooted: the DHW-exit census reads
+    // VPU.Copy -3 (the two operand copies + the result copy the
+    // reference's AdjustMemorySpaceForSHVOps inserts at the model-root
+    // mask Equal — the q3-seq-diff attribution), rippling -3
+    // VPUIP.Copy / -3 memref.alloc into the bufferize exit.
+    "Equal",
     // MILE-26 (the LLM graph's member-78 firing): the attach list
     // members the DeepSeek graph carries — RMS (57), BitwiseAnd (2),
     // Sin/Cos/Tile/ReduceSum (1 each). Without them member 78 inserts
@@ -409,6 +418,14 @@ mod tests {
         NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::DDR)
     }
 
+    fn f32(shape: Vec<i64>, order: DimsOrder) -> NdType {
+        NdType::new(Shape(shape), order, ElemType::F32, MemoryKind::DDR)
+    }
+
+    fn i8(shape: Vec<i64>, order: DimsOrder) -> NdType {
+        NdType::new(Shape(shape), order, ElemType::I8, MemoryKind::DDR)
+    }
+
     fn build_func(ctx: &mut IrContext) -> crate::vpux::ir::BlockId {
         let mb = ctx.module_block();
         let mut b = OpBuilder::new(ctx);
@@ -483,6 +500,56 @@ mod tests {
         assert_eq!(
             ctx.value_type(ctx.op(ret).operands[0]).mem_kind,
             MemoryKind::DDR
+        );
+    }
+
+    /// QWEN ROUND-3: the Equal arm — the qwen2 mask idiom's aten::eq
+    /// is the first Equal carrier (ops.cpp:898). Without the arm the
+    /// Equal's io stays DDR-rooted (the -3 VPU.Copy root: two operand
+    /// copies + the result copy).
+    #[test]
+    fn equal_io_moves_into_cmx() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let equal = {
+            let a1 = ctx.add_block_arg(body, f32(vec![1, 1, 1, 64], DimsOrder::NHWC));
+            let cst_val = {
+                let mut b = OpBuilder::new(&mut ctx);
+                let c = b.create(
+                    N::new("const", "Declare"),
+                    vec![],
+                    vec![f32(vec![1, 1, 1, 1], DimsOrder::NHWC)],
+                    body,
+                );
+                b.ctx().op(c).results[0]
+            };
+            let mut b = OpBuilder::new(&mut ctx);
+            let eq = b.create(
+                N::new("VPU", "Equal"),
+                vec![a1, cst_val],
+                vec![i8(vec![1, 1, 1, 64], DimsOrder::NHWC)],
+                body,
+            );
+            let rv = b.ctx().op(eq).results[0];
+            b.create(N::new("func", "return"), vec![rv], vec![], body);
+            eq
+        };
+        AdjustMemorySpaceForSHVOpsPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let copies: Vec<OpId> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.op == "Copy")
+            .collect();
+        // 2 input copies (the activation + the const) + 1 output copy
+        assert_eq!(copies.len(), 3);
+        for &o in &ctx.op(equal).operands {
+            assert_eq!(ctx.value_type(o).mem_kind, MemoryKind::CMX_NN);
+        }
+        assert_eq!(
+            ctx.value_type(ctx.op(equal).results[0]).mem_kind,
+            MemoryKind::CMX_NN
         );
     }
 

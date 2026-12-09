@@ -3692,6 +3692,64 @@ fn main() {
                                 );
                             }
                         }
+                        // round-3 (qwen): ZEOLITE_DSIE_DHW_EXIT_DUMP=<path>
+                        // — the DHW-exit IR dump in the walk-end dump's
+                        // form (walk order, name, loc, result shapes,
+                        // per-operand producer name+shape, int-array
+                        // attrs) — the boundary-census attribution
+                        // surface (the -3 VPU.Copy class: diff the Copy
+                        // (name,loc) multisets vs the reference's own
+                        // OutlineEntireMainContent.AFTER dump).
+                        if let Ok(path) = std::env::var("ZEOLITE_DSIE_DHW_EXIT_DUMP") {
+                            use std::fmt::Write as _;
+                            let mut out = String::new();
+                            for (i, &op) in ctx.walk_block(ctx.module_block()).iter().enumerate() {
+                                let od = ctx.op(op);
+                                let shapes: Vec<String> = od
+                                    .results
+                                    .iter()
+                                    .map(|&r| {
+                                        format!(
+                                            "{:?} order={:?}",
+                                            ctx.value(r).ty.shape.raw(),
+                                            ctx.value(r).ty.order.to_permutation()
+                                        )
+                                    })
+                                    .collect();
+                                let _ = writeln!(
+                                    out,
+                                    "walk#{i:5} {} loc={} res=[{}]",
+                                    od.name,
+                                    od.loc.clone().unwrap_or_default(),
+                                    shapes.join(", ")
+                                );
+                                for (k, &v) in od.operands.iter().enumerate() {
+                                    let prod = ctx
+                                        .defining_op(v)
+                                        .map(|p| {
+                                            format!(
+                                                "{}@{}",
+                                                ctx.op(p).name.op,
+                                                ctx.op(p).loc.clone().unwrap_or_default()
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "arg".into());
+                                    let _ = writeln!(
+                                        out,
+                                        "    op{k}: <- {prod} {:?} order={:?}",
+                                        ctx.value(v).ty.shape.raw(),
+                                        ctx.value(v).ty.order.to_permutation()
+                                    );
+                                }
+                                for (k, a) in &od.attrs {
+                                    if let Some(arr) = a.as_int_array() {
+                                        let _ = writeln!(out, "    {k}={:?}", arr);
+                                    }
+                                }
+                            }
+                            std::fs::write(&path, out).unwrap();
+                            println!("vpux-dsie: DHW-exit IR dump written to {path}");
+                        }
                         // MILE-27: ZEOLITE_DSIE_BUFFERIZE=1 — the
                         // bufferization boundary leg: the DefaultHW-exit
                         // state (the ninth boundary) driven into

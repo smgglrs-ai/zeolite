@@ -9,10 +9,13 @@
 #   (ZEOLITE_DSIE_BLOB, under ~/.cache/zeolite/refdump/qwen/ — never
 #   /tmp, the blob is 1.5 GB).
 #
-# The reference census files at the intermediate boundaries are EMPTY
-# round-2 stubs (the dev-build boundary dumps for qwen are the round-2
-# fill-ins — the walk's ref-diff prints all-ours until then; the diffs
-# are informational, they do not gate the walk).
+# The reference census files at the intermediate boundaries are the
+# ROUND-3 fill-ins (real reference censuses, `type\tcount`, from the
+# q2-probe boundary dumps — docs/vpux-qwen-golden.md (f.6)/(j); the
+# bufferize one via scripts/q3-ref-census.py, the print-form-aware
+# variant). The gates are informational at NCE/SHAVE/DHW-entry (the
+# ±2 LayoutCast/PermuteCast residue) and HARD-pass at the bufferize
+# exit (the tenth boundary).
 #
 # Protocol: heavy-run 16G, one model at a time, mem-gated.
 #
