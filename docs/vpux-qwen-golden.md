@@ -374,12 +374,20 @@ const-marshalling band and the task/scheduler records:
   +2,880 B) — the DS campaign's own last surface (miles 43-50).
 
 **The round-4 entry points (ranked)**:
-1. **The 14-const band** — identify the 3 extra 36,864-B consts (the
-   weights-table class) + the 11 small ones and the #66-on ordering
-   divergence: our `elf_lowering_const_order` (the OperationFolder
-   hoist simulation) vs the reference's, at the post-weights
-   population. Instruments: `q3-vpuasm.ir` (kept),
-   `qwen-ours-r3c-manifest.txt`, the sequence-diff method of (f.6).
+1. **The 14-const band** — the 3 extra 36,864-B consts are
+   **weights tables** (blob-pinned: every row is the
+   `ptr / 0xffffff / 1.0f / 0` sparsity-table form; the golden's
+   three are `memref<2x1152x1x1x4xsi32>` + RelocateWeightsTable —
+   the member-97/148 DW-GroupConv product class: 2×1152 = the
+   model-root mask channel count, 2×128 = head_dim), and ours
+   carries SIX where the golden carries THREE (the 2×128 class
+   doubles the same way: 6 vs 3) — a DW-GroupConv weights-table
+   DUPLICATION in our marshalling chain + the 11 small extras
+   (+4×6,144 +5×1,024 −1×2,048) + the #66-on ordering divergence
+   (our `elf_lowering_const_order` — the OperationFolder hoist
+   simulation — vs the reference's, at the post-weights population).
+   Instruments: `q3-vpuasm.ir` (kept), `qwen-ours-r3c-manifest.txt`,
+   the sequence-diff method of (f.6).
 2. **The scheduler-fidelity surface** (the DS miles-46-50 playbook) —
    task.dma/workItem/managedBarrier, fresh instances; the
    ±62-Copy tail block-ordering difference (count-neutral) found by
