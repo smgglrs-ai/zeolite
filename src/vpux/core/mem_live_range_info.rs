@@ -284,6 +284,21 @@ impl MemLiveRangeInfo {
                 );
             }
         }
+        // QWEN round-6 (probe-only): the per-buffer user map — the
+        // liveness attribution instrument (the reference's own trace
+        // keeps cross-layer consumers alive; ours dropped one class).
+        if std::env::var("ZEOLITE_DEBUG_LIVE").is_ok() {
+            let mut vals: Vec<&ValueId> = all_users_in_block.keys().collect();
+            vals.sort();
+            for val in vals {
+                let users = &all_users_in_block[val];
+                eprintln!(
+                    "live-users: val={val:?} n={} ops={:?}",
+                    users.len(),
+                    users.items()
+                );
+            }
+        }
         MemLiveRangeInfo {
             mem_kind,
             op_buffers_map,

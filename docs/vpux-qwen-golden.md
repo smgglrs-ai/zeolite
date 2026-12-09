@@ -477,6 +477,165 @@ the golden's {26,1,1} STRUCTURE (26×118272 + 114688 + 1360384 vs the
 golden's 26×145920 + 142336 + 1360384 — the layer-0 singleton
 1360384 MATCHES; the other two are uniformly **−27,648**).
 
+## (f.9) THE ROUND-6 INTERIM REPORT (session halted mid-round, box emergency) — THE HOLE-LANDSCAPE ROOT PINNED TO ONE MISSING LIVE RANGE; THE FIX NOT YET LANDED
+
+Round 6 ran dump-first on the round-5 instruments (zero new reference
+compiles; the r5e blob/log/sched-trace + q5-catb.ir + q3-vpuasm.ir +
+q5-ref-sched2.log answered everything) and pinned the −27,648 class
+shift to a SINGLE missing live range:
+
+**THE HOLE-LANDSCAPE DECOMPOSITION (all from the kept dumps).** At the
+moment run 2's scan allocates the first shared [2,1152] marshalling
+table (trace line 382796, the prefetch of op '203' at cycle 21.5M — the
+same cycle class the reference's own q5-catb.ir schedule shows,
+21,518,580), the replayed alive set (r5e sched-trace, Allocated/dead
+replay) occupies exactly [98304,118272) — the 589,824-B f32 attention
+buffer at 98304 + small SDPA buffers ending at buf#6142's tail 118272.
+The table (36,864 B) best-fits into the hole starting AT 118272. The
+golden's table sits at 145920 = 118272 + 27,648: its alive set at the
+equivalent moment carries exactly 27,648 B MORE in that window. The
+[2,128] class and layer-0 singletons match EXACTLY (outside the
+window); the 620800/397312 lm_head/embedding marshalling blobs are
+allocated at ~81.6M on BOTH sides (the reference's own producing DMA:
+q5-catb.ir `_47354 = async.execute … cycleBegin = 81592175` vs ours
+81,753,838) — the round-5 "prefetch ordering" hypothesis is REFUTED;
+the fit rule itself (chooseMinimalGap, partitioner.cpp:275-330 —
+translated 1:1 at partitioner.rs:296-349) is faithful.
+
+**THE MISSING 27,648 B = THE TILED ATTENTION MASK'S LIVE RANGE.** The
+reference's own run-1 allocator trace (q5-ref-sched2.log) vs our r5e
+sched-trace are event-identical around the table round (same ops
+96-102, same cycles 19,383,082→19,438,863, same deaths) with ONE
+difference: at `Unschedule opIdx '100'` (the layer-0
+`VPUIP.PerAxisTileDMA` — the attention-mask broadcast, `tiles = 12`
+over the masked_fill Select output) OURS kills the tiled-mask buffer
+(`1x12x1x1152xf16`, 27,648 B, buf#5435) — the reference keeps it ALIVE
+(only `1x1x1x1152` dies there). q5-catb.ir shows why: the tiled-mask
+exec's result is a dependency of EVERY layer-1+ SDPA exec (lines
+22368/26448/30528… — the mask is position-only, hoisted to layer 0 and
+reused by all 28 layers), so the reference's live range spans the
+whole network, pinning [114688,142336) through every table allocation
+(the whole per-layer cluster rides above it: 26×1x16x32x27 at 142336
+vs ours 114688, every member uniformly −27,648; ours also carries
+EXTRA singleton slots — 1x16x32x27 at 701440, 1x128x2x1152 at 590336 —
+the same premature-death class).
+
+**THE BROKEN EDGE (the new ZEOLITE_DEBUG_LIVE probe, r6c log —
+probe-only, byte-neutrality proven: the r6a probe blob sha
+1826cc8f48a7c2f0 == r5e's).** The probe dumps every 1x12x1x1152
+alloc's alias chain at the FA entry. ALL 28 per-layer masks have the
+FULL chain (memref.alloc → ConcatView/SubView → async.execute futures
+→ consumer blockargs → SW.Kernel/NCEClusterTask users, 14 aliases
+each). The layer-0 SHARED mask (ValueId 54769) has ONE alias — itself,
+users = [VPUIP.PerAxisTileDMA] — n=1 user where the reference has ~29.
+Its value crosses the exec boundary as the DMA's OUTPUT-operand-then-
+yielded-result, and our substrate materializes the DMA's result as a
+FRESH ValueId (the reference's bufferized convention: the DMA op's
+result IS its output-buffer SSA value), so the async.yield hands the
+exec's future a value that self-aliases at the Default arm instead of
+rooting at the alloc — the RegionBranch terminator arm
+(aliases_info.rs visit_region_branch, the async.yield↔future edge)
+never connects the future to the buffer, and no consumer exec
+registers. The per-layer masks dodge this because their allocs are
+consumed by view ops at FUNC level that then enter execs as operands
+(the entry arm connects them).
+
+**THE ROUND-7 ENTRY (ranked, precise)**: connect the exec-yielded
+future to the output-buffer operand — either materialize the
+reference's result==output-operand identity for the bufferized DMA ops
+in our async wrapping, or add the alias edge (the yielded value's root
+vs the DMA's output operand) in the terminator arm. Verify with
+ZEOLITE_DEBUG_LIVE (expect n≈29 on ValueId-class 54769), then the full
+walk: the prediction is the table lands at 145920, the cluster rides
++27,648, and the residuals (workItem −10,240 / managedBarrier −360 /
+dpu.invariant −352 + the payload ripples) collapse with it — they were
+all downstream of the shifted addresses. THEN the gate: `vpux-diff`
+IDENTICAL.
+
+Instruments kept: the r6c log (the alias-chain dump; the walk was
+killed at the box emergency after the FA probe fired — no blob), the
+r6a probe run (blob verified == r5e then deleted), the probe code
+(committed, env-gated ZEOLITE_DEBUG_LIVE, read-only).
+
+## (f.9) THE ROUND-6 INTERIM REPORT — THE HOLE-LANDSCAPE ROOT ANSWERED: THE SHARED TILED MASK'S SEVERED LIVE RANGE (the session interrupted by the box emergency; the fix is the round-7 entry)
+
+Round 6 (dump-first, three new probe-only instruments under
+`ZEOLITE_DEBUG_LIVE` — the per-buffer user map in MemLiveRangeInfo,
+the buffer/exec identity maps in the scheduler model, and the
+alias-chain dump at the FA entry; **the probes are byte-neutral,
+blob-pinned: r6a's blob sha256 == r5e's exactly**):
+
+**THE HOLE-LANDSCAPE MECHANISM, DECOMPOSED.** The [2,1152] class's
+uniform −27,648 is NOT a fit-rule or tie-break divergence — the
+Partitioner's chooseMinimalGap (partitioner.rs:296-349 =
+partitioner.cpp:275-330) is 1:1-faithful, and our run-2 event stream
+matches the reference's own scheduler trace (q5-ref-sched2.log,
+reconstructed: the DEAD-event + scheduled-cycle streams are
+sequence-identical over the reference's captured span — DMA op '100'
+at cycles 19383082→19383863, the same deaths, the same rounds). The
+shift is a LIVE-RANGE divergence that flips which hole the table's
+best-fit scan sees:
+
+- **THE OCCUPANT**: the layer-0 **tiled attention mask** —
+  `1x12x1x1152xf16`, exactly **27,648 B** (the shift's own size),
+  written ONCE by a `VPUIP.PerAxisTileDMA` (the [1,1,1,1152]
+  masked_fill Select output tiled 12× over the head axis,
+  q5-catb.ir:18255) and **reused by EVERY layer's SDPA** — the
+  producing exec's future (`_16684`) is a dependency/operand of all 28
+  per-layer SDPA execs (q5-catb.ir:22368, 26448, 30528, …). In the
+  reference the mask's live range therefore spans the whole network:
+  alive at every [2,1152] table-allocation event, it occupies
+  [114688,142336) and the tables land at **145920** (the golden's
+  26×145920+142336 form; the layer-0 singleton 1360384 and the whole
+  [2,128] class match exactly — they never compete with the mask).
+- **OURS**: the mask dies at its producing DMA — at
+  `Unschedule opIdx '100'` our trace kills `buf#5435<1x12x1x1152xf16>`
+  (the reference's same event kills only `1x1x1x1152`), the low window
+  is free, and the tables land at 118272 (run 2) / 107072 (run 1). The
+  whole low-window cluster (the per-layer group, the [2,1152] tables,
+  the `1x128x2x1152` activations) shifts with it — ours −27,648 across
+  the board, and the blob sizes stay equal (the mask's own 27,648 B
+  returns at the top of the window: ours' extra
+  `1x16x32x27xf16`-singleton slot at 701440 vs the golden's one at
+  729088).
+
+**THE ROOT, PINNED DYNAMICALLY** (the r6c probe run,
+`ZEOLITE_DEBUG_LIVE=1`): the layer-0 tiled-mask alloc
+(`ValueId(54769)` = trace `buf#5435`) has **n=1 user** — the
+PerAxisTileDMA exec (exec index 100) — where the reference carries the
+DMA + all 28 SDPA consumers. The alias-chain dump decomposes it
+exactly: the 28 **per-layer** mask allocs have complete 14-alias chains
+(alloc → ConcatView/SubView → PermuteCast → GenericReshape →
+**NCEClusterTask** → SW.Kernel → exec futures → async.yield →
+consumer blockargs) — only the **shared** layer-0 mask's chain is
+severed between the producing DMA and its async future: the alloc's
+alias set is {itself}, users = [VPUIP.PerAxisTileDMA], with NO future,
+NO yield edge, NO consumer blockargs. The reference's own live-range
+model connects exactly this edge — `AliasesInfo`'s RegionBranch
+terminator arm (async.yield operands ↔ the exec's future results,
+aliases_info.cpp:194-218; our visit_region_branch,
+aliases_info.rs:388-430) is where the shared mask's yield fails to
+root at the alloc.
+
+**THE ROUND-7 ENTRY (ranked)**: (a) dump the PerAxisTileDMA exec's
+body at FA entry (the yield operand's defining op + the future's
+type/memKind — the ZEOLITE_DEBUG_LIVE probe data is already captured
+in `refdump/qwen/qwen-ours-r6c.log`, kept as the instrument); (b) fix
+the severed edge — the suspects, in order: the yield's operand being a
+non-alias value in our exec-wrapping (the DMA's own result vs the
+output-buffer alloc — the C++ bufferized convention makes them the
+same SSA value), or the memKind filter dropping the future edge
+(the C++ isTargetMemType UNWRAPS `async::ValueType` before the memory-
+kind check, aliases_info.cpp:403-422; ours reads
+`ctx.value_type(v).mem_kind` directly); (c) verify the user set
+becomes n=29, rerun the walk, and re-diff — the [2,1152] class should
+converge to 26×145920+142336+1360384; (d) re-check the two residual
+symptoms recorded round-5 (the `48x16x1x1xf16` late death in ours at
+the same round — possibly the same severed-chain class, possibly a
+cascade; and the workItem −10,240 / managedBarrier −360 /
+dpu.invariant −352 residuals, expected to be placement-cascade
+ripples but NOT yet verified).
+
 ## (g) THE DIFF STATE — NOT IDENTICAL, the remainder ranked
 
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
@@ -488,15 +647,18 @@ exit is EXACT modulo the ±2. The blob is NOT IDENTICAL:
 nearly so — the divergence is now CONTENT (order + embedded
 addresses), not mass:
 
-- **THE −27,648 PLACEMENT SHIFT (the ranked round-6 entry)**: the
-  [2,1152] marshalling class's shared slot + one singleton sit
-  exactly 27,648 B below the golden's (118272/114688 vs
-  145920/142336) while the [2,128] class and the layer-0 singleton
-  match EXACTLY — a best-fit hole-landscape difference inside run
-  2's scan (some buffer(s) in the [98304,145920) window land
-  differently). Behind it, cascade-wise: `buffer.Constant`'s content
-  (the patched weights-table consts embed the CMX weightsPtr — sizes
-  now equal, the pointers shifted), `program.workItem` −10,240 /
+- **THE −27,648 PLACEMENT SHIFT (ROOT PINNED round 6 — see (f.9); the
+  FIX is the ranked round-7 entry)**: the [2,1152] marshalling class's
+  shared slot + one singleton sit exactly 27,648 B below the golden's
+  because OUR liveness model kills the layer-0 tiled attention mask
+  (27,648 B) at its producing PerAxisTileDMA where the reference keeps
+  it alive across all 28 SDPA consumers — the reference's low window
+  [114688,142336) stays occupied and its tables land at 145920. The
+  broken edge: the exec's async.yield hands the future a fresh DMA-result
+  ValueId instead of the output-buffer value, so the alias chain never
+  reaches the consumer execs. Behind it, cascade-wise: `buffer.Constant`'s
+  content (the patched weights-table consts embed the CMX weightsPtr —
+  sizes now equal, the pointers shifted), `program.workItem` −10,240 /
   `managedBarrier` −360 / `dpu.invariant` −352 (ours-smaller record
   counts), and the size-equal task-record payloads (`task.dma`,
   `dpu.variant`, `shave.*`) whose first divergences sit at small
@@ -657,3 +819,34 @@ pinned vector's `q5_cycle_cost_table_shape`; the known
 `gqa4_dbg_compile_perf` flake fails only under parallel load and
 passes isolated), fmt clean, `zeolite blob` sha256 `795525b2…c96`
 EXACT (twice, fresh paths).
+
+## (o) Reproduce (round 6, interim — halted at the box emergency)
+
+```
+# all dump-first on the KEPT round-5 instruments (no reference compiles):
+#  the hole inventory at the table's run-2 allocation (the replay):
+python3  # replay qwen-ours-r5e-sched.trace Allocated/dead events to
+         # line 382796 — the alive set ends at 118272 (the golden's
+         # table at 145920 = +27,648 B more live)
+grep -n 'alloc_5373\|Scheduled DMA op' q5-ref-sched2.log
+         # the reference's OWN run-1 trace: at Unschedule '100' only
+         # 1x1x1x1152 dies — the tiled mask (alloc_5373, 27,648 B)
+         # STAYS ALIVE (ours kills buf#5435 at the same event)
+grep -n '_16683\|_47354' q5-catb.ir
+         # the tiled-mask exec is a dep of every layer-1+ SDPA; the
+         # 620800-blob DMA runs at 81.6M on BOTH sides
+# the liveness probe (NEW, probe-only, committed):
+ZEOLITE_DEBUG_LIVE=1 scripts/qg-walk.sh qwen-ours-r6c
+         # r6c log kept: the 1x12x1x1152 alias chains — the 28
+         # per-layer masks carry full 14-alias chains; the SHARED
+         # layer-0 mask (ValueId 54769) has ONE alias, n=1 user
+         # (the PerAxisTileDMA) where the reference has ~29
+```
+
+Byte-neutrality of the probe: the r6a probe walk's blob sha
+`1826cc8f48a7c2f0` == r5e's (the probe is read-only; the r6a/r6b
+blobs were deleted after verification). Round-6 gates NOT re-run
+(the round halted at the box emergency before any behavior change —
+no code beyond the env-gated probes; the blob is byte-identical to
+round-5's, so the standing gate state carries: 1353/0, fmt clean,
+sha `795525b2…c96`).
