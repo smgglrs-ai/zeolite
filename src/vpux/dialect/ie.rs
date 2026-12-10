@@ -773,12 +773,16 @@ pub fn create_or_fold_convert(
         // getValues<f16> over the i64 storage; the golden's band @0xc0
         // = 00 00 00 3c 00 40 00 42). Without the storage marker the
         // 32 B of i64 bytes rode under the F16 type unconverted.
+        // QWEN R12 (the q/k/v Add-const class): moveBuffer keeps the
+        // storage for EVERY float cast — the earlier >16-bit guard let
+        // the EQUAL-WIDTH bf16->f16 casts through unstamped, so the
+        // raw bf16 bits rode under the F16 type all the way to the ELF
+        // (the golden holds the CONVERTED f16 bytes — placement-proven
+        // round 12). Float->float != identity stamps the storage;
+        // materialize_elem_bytes covers the width classes.
         let is_int_to_float = in_ty.elem_type.is_integer() && dst_elem.is_float();
         if in_ty.elem_type != dst_elem
-            && ((in_ty.elem_type.is_float()
-                && dst_elem.is_float()
-                && in_ty.elem_type.bit_width() > dst_elem.bit_width())
-                || is_int_to_float)
+            && ((in_ty.elem_type.is_float() && dst_elem.is_float()) || is_int_to_float)
         {
             ctx.set_attr(
                 new,
@@ -872,6 +876,27 @@ pub fn materialize_elem_bytes(bytes: &[u8], from: ElemType, to: ElemType) -> Vec
             .flat_map(|w| {
                 let h = u16::from_le_bytes([w[0], w[1]]);
                 f16_bits_to_f32_pub(h).to_le_bytes()
+            })
+            .collect(),
+        // QWEN R12 (the q/k/v Add-const class): getValues<f16> over a
+        // BF16 storage — the folded Convert's moveBuffer keeps the
+        // bf16 bytes (cast_elem_type.cpp:34-38), and the blob-side
+        // read converts through f32 (bf16 = the top half, exact; then
+        // the shared f32->f16 RN converter). The widening read mirrors
+        // it exactly.
+        (ElemType::BF16, ElemType::F16) => bytes
+            .chunks_exact(2)
+            .flat_map(|w| {
+                let bits = u16::from_le_bytes([w[0], w[1]]) as u32;
+                let v = f32::from_bits(bits << 16);
+                crate::vpux::passes::convert_precision_to_fp::f32_to_f16_bits(v).to_le_bytes()
+            })
+            .collect(),
+        (ElemType::BF16, ElemType::F32) => bytes
+            .chunks_exact(2)
+            .flat_map(|w| {
+                let bits = u16::from_le_bytes([w[0], w[1]]) as u32;
+                f32::from_bits(bits << 16).to_le_bytes()
             })
             .collect(),
         // GQA8 RECONCILE: the int->float read (getValues<f16> over an

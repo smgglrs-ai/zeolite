@@ -103,87 +103,6 @@ fn change_shape(ty: &NdType, shape: &[i64]) -> NdType {
     }
 }
 
-/// A logical-index-preserving const byte reshape (the substrate form
-/// of `Const::ReshapeAttr::transform` / the subview+reshape the
-/// const-input arm of ExpandEltwisePattern takes,
-/// adjust_input_shape.cpp:583-587): output logical element (o0..on)
-/// maps to the flat logical index, which maps back to the input's
-/// logical index and its memory offset under the input's order. The
-/// element width comes from the byte count over the element count.
-fn reshape_content_bytes(
-    in_order: &DimsOrder,
-    in_shape: &[i64],
-    out_ty: &NdType,
-    bytes: &[u8],
-) -> Option<Vec<u8>> {
-    let in_numel: i64 = in_shape.iter().product();
-    let out_shape = out_ty.shape.raw();
-    let out_numel: i64 = out_shape.iter().product();
-    if in_numel != out_numel || in_numel == 0 {
-        return None;
-    }
-    let elem_bytes = ((bytes.len() as i64) / in_numel.max(1)) as usize;
-    if elem_bytes == 0 || bytes.len() != elem_bytes * in_numel as usize {
-        return None;
-    }
-    let rank = in_shape.len();
-    let in_mem_shape = in_order.to_memory_order(&Shape(in_shape.to_vec()));
-    let out_mem_shape = out_ty.order.to_memory_order(&Shape(out_shape.to_vec()));
-    // memory strides (elements) per memory position
-    let strides = |mem: &[i64]| -> Vec<i64> {
-        let mut s = vec![1i64; mem.len()];
-        for i in (0..mem.len() - 1).rev() {
-            s[i] = s[i + 1] * mem[i + 1];
-        }
-        s
-    };
-    let in_strides = strides(&in_mem_shape);
-    let out_strides = strides(&out_mem_shape);
-    let mut out = vec![0u8; bytes.len()];
-    // iterate the OUTPUT logical index in memory order of the output
-    let mut oidx = vec![0i64; out_shape.len()];
-    for _ in 0..out_numel {
-        // flat logical index of the output position
-        let mut flat = 0i64;
-        let mut mul = 1i64;
-        for d in (0..out_shape.len()).rev() {
-            flat += oidx[d] * mul;
-            mul *= out_shape[d];
-        }
-        // the input logical index from the flat index
-        let mut iidx = vec![0i64; rank];
-        let mut f = flat;
-        for d in (0..rank).rev() {
-            iidx[d] = f % in_shape[d];
-            f /= in_shape[d];
-        }
-        // memory offsets: logical -> memory position via the orders
-        let in_off: i64 = (0..rank)
-            .map(|p| {
-                let d = in_order.dim_at(p).unwrap().0 as usize;
-                iidx[d] * in_strides[p]
-            })
-            .sum();
-        let out_off: i64 = (0..out_shape.len())
-            .map(|p| {
-                let d = out_ty.order.dim_at(p).unwrap().0 as usize;
-                oidx[d] * out_strides[p]
-            })
-            .sum();
-        let (s, t) = (in_off as usize * elem_bytes, out_off as usize * elem_bytes);
-        out[t..t + elem_bytes].copy_from_slice(&bytes[s..s + elem_bytes]);
-        // next output logical index (row-major over the logical dims)
-        for d in (0..out_shape.len()).rev() {
-            oidx[d] += 1;
-            if oidx[d] < out_shape[d] {
-                break;
-            }
-            oidx[d] = 0;
-        }
-    }
-    Some(out)
-}
-
 /// :526-539 `getOwnerIgnoreQuantizeCast` — the op that consumes the
 /// operand, walking through single-user QuantizeCast chains (the
 /// substrate has no IE.QuantizeCast on the corpus; the walk is
@@ -617,11 +536,19 @@ fn expand_eltwise_rewrite(
     }
     // :565-592 — the const-input rewrites (Add/Multiply/Subtract arm):
     // `contentAttr.transform().subview(0, unExpandedShape).reshape(
-    // newExpandedShape)` — undo the expand's pad (the subview back to
-    // the UNPADDED window) and reshape to the new expanded shape. The
-    // substrate's expand-folded consts carry the unpadded window under
-    // `unpadded_content_bytes`; the reshaped bytes follow the
-    // logical-index-preserving reshape over the two orders.
+    // newExpandedShape)`. SubViewAttr::transform is a MEMORY-ORDER
+    // WINDOW COPY (subview.cpp:388-420 — generalTransform over the raw
+    // storage buffer, no reorder) and ReshapeAttr::transform is
+    // `Content::moveBuffer` (reshape.cpp:87-89 — the TYPE re-shapes,
+    // the bytes stay). The substrate's expand fold already carries the
+    // unpadded window under `unpadded_content_bytes` (the exact window
+    // the reference's subview produces), so the rewrite here is
+    // metadata-only: the new const takes the window bytes AS-IS and the
+    // expanded shape rides on the type. QWEN R12: the former
+    // logical-index-permuting reshape corrupted the q/k/v Add bias
+    // consts — the golden holds the FLAT converted bytes (the [1,16,12,8]
+    // shape + (0,2,3,1) order are strides/shape metadata on the
+    // buffer, read by the DMA/eltwise through the type).
     // (The GroupConvolution arm's broadcast forms stay the recorded
     // gap — no corpus GroupConvolution enters this pattern with a
     // const input.)
@@ -648,7 +575,10 @@ fn expand_eltwise_rewrite(
             };
             let cur_ty = rw.ctx.value(rw.ctx.op(c).results[0]).ty.clone();
             // the unpadded (subview) shape: the pad marker's begin/end
-            // removed from the folded const's shape
+            // removed from the folded const's shape — the window's own
+            // element count (the padded shape packs the pad slots into
+            // STRIDES, so the byte window only ever holds the unpadded
+            // count)
             let pads = rw
                 .ctx
                 .get_attr(c, "pad_with_zero")
@@ -664,16 +594,32 @@ fn expand_eltwise_rewrite(
                     s - pads.get(d).copied().unwrap_or(0) - pads.get(half + d).copied().unwrap_or(0)
                 })
                 .collect();
+            // element-count conservation: the subview window over the
+            // input, reshaped to the new expanded shape (the reference's
+            // subview+reshape conserves numel — a mismatch is a loud
+            // error, never a silent permutation)
+            let unpadded_numel: i64 = unpadded_shape.iter().product();
+            let new_numel: i64 = new_expanded_shape.iter().product();
+            let elem_width = if unpadded_numel > 0 {
+                unpadded.len() as i64 / unpadded_numel
+            } else {
+                0
+            };
+            if elem_width == 0
+                || unpadded.len() as i64 % unpadded_numel != 0
+                || unpadded.len() as i64 != elem_width * unpadded_numel
+                || new_numel != unpadded_numel
+            {
+                return Err(format!(
+                    "AdjustInputShape: the const reshape {unpadded_shape:?} -> \
+                     {new_expanded_shape:?} is not element-size consistent (window \
+                     len {})",
+                    unpadded.len()
+                ));
+            }
             let mut new_ty = cur_ty.clone();
             new_ty.shape = Shape(new_expanded_shape.clone());
-            let reshaped =
-                reshape_content_bytes(&cur_ty.order, &unpadded_shape, &new_ty, &unpadded)
-                    .ok_or_else(|| {
-                        format!(
-                            "AdjustInputShape: the const reshape {unpadded_shape:?} -> \
-                     {new_expanded_shape:?} is not element-size consistent"
-                        )
-                    })?;
+            let reshaped: Vec<u8> = unpadded.to_vec();
             let new = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![new_ty]);
             let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
             rw.ctx.op_mut(new).loc = Some(format!("{base}.const_in_{idx}"));
