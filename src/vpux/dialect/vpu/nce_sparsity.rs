@@ -512,6 +512,16 @@ impl WeightsTableParams<'_> {
             Some(w) if is_5d => get_5d_weight_ptr_step(w)?,
             Some(w) => get_weight_ptr_step(w)?,
         };
+        // ROUND-13 (qwen): the build census — the weights shape/elem
+        // each table's placeholder step derives from (the 0x40-step vs
+        // 0xBB040-step discriminator of the X-class attribution)
+        if std::env::var("ZEOLITE_DEBUG_WTBUILD").is_ok() {
+            eprintln!(
+                "wt-build: oc={} step={weight_ptr_step:#x} weights={:?}",
+                self.oc,
+                self.weights.map(|w| (w.shape.0.clone(), w.elem_type))
+            );
+        }
         get_weights_table(
             &self.in_elem,
             self.in_quant.as_deref(),
