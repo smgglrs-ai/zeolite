@@ -1861,7 +1861,11 @@ class (the down/o_proj 122,880-B `mm_parts` blobs, 12 parts × the
 1536-IC projections) is PLACEMENT, not content: our part's DATA
 region is byte-equal in the golden (0 of 98,304 bytes differ) at
 ours+0x7EA800-class, scale/bias/word1 columns ALL equal — ONLY word0
-differs (the location-embedding CMX base). The prior r13 claim "77%
+differs (the location-embedding CMX base). VERIFIED across FIVE
+members (layers 0/2/5/9 down parts + the layer-27 Concat_3 branches
+member): every one data-identical at its golden slot, deltas
++0x826800/+0x7ae800/−0x805800 — the ±8.2-MB band class. The prior
+r13 claim "77%
 of the const stream carries a different pointer column" is
 RESOLVED: content converges; what remains is WHERE each member sits.
 
