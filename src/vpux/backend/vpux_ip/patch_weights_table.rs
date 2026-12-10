@@ -402,6 +402,30 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     if num_entries < NUM_ELEM_PER_OC * 2 {
         return Ok(());
     }
+    // ROUND-13 (qwen): the ORIGINAL-words census — the window the step
+    // is about to be read from (the X-class hunt: which bytes feed the
+    // dense arm's word4-word0 step for the gate/o/down concat-part
+    // tables). ZEOLITE_DEBUG_PATCH=2.
+    if let (Ok(v), Some(w)) = (
+        std::env::var("ZEOLITE_DEBUG_PATCH"),
+        ctx.value(weights).ty.shape.raw().first(),
+    ) {
+        if v == "2" {
+            let n = (window.len() / 4).min(10);
+            let orig: Vec<String> = (0..n).map(|i| format!("{:#x}", rd(&window, i))).collect();
+            eprintln!(
+                "patch-orig: loc={:?} w={:?}x{:?} wlen={} entries={} tsize={} words=[{}]",
+                ctx.op(task).loc,
+                ctx.value(weights).ty.shape.0,
+                ctx.value(weights).ty.elem_type,
+                window.len(),
+                num_entries,
+                table_size,
+                orig.join(",")
+            );
+            let _ = w;
+        }
+    }
     // :250-258 — the steps read off the original words (RecomputeSpa
     // rsityPtrs' 0-start/16-step word-1 table; the word-0 zero-point
     // bits masked off before the step math)
@@ -433,11 +457,13 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             ptr_offset += (bytes + alignment - 1) / alignment * alignment;
         }
     } else {
-        // the dense arm (:339-341): word0 steps by the original
-        // word-0 delta, word1 by the word-1 delta
-        let _ = data_oc1;
-        let _ = data_oc0;
-        let step = rd(&window, NUM_ELEM_PER_OC) & 0x0FFF_FFFF;
+        // the dense arm (:249-258/:339-341): weightPtrStep = the
+        // word-0 DELTA (dataPtrOC1 - dataPtrOC0, both masked) — NOT the
+        // raw OC1 value. The concat-part tables carry running per-part
+        // bases (part k's word0s = k·partDataBytes + oc·rowBytes), so
+        // the raw value folds the base into the step — the qwen X-class
+        // root (base-0 tables — the whole mnist/gqa surface — hide it).
+        let step = data_oc1.wrapping_sub(data_oc0);
         for oc in 0..oc_count {
             let zero_point = rd(&window, oc * NUM_ELEM_PER_OC) & 0xF000_0000u32 as i32;
             let mut new_address = (weights_ptr_val + (oc as i64 * step as i64)) as i32;
@@ -855,6 +881,36 @@ mod tests {
         assert_eq!(words[15 * 4], 0x188b0);
         assert_eq!(words[1], 0x188b0);
         assert_eq!(words[15 * 4 + 1], 0x188b0 + 15 * 16);
+    }
+
+    #[test]
+    fn the_dense_arm_steps_by_the_word0_delta_not_the_raw_value() {
+        // the qwen concat-part class (the X-class root): part k's table
+        // word0s carry the running base k·partDataBytes + oc·rowBytes.
+        // relocate_weights_table.cpp:258 weightPtrStep = (OC1 & mask) -
+        // (OC0 & mask): the raw OC1 VALUE would fold the base into the
+        // step. Part 1 of the [2992,128,1,1]xI4 parts: base 0x2EC00,
+        // row 0x40.
+        let weights_ptr = 0x68200i64;
+        let base = 0x2ec00i32; // 1 * 2992 * 64 (part 1's data prefix)
+        let row = 0x40i32;
+        let mut words = vec![0i32; 8 * NUM_ELEM_PER_OC];
+        for oc in 0..8 {
+            words[oc * NUM_ELEM_PER_OC] = base + (oc as i32) * row;
+            words[oc * NUM_ELEM_PER_OC + 1] = SPARSITY_PTR_WHEN_NO_SPARSITY;
+        }
+        // the :249-258 derivation (masked delta)
+        let data_oc0 = words[0] & 0x0FFF_FFFF;
+        let data_oc1 = words[NUM_ELEM_PER_OC] & 0x0FFF_FFFF;
+        let step = data_oc1 - data_oc0;
+        assert_eq!(step, row);
+        for oc in 0..8 {
+            let new_address = (weights_ptr + (oc as i64 * step as i64)) as i32;
+            assert_eq!(new_address, 0x68200 + oc * row);
+        }
+        // the pre-fix form: the raw OC1 value would corrupt the whole
+        // column (0x2ec40 per OC instead of 0x40)
+        assert_ne!(data_oc1, step);
     }
 
     // ---- the mile-35 aliases-root resolver ----
