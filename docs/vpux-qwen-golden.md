@@ -725,8 +725,8 @@ DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
 exit is EXACT modulo the ±2. The blob is NOT IDENTICAL:
 1,530,546,112 vs the golden 1,530,556,736 (−10,624 B, **12 DIFF /
-146 OK** section rows — the round-9 ledger, see (f.12) + the
-round-9 reproduce block (r)):
+146 OK** section rows — the round-10 ledger, see (f.13) + the
+round-10 reproduce block (s)):
 
 - **THE −27,648 PLACEMENT SHIFT (CLOSED round 7)**: the severed
   async.yield→future edge is fixed (the five missing ViewLike DMA
@@ -735,23 +735,33 @@ round-9 reproduce block (r)):
 - **`task.dpu.invariant` (SIZE-EQUAL round 8)**: SplitLargeInvariants
   translated; 1,998,304 = 1,998,304.
 - **THE ROUND-9 CONVERGENCE (see (f.12))**: the boundary-task wiring
-  decomposed to FOUR roots, all landed — the legalizer's missing
-  unconditional order call, the SimplifySchedule + simulator
-  translation (costs pinned, sim EXACT 17,071/17,071), the
-  InsertBarrier translation, and the llvm::SmallSet TaskSet
-  substrate root. Every section is now SIZE-EQUAL except one:
-- **`program.workItem` −10,624 (the last size delta — the ranked
-  round-10 entry)**: ours 2593 vs the golden's 2759 records (−166:
-  type-0 DPU −151 / type-2 SHV −15). The enqueue per-task trace
-  converged 3,874 → 7 deltas; the residual is 23 boundary flags at
-  the enqueue (183/184/185-class, the k/v-proj marshalling DMAs)
-  whose owner is the ONE unverified member between the legalizer
-  and the enqueue: **OptimizeBarriersSlotsUsage** (capture its
-  reference trace, probe ours, diff). All other DIFF rows
-  (buffer.Constant / task.dma / dpu.invariant / managedBarrier /
-  mapped_inference / perf.metrics / the rela mirrors) are
-  size-equal CONTENT ripples of that remaining population; they are
-  expected to close with it (see the round-6 prediction precedent).
+  decomposed to FOUR roots, all landed (the legalizer order call,
+  SimplifySchedule + the simulator, InsertBarrier, the SmallSet
+  substrate).
+- **THE ROUND-10 CONVERGENCE (see (f.13))**: the legalizer
+  boundary-arm fanout fixed (the missing isDepFromTaskAToTaskB filter
+  in getBoundaryTaskPairsMissingDepInBetween) — the OBSU input is
+  EXACT edge-for-edge, the enqueue per-task trace converged to the
+  parser residue, and the entire barrier layer from the legalizer
+  through the enqueue classification is reference-exact (the
+  "USKP/canonicalizer wiring" hypothesis dead — the two 735-MB IR
+  dumps prove those passes are no-ops on qwen).
+- **`program.workItem` −10,624 (the ONLY remaining size delta — the
+  re-identified round-11 entry)**: ours 2,593 vs the golden's 2,759
+  records (−166: type-0 DPU −151 / type-2 SHV −15 / DMA −1). With the
+  barrier layer converged, the cause is NOT wiring: it is our
+  corpus-scoped work-item MODEL (wlm_sections.rs: "one work item per
+  DMA descriptor LIST then one per compute task") vs the reference's
+  WLM-tail enqueue chain (GroupExecOps → AddEnqueueOps →
+  SplitEnqueueOps → LinkEnqueueOpsForSameBarrier → LinkEnqueueTargets
+  → AddBootstrapWorkItems → UnrollEnqueueOps — one work item per
+  unrolled EnqueueOp): at ~118 enqueue-barrier sites the golden
+  splits a SECOND DPU run that our model merges (the
+  q8-wi-barrier-attribution per-site signature: ours
+  [DPU,SHV,SHV,DMA,DMA/1] vs golden [DPU,DPU,SHV,SHV,DMA,DMA/1]).
+  All other DIFF rows (buffer.Constant / task.dma / dpu.invariant /
+  managedBarrier / mapped_inference / perf.metrics / the rela
+  mirrors) are size-equal CONTENT ripples of that population.
 - **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
   (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
 - The three tail GAP members (247/248/249) — census-neutral on qwen
@@ -1198,16 +1208,144 @@ reference ALSO shrinks between the legalizer exit and the enqueue
 them is `OptimizeBarriersSlotsUsage`** (translated, never probed on
 qwen).
 
-**THE RANKED ROUND-10 ENTRY**: (1) `OptimizeBarriersSlotsUsage` on
-qwen — capture the reference's own LOG_TRACE
-(LOG_FILTER=optimize-barriers-slots-usage via q8-ref-enq-trace.sh),
-add the matching probe to our translation (its barrier merges are
-the only wait/update mutations left unverified between the
-legalizer and the enqueue; the prediction: the 23 boundary-flag
-deltas + the 183/184/185 class are its merge decisions, and
-workItem lands size-equal — 2593 → 2759); (2) fix the
-q8-enq-trace-diff ref parser's remaining "start barrier" residue;
-(3) THE GATE (`vpux-diff` IDENTICAL) + land it as a test.
+## (f.13) THE ROUND-10 REPORT — THE LEGALIZER BOUNDARY-ARM FANOUT ROOT (getBoundaryTaskPairsMissingDepInBetween'S MISSING isDepFromTaskAToTaskB FILTER); THE OBSU INPUT EXACT; THE workItem −166 RE-IDENTIFIED AS THE KNOWN WLM-TAIL MODEL REMAINDER
+
+Round 10 followed the ranked entry (OBSU as the last unverified member
+between the legalizer and the enqueue) with a NEW reference capture
+and a new probe — and the pass's own trace REVERSED the premise twice
+before the actual root fell out of the legalizer one member EARLIER
+than the enqueue.
+
+**THE INSTRUMENT.** `OV_NPU_LOG_LEVEL=LOG_TRACE` +
+`IE_NPU_LOG_FILTER='global|barrier-info' bash scripts/q8-ref-enq-trace.sh
+q10-ref-obsu2` (335 MB, 3.37 M lines kept): the reference's own
+barrier-info builds are the ground truth — and the LOAD-BEARING capture
+detail: `BarrierInfo`'s logger `Logger::global().nest("barrier-info")`
+(barrier_info.cpp:30-37) inherits the GLOBAL logger's level — the
+`--config LOG_LEVEL` raises only the vpux-compiler pass chain, so
+WITHOUT the env the capture prints 7 lines. With it, every barrier-info
+build in the pipeline is visible: per-pass markers ("Started X pass" —
+the global logger) plus per-edge `Add producer/consumer` lines — and
+the reference's OBSU input build is at the pass marker, its
+enqueue-pass build+handler wiring after it.
+
+**THE ZEOLITE_DEBUG_OBSU probe (read-only, byte-pinned: the r10a probe
+blob sha256 == r9m's `d3a6ac3b…`)**: the per-barrier PRE/POST
+producer+consumer dumps at the OBSU pass + the SPLIT-PRE/LEG-PRE edge
+dumps at the split pass entry / every `initialize_for_legalization`
+re-init (the legalizer re-inits 4×+, the split's SHV arm 1×) + the
+findRedundantDependencies scan evidence (`FRD-p/FRD-c bar {b} iter
+[…] sorted […] remove […]`). `scripts/q10-obsu-trace-diff.py` (NEW,
+streaming/4G) compares both sides; `scripts/q10-obsu-trace-diff.py`'s
+ref parser cuts a build at the first `Build task control map` line —
+the OBSU window's temp-FIFO barriers (indices 7004..8839) add+remove
+their own edges inside `buildTaskControlMap` and would otherwise
+pollute the input state (the first parse reported 8,840 phantom
+barriers until cut).
+
+**THE ATTRIBUTION, walk back one dump at a time.** The OBSU input
+diverged by **+2,608 ours-extra producers over 1,158 barriers**
+(consumers EXACT: 14,362 = 14,362). The scan-order suspect from the C++
+(`findRedundantDependencies` sorts its dependencies — barrier_info.cpp
+:3439-3440; ours post-SmallSet-port did not) was REFUTED by the probe:
+iter == sorted in ALL 14,007 FRD scans on qwen. The LEG-PRE bracket
+dumps then decomposed the legalizer phase-by-phase — our re-init states
+mirror the reference EXACTLY through its boundary arm (14,192 entry /
+14,179 post-long-dep / 14,243 mid — vs the reference builds
+14,192/14,179/14,183/14,243), then the post-boundary-arm dump jumped
+to **16,853** where the reference lands 14,245: the +2,610 producers
+are created by OUR LEGALIZER'S BOUNDARY TASK ARM — the round-9 "ours
+⊇ ref at the legalizer's final init" residue, now pinned to the member.
+
+**THE ROOT (citation-diffed).** `getBoundaryTaskPairsMissingDepInBetween`
+(barrier_pages_split.cpp:1200-1236) SKIPS pairs whose dependency already
+exists — `if (isDepFromTaskAToTaskB(task1, task2)) continue;` (:1228-1232);
+the reference collects **2 pairs** on qwen (its own wlm-legalize LOG_TRACE,
+q8-ref-wlml.log:88072). Our translation pushed **every** cross-page
+boundary pair (885 page transitions × the per-FIFO first/last product
+≈ 2,610 pairs) into `legalizeDepsForBoundaryTasks` — one `addProducer`
+each (the round-8 "2,236-vs-2,171 boundary sets" symptom was these
+spurious producer edges feeding the enqueue's structure, at a coarse
+instrument). FIXED 1:1: the `is_dep_from_task_a_to_task_b` filter with
+the DepCache (the same machinery `are_boundary_tasks_from_neighbor_
+pages_dependent` — the ARM'S OWN GATE — already carried; the filter is
+on the same dependency predicate the gate uses). Bonus 1:1:
+`is_split_to_pages_valid` now checks BOTH arms (cpp:1264-1278 — ours
+checked only areNoDepsGoingBeyondNeighborPage).
+
+**THE VERIFICATION.** (1) our OBSU input == the reference's OBSU input
+**EXACT — 0 deltas over 7,004 barriers** (14,245 producers / 14,362
+consumers, edge for edge); the OBSU brackets are byte-identical
+([0,1994]/[1995,4021]/[4022,6045]/[6046,7003], consumers …,7002); our
+OBSU output producers 13,977 == the reference's exactly. (2) the
+enqueue per-task trace (ZEOLITE_DEBUG_ENQ walk r10d vs the reference's
+q8-ref-enq.log) COLLAPSED to the 4 recorded parser-residue tasks
+(130/131/133/135 — the "Enqueue task at bootstrap" spelling both sides
+agree on) plus 3 no-effect differences (pages 0/1 tasks 136/137/138
+which ours classifies boundary — page-0 DMAs bootstrap either way);
+the round-9 183/184/185 class is GONE, the "ours 2,169-vs-ref 2,192
+flag" class is GONE (the true per-task comparison: 2,171 ref-boundary
+vs 2,174 ours, the 3 extras no-effect). (3) the blob changed
+`d3a6ac3b…` → `339105b0…` with the filter as the only functional delta
+— the point-blank mutation check.
+
+**THE DIFF STATE after the fix (machine-verified, the 158 rows):**
+12 DIFF / 146 OK, every section SIZE-EQUAL except `program.workItem`
+−10,624 (165,952 vs 176,576; ours 2,593 vs 2,759) — blob
+1,530,546,112, now **−10,624 clean** (the only size delta in the whole
+LEDGER). The content ripples unchanged in offset class
+(buffer.Constant +467,355,520; task.dma +248/1584; dpu.invariant
++22,582; managedBarrier +904).
+
+**THE ENQUEUE-WIRING MYTH CLOSED (two 735-MB reference IR dumps).**
+`ORDER=AFTER q2-probe.sh OptimizeBarriersSlotsUsage q10-obsu-after` +
+`ORDER=BEFORE q2-probe.sh FindWlmEnqueueBarrierWithPages q10-enq-before`:
+the two dumps are per-task structurally IDENTICAL (17,270 tasks, the
+same (wait-count, update-count) multiset at every task) — UpdateSwKernel
+Params (softmax-only) and the canonicalizer change NOTHING between the
+OBSU and the enqueue. The reference's enqueue-pass build count that
+looks like "+1,987 consumers" is the pass's OWN wiring
+(`getAndLegalizeEnqueueBarrierData`'s per-page addConsumer loop,
+:3502-3510) — OUR TRANSLATION ALREADY CARRIES IT 1:1 (the
+find_wlm_enqueue_barrier_with_pages.rs wiring loop + update_ir). The
+rounds-8/9 "missing/shifted page-crossing update edges" hypothesis is
+DEAD: all barrier-graph state from the legalizer THROUGH the enqueue
+classification is now reference-exact.
+
+**THE workItem −166, RE-IDENTIFIED (the honest remainder).** With the
+whole barrier layer converged, the q8-wi-barrier-attribution census
+reads clean and RECURRING: at ~118 enqueue-barrier sites the golden
+carries an EXTRA DPU work item (sometimes +SHV×2) — e.g. barrier 37:
+ours `[DPU,SHV,SHV,DMA,DMA/1]` vs golden `[DPU,DPU,SHV,SHV,DMA,DMA/1]`
+— ours −151 DPU / −15 SHV / −1 DMA. This is our KNOWN corpus-scoped
+work-item MODEL (wlm_sections.rs: "one work item per DMA descriptor
+LIST then one per compute task… the full AddBootstrapWorkItems/
+UnrollEnqueueOps translation is the named remainder") diverging from
+the reference's WLM-tail chain — GroupExecOps → AddEnqueueOps →
+SplitEnqueueOps → LinkEnqueueOpsForSameBarrier → LinkEnqueueTargets →
+AddBootstrapWorkItems → UnrollEnqueueOps (each unrolled EnqueueOp =
+one work item; a run SPLITS where the enqueue chain breaks, the extra
+DPU splits at those sites). The barrier layer no longer feeds it false
+inputs — the round-11 entry is the tail chain itself.
+
+**THE RANKED ROUND-11 ENTRY**: (1) translate the WLM-tail enqueue
+chain 1:1 — start by reading `add_enqueue_ops.cpp` + `split_enqueue_
+ops.cpp` + `link_enqueue_ops_for_same_barrier.cpp` + `add_bootstrap_
+work_items.cpp` (~the whole VPUMI40XX/passes family) to find the
+SPLIT PREDICATE that creates the second DPU run at the attribution
+sites (the per-barrier instrument already carries the per-site
+signature); prediction: workItem 2,593 → 2,759 size-equal → THEN THE
+GATE (all other sections are content ripples of the work-item
+population, per the round-6 precedent). (2) the ±2
+LayoutCast/PermuteCast kind-swap + loc-naming skew (unchanged). (3)
+the three tail GAP members (census-neutral) + the q8-enq-trace-diff
+parser residue (4 tasks).
+
+Instruments kept under `refdump/qwen/`: q10-ref-obsu2.log (the
+335-MB reference barrier-info trace), q10-obsu-after.ir +
+q10-enq-before.ir (the 735-MB pair that pinned USKP+canonicalizer as
+no-ops), the fine r10c blob+log (the fixed round state), the committed
+ZEOLITE_DEBUG_OBSU probe + scripts/q10-obsu-trace-diff.py.
 
 Instruments kept under `refdump/qwen/`: q9-ref-{split,insbar,pwlm,
 sched}.log (the reference's own per-pass LOG_TRACES — the boundary
@@ -1292,3 +1430,55 @@ outputs). Instruments kept under `refdump/qwen/`: q9-ref-{sched,
 split,insbar,pwlm}.log, the r9m blob+log pair + the r9j enq log,
 docs/data/census/q9-sim-costs.tsv (committed), the four q9 scripts
 + the q8 parser extension.
+
+## (s) Reproduce (round 10)
+
+```
+# THE REFERENCE TRACE (the round-10 ground truth — the capture detail
+# that took a retry: BarrierInfo's logger hangs off Logger::global(),
+# whose level ONLY OV_NPU_LOG_LEVEL raises — --config LOG_LEVEL covers
+# just the pass chain; without the env the capture prints 7 lines):
+OV_NPU_LOG_LEVEL=LOG_TRACE LOG_FILTER='global|barrier-info' \
+    bash scripts/q8-ref-enq-trace.sh q10-ref-obsu2   # 335 MB kept
+# OUR PROBE (read-only, blob-pinned: sha256 == r9m's):
+ZEOLITE_DEBUG_OBSU=1 scripts/qg-walk.sh qwen-ours-r10a   # the pre-fix
+    # state: PRE = ref INPUT + 2,608 extra producers over 1,158 barriers
+# the diff instrument (streaming, heavy-run 4G; the ref parser cuts a
+# build at the first 'Build task control map' line — the temp-FIFO
+# barriers would pollute the input state):
+python3 scripts/q10-obsu-trace-diff.py q10-ref-obsu2.log <probe-walk>.log
+# the USKP/canonicalizer no-op proof (two 735-MB reference IR dumps):
+ORDER=AFTER  bash scripts/q2-probe.sh OptimizeBarriersSlotsUsage     q10-obsu-after
+ORDER=BEFORE bash scripts/q2-probe.sh FindWlmEnqueueBarrierWithPages q10-enq-before
+#   -> per-task structurally IDENTICAL (the same (waits,updates)
+#      multiset at every one of the 17,270 tasks)
+# THE FIXED WALK + the convergence chain:
+ZEOLITE_DEBUG_OBSU=1 scripts/qg-walk.sh qwen-ours-r10c  # blob 339105b0…
+python3 scripts/q10-obsu-trace-diff.py q10-ref-obsu2.log qwen-ours-r10c.log
+    # INPUT-state (ref vs our PRE): 0 barrier-index deltas of 7004
+    # (14,245/14,362 edge-for-edge EXACT); brackets byte-identical
+ZEOLITE_DEBUG_ENQ=1 scripts/qg-walk.sh qwen-ours-r10d
+python3 scripts/q8-enq-trace-diff.py q8-ref-enq.log <enq-walk>.log
+    # 3,874 (r8) -> 7 (r9) -> 4 deltas (the recorded parser residue;
+    # tasks 136/137/138 differ in the no-effect boundary flag)
+python3 scripts/q8-wi-barrier-attribution.py <ours>.blob …/qwen-genai.blob
+    # ours 2593 / golden 2759 wis; the recurring split-site signature
+    # (ours [DPU,SHV,SHV,DMA,DMA/1] vs golden [DPU,DPU,SHV,SHV,DMA,DMA/1])
+# THE GATE STATE:
+zeolite vpux-diff …/qwen-ours-r10c.blob …/genai/qwen-genai.blob
+    # 12 DIFF/146 OK; every section SIZE-EQUAL except
+    # program.workItem -10,624 — the WLM-tail model remainder
+    # (the round-11 entry, ranked in (g))
+```
+
+Gates round 10: `cargo test --release` **1361/0 over 71 suites**
+(twice; the five corpus byte gates green — the filter fix does not
+fire on any corpus model, exactly like the reference's own 2-pair
+behavior; the ds_* tests untouched/dormant), fmt clean, `zeolite
+blob` sha256 `795525b2…c96` EXACT (twice, fresh paths, under
+~/.cache/zeolite/blobgate/r10). Instruments kept under
+`refdump/qwen/`: q10-ref-obsu2.log, q10-obsu-after.ir +
+q10-enq-before.ir, the fine r10c blob+log pair; the committed
+ZEOLITE_DEBUG_OBSU probe (PRE/POST + SPLIT-PRE/LEG-PRE brackets +
+FRD scan evidence) and scripts/q10-obsu-trace-diff.py; the
+regenerable probe blobs (r10a/r10b/r10d) deleted after verification.

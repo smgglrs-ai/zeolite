@@ -3983,13 +3983,29 @@ impl BarrierInfo {
         ctx: &IrContext,
         consider_task_fifo_dependency: bool,
     ) {
+        let obsu_probe_on =
+            crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_active();
         for task_block_index in 0..self.get_control_graph_block_count() {
             let (task_control_map, control_map_offset) =
                 self.build_task_control_map(task_block_index, consider_task_fifo_dependency, false);
 
             let block_update_barriers =
                 self.get_barriers_for_task_block(task_block_index, true, false, true);
-            for barrier_idx in block_update_barriers {
+            if obsu_probe_on {
+                if block_update_barriers.is_empty() {
+                    crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_probe(
+                        &format!("No update barriers found in tasks block {task_block_index}"),
+                    );
+                } else {
+                    crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_probe(&format!(
+                        "Optimize producers for barrier range [{}, {}] in tasks block {task_block_index}",
+                        block_update_barriers.first().unwrap(),
+                        block_update_barriers.last().unwrap()
+                    ));
+                }
+            }
+            for barrier_idx in &block_update_barriers {
+                let barrier_idx = *barrier_idx;
                 let barrier_producers = self.get_barrier_producers(barrier_idx).clone();
                 let producers_to_remove = Self::find_redundant_dependencies(
                     self,
@@ -3998,12 +4014,37 @@ impl BarrierInfo {
                     &barrier_producers,
                     true,
                 );
+                if obsu_probe_on {
+                    let iter: Vec<usize> = barrier_producers.iter().copied().collect();
+                    let mut sorted = iter.clone();
+                    sorted.sort_unstable();
+                    let rm: Vec<usize> = producers_to_remove.iter().copied().collect();
+                    crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_probe(
+                        &format!(
+                            "FRD-p bar {barrier_idx} iter {iter:?} sorted {sorted:?} remove {rm:?}"
+                        ),
+                    );
+                }
                 self.remove_producers(barrier_idx, &producers_to_remove);
             }
 
             let block_wait_barriers =
                 self.get_barriers_for_task_block(task_block_index, false, true, false);
-            for barrier_idx in block_wait_barriers {
+            if obsu_probe_on {
+                if block_wait_barriers.is_empty() {
+                    crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_probe(
+                        &format!("No wait barriers found in tasks block {task_block_index}"),
+                    );
+                } else {
+                    crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_probe(&format!(
+                        "Optimize consumers for barrier range [{}, {}] in tasks block {task_block_index}",
+                        block_wait_barriers.first().unwrap(),
+                        block_wait_barriers.last().unwrap()
+                    ));
+                }
+            }
+            for barrier_idx in &block_wait_barriers {
+                let barrier_idx = *barrier_idx;
                 let barrier_consumers = self.get_barrier_consumers(barrier_idx).clone();
                 let consumers_to_remove = Self::find_redundant_dependencies(
                     self,
@@ -4012,6 +4053,17 @@ impl BarrierInfo {
                     &barrier_consumers,
                     false,
                 );
+                if obsu_probe_on {
+                    let iter: Vec<usize> = barrier_consumers.iter().copied().collect();
+                    let mut sorted = iter.clone();
+                    sorted.sort_unstable();
+                    let rm: Vec<usize> = consumers_to_remove.iter().copied().collect();
+                    crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_probe(
+                        &format!(
+                            "FRD-c bar {barrier_idx} iter {iter:?} sorted {sorted:?} remove {rm:?}"
+                        ),
+                    );
+                }
                 self.remove_consumers(barrier_idx, &consumers_to_remove);
             }
         }

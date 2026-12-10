@@ -119,6 +119,14 @@ impl PageSplitHandler {
         allow_deps_change: bool,
     ) -> PageSplitHandler {
         let mut barrier_info = BarrierInfo::new(ctx, func);
+
+        // ZEOLITE_DEBUG_OBSU — the LEGALIZER-ENTRY edge state (the
+        // upstream bracket: round-10's ours-extra producers)
+        crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_dump_edges(
+            "LEG-PRE",
+            &barrier_info,
+        );
+
         barrier_info.build_task_queue_type_map(ctx);
         let func_block = ctx.exec_body_block(func);
         let task_queue_type_map = get_task_op_queues(ctx, func_block, 1, None);
@@ -1137,12 +1145,22 @@ impl PageSplitHandler {
         true
     }
 
-    /// getBoundaryTaskPairsMissingDepInBetween (:1200-1236).
-    fn boundary_task_pairs_missing_dep_in_between(&self) -> Vec<(usize, usize)> {
+    /// getBoundaryTaskPairsMissingDepInBetween (:1200-1236) — the
+    /// isDepFromTaskAToTaskB FILTER is load-bearing (cpp:1228-1232):
+    /// pairs whose dependency already exists are SKIPPED; only
+    /// missing-dep pairs are collected (the reference finds 2 on
+    /// qwen; the round-10 unfiltered push fanned ~2,610 spurious
+    /// addProducer edges into the legalizer's boundary arm — the
+    /// +2,608 ours-extra OBSU-input producers, the workItem root).
+    fn boundary_task_pairs_missing_dep_in_between(
+        &mut self,
+        ctx: &IrContext,
+    ) -> Vec<(usize, usize)> {
         let mut pairs = Vec::new();
         if self.page_count <= 2 {
             return pairs;
         }
+        let mut cache: DepCache = None;
         for page_ind in 0..self.page_count - 2 {
             let page_pairs: Vec<(usize, usize)> = self.boundary_per_page_per_fifo[page_ind]
                 .values()
@@ -1155,7 +1173,12 @@ impl PageSplitHandler {
                 .collect();
             for page_first_last in &page_pairs {
                 for next_page_first_last in &next_page_pairs {
-                    pairs.push((page_first_last.1, next_page_first_last.0));
+                    let task1 = page_first_last.1;
+                    let task2 = next_page_first_last.0;
+                    if self.is_dep_from_task_a_to_task_b(ctx, task1, task2, &mut cache) {
+                        continue;
+                    }
+                    pairs.push((task1, task2));
                 }
             }
         }
@@ -1163,7 +1186,7 @@ impl PageSplitHandler {
     }
 
     /// legalizeDepsForBoundaryTasks (:1237-1263).
-    fn legalize_deps_for_boundary_tasks(&mut self, pairs: &[(usize, usize)]) {
+    fn legalize_deps_for_boundary_tasks(&mut self, ctx: &IrContext, pairs: &[(usize, usize)]) {
         for &(task_src, task_dst) in pairs {
             let mut wait_bars: Vec<usize> = self
                 .barrier_info
@@ -1184,19 +1207,28 @@ impl PageSplitHandler {
             let wait_bar = *wait_bars
                 .first()
                 .expect("Task has no wait barrier to connect to");
+            wlml_probe(&format!(
+                "Create dependency from task {task_src}(page {}) to task {task_dst}(page {})",
+                self.task_page[task_src], self.task_page[task_dst]
+            ));
             self.barrier_info.add_producer(wait_bar, task_src);
         }
     }
 
     /// legalizeBoundaryTasksForBarrierPagesSplit (:4109-4114).
-    pub fn legalize_boundary_tasks_for_barrier_pages_split(&mut self) {
-        let pairs = self.boundary_task_pairs_missing_dep_in_between();
-        self.legalize_deps_for_boundary_tasks(&pairs);
+    pub fn legalize_boundary_tasks_for_barrier_pages_split(&mut self, ctx: &IrContext) {
+        let pairs = self.boundary_task_pairs_missing_dep_in_between(ctx);
+        wlml_probe(&format!(
+            "  Number of boundary task pairs missing dep in between: {}",
+            pairs.len()
+        ));
+        self.legalize_deps_for_boundary_tasks(ctx, &pairs);
     }
 
-    /// isSplitToPagesValid (:1264-1278).
-    pub fn is_split_to_pages_valid(&self) -> bool {
+    /// isSplitToPagesValid (:1264-1278) — BOTH checks.
+    pub fn is_split_to_pages_valid(&mut self, ctx: &IrContext) -> bool {
         self.are_no_deps_going_beyond_neighbor_page()
+            && self.are_boundary_tasks_from_neighbor_pages_dependent(ctx)
     }
 
     /// verifyTaskBarrierPagesAreValid (:3611-3635).
@@ -1370,7 +1402,7 @@ impl Pass for WlmLegalizeSplitGraphToPagesPass {
             // :127-146 — the boundary-task dependency family
             if !handler.are_boundary_tasks_from_neighbor_pages_dependent(ctx) {
                 wlml_probe("  Legalize dependency for boundary tasks");
-                handler.legalize_boundary_tasks_for_barrier_pages_split();
+                handler.legalize_boundary_tasks_for_barrier_pages_split(ctx);
                 handler.ensure_barrier_has_producer();
                 let found_redundant_barriers = handler.cleanup_redundant_barriers();
 
@@ -1405,7 +1437,7 @@ impl Pass for WlmLegalizeSplitGraphToPagesPass {
             handler.verify_no_cyclic_deps(ctx);
             handler.verify_task_pages_are_never_decreasing_on_queue();
             assert!(
-                handler.is_split_to_pages_valid(),
+                handler.is_split_to_pages_valid(ctx),
                 "Split to pages is not valid"
             );
 

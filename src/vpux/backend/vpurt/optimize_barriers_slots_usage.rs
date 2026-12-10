@@ -25,6 +25,53 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPURT.OptimizeBarriersSlotsUsage";
 
+/// ZEOLITE_DEBUG_OBSU — the round-10 probe (read-only, zero
+/// behavior): the per-barrier PRE/POST producer+consumer state and
+/// the findRedundantDependencies scan evidence (TaskSet iteration
+/// order vs the reference's explicit llvm::sort), compared against
+/// the reference's own barrier-info LOG_TRACE
+/// (q10-ref-obsu.log) by scripts/q10-obsu-trace-diff.py.
+pub(crate) fn obsu_probe(line: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("ZEOLITE_DEBUG_OBSU").is_ok()) {
+        eprintln!("[obsu] {line}");
+    }
+}
+
+/// scopes the barrier_info probe lines to THIS pass (the removal
+/// helpers are shared with BarrierOptimization — the reference logs
+/// both through the same barrier-info logger; ours tags by caller).
+thread_local! {
+    pub(crate) static OBSU_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn obsu_active() -> bool {
+    OBSU_ACTIVE.with(|f| f.get())
+}
+
+/// ZEOLITE_DEBUG_OBSU — the shared edge-state dump (PRE/POST + the
+/// upstream brackets: the split entry, the legalizer entry).
+pub(crate) fn obsu_dump_edges(tag: &str, barrier_info: &BarrierInfo) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("ZEOLITE_DEBUG_OBSU").is_ok()) {
+        for b in 0..barrier_info.get_num_of_barrier_ops() {
+            let mut p: Vec<usize> = barrier_info
+                .get_barrier_producers(b)
+                .iter()
+                .copied()
+                .collect();
+            let mut c: Vec<usize> = barrier_info
+                .get_barrier_consumers(b)
+                .iter()
+                .copied()
+                .collect();
+            p.sort_unstable();
+            c.sort_unstable();
+            obsu_probe(&format!("{tag} bar {b} P {p:?} C {c:?}"));
+        }
+    }
+}
+
 /// barrier_legalization_utils.cpp:147-157.
 pub fn count_independent_task_executors(config: &QueueConfig) -> usize {
     let dma_channels = 2; // getDMAChannelsWithIndependentLinkAgents(NPU40XX) = {DDR, CMX}
@@ -64,9 +111,20 @@ impl Pass for OptimizeBarriersSlotsUsagePass {
             let mut barrier_info = BarrierInfo::new(module, func);
             barrier_info.build_task_queue_type_map(module);
 
+            // ZEOLITE_DEBUG_OBSU — the PRE state (the OBSU input; the
+            // reference's own build trace under the pass marker)
+            obsu_dump_edges("PRE", &barrier_info);
+            OBSU_ACTIVE.with(|f| f.set(true));
+
             // :42-44 — the redundant producer/consumer removal (the
             // task FIFO dependency considered)
             barrier_info.remove_redundant_barrier_producers_and_consumers(module, true);
+
+            // ZEOLITE_DEBUG_OBSU — the POST state (the OBSU output;
+            // the reference's next build carries it)
+            obsu_dump_edges("POST", &barrier_info);
+            OBSU_ACTIVE.with(|f| f.set(false));
+
             barrier_info.update_ir(module);
             barrier_info.clear_attributes(module);
 

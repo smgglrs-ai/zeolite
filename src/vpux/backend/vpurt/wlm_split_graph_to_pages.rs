@@ -401,6 +401,13 @@ impl Pass for WlmSplitGraphToPagesPass {
 
             let mut barrier_info = BarrierInfo::new(module, func);
 
+            // ZEOLITE_DEBUG_OBSU — the SPLIT-ENTRY edge state (the
+            // upstream bracket: round-10's ours-extra producers)
+            crate::vpux::backend::vpurt::optimize_barriers_slots_usage::obsu_dump_edges(
+                "SPLIT-PRE",
+                &barrier_info,
+            );
+
             // safeRunOnFunc :162 — order, then assign
             order_execution_tasks_and_barriers(module, func, &mut barrier_info, true)?;
             barrier_info.build_task_queue_type_map(module);
