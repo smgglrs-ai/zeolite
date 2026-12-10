@@ -714,7 +714,15 @@ pub fn build_lower_vpuip2_elf_pipeline_40xx() -> Vec<BackendEntry> {
 pub fn elf_subset_pipeline_vpumi() -> Vec<BackendEntry> {
     vec![
         gap("VPUMI40XX.ReorderMappedInferenceOps", "dialect/VPUMI40XX/transforms/passes/reorder_mapped_inference_ops.cpp"),
-        gap("VPUMI40XX.GroupExecutionOps", "dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp"),
+        // stage38-regdebt FLIP — ROUND-11 (the enqueue-split chain
+        // LANDED): GroupExecutionOps' metadata-capacity execution
+        // groups are computed over the enqueue queues (work_items.rs
+        // `exec_groups` — getNextUntil bounded by the /2 constraints,
+        // group_exec_ops.cpp:154-240; the boundary semantics ARE the
+        // reference's own ExecutionGroupAnalysis packing), the same
+        // groups the fetch placeholders carry (exec_group_idx) and
+        // ResolveWLMTaskLocation iterates (task_locations.rs)
+        gap("VPUMI40XX.GroupExecutionOps", "dialect/VPUMI40XX/transforms/passes/group_execution_ops.cpp — the group model lives in elf_out/work_items.rs + task_locations.rs (round 11)"),
         // stage38-regdebt FLIP: the fetch-task executor/group model is
         // implemented in the emitter-side WLM placeholder pass
         // (add_placeholder_fetch_dmas_pwlm.rs:49-53,
@@ -758,7 +766,17 @@ pub fn elf_subset_pipeline_vpumi() -> Vec<BackendEntry> {
             "dialect/VPUMI40XX/transforms/passes/add_bootstrap_work_items.cpp:78-111",
         ),
         // :121-123 — SplitEnqueueOps (mode != FWLM_V1)
-        gap("VPUMI40XX.SplitEnqueueOps", "dialect/VPUMI40XX/transforms/passes/split_enqueue_ops.cpp"),
+        // ROUND-11 (the enqueue-split chain LANDED): every DPU/SHV
+        // enqueue run cuts at the metadata-capacity execution-group
+        // markers (work_items.rs — split_enqueue_ops.cpp:60-89; each
+        // split = one more work item; the pieces keep the barrier +
+        // the list position), and the variant/invocation link chains
+        // cut at the same markers (task_sections.rs)
+        emitter(
+            "VPUMI40XX.SplitEnqueueOps",
+            "src/vpux/elf_out/work_items.rs",
+            "dialect/VPUMI40XX/transforms/passes/split_enqueue_ops.cpp:60-89",
+        ),
         gap("VPUMI40XX.UpdateFetchDMAForSkipDMAs", "dialect/VPUMI40XX/transforms/passes/update_fetch_dma_for_skip_dmas.cpp"),
         // stage38-regdebt FLIP: the task-link/chain-head model is
         // implemented in the emitter (work_items.rs:20-23 + the
