@@ -1725,6 +1725,14 @@ fn fold_const_declare(
     if ctx.op(def).name != OpName::new("const", "Declare") {
         return None;
     }
+    // QWEN R12 debug (ZEOLITE_DEBUG_CSTFOLD): capture the fold's
+    // element/storage state BEFORE out_ty moves into the new op
+    let dbg = std::env::var("ZEOLITE_DEBUG_CSTFOLD").ok().map(|_| {
+        (
+            ctx.value(input).ty.elem_type,
+            out_ty.elem_type,
+        )
+    });
     let content = ctx.op(def).attrs.get("content").cloned();
     let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
@@ -1743,14 +1751,11 @@ fn fold_const_declare(
     // stamp_const_transform; the reorder kind stays materialized,
     // the recorded print gap)
     // QWEN R12 debug (ZEOLITE_DEBUG_CSTFOLD): the fold census trace
-    if std::env::var("ZEOLITE_DEBUG_CSTFOLD").is_ok() {
+    if let Some((in_elem, out_elem)) = dbg {
         eprintln!(
-            "cstfold: kind {kind} in_elem {:?} out_elem {:?} storage_def {:?} new_storage {:?} loc {base_loc}",
-            ctx.value(input).ty.elem_type,
-            out_ty.elem_type,
+            "cstfold: kind {kind} in_elem {in_elem:?} out_elem {out_elem:?} storage_def {:?} new_storage {:?} loc {base_loc}",
             crate::vpux::dialect::ie::storage_elem_of(ctx, def),
             crate::vpux::dialect::ie::storage_elem_of(ctx, new),
-            base_loc
         );
     }
     match kind {
