@@ -2741,6 +2741,46 @@ fn main() {
                     );
                 }
             };
+            // ROUND-17 (q17): ZEOLITE_DSIE_USE_TRACE=<substr> — after
+            // EVERY member, every op whose loc contains the substr prints,
+            // per operand, that operand VALUE's USER list in use-list
+            // order (short loc tags). The o_proj/KV 12-band use-list
+            // hunt: the band re-creation order at uniquify member 210 is
+            // getUsers() (the use list, newest-first); the r17a unit repro
+            // proves the second rewrite inverts DESC->ASC on an untouched
+            // list, so the real walk's DESC product means some member
+            // between 200 and 210 mutates the root's use-list order —
+            // this trace names the member.
+            let use_trace: Option<String> = std::env::var("ZEOLITE_DSIE_USE_TRACE")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let use_trace_fn = |ctx: &zeolite::vpux::ir::IrContext, i: usize| {
+                let sub = use_trace.as_deref().unwrap_or("");
+                let tag = |o: zeolite::vpux::ir::OpId| -> String {
+                    let od = ctx.op(o);
+                    let loc = od.loc.clone().unwrap_or_default();
+                    let short = match loc.rfind("MatMul") {
+                        Some(p) => format!("{}:{}", od.name.op, &loc[p + 6..]),
+                        None => format!("{}:{}", od.name.op, loc.rsplit('/').next().unwrap_or("?")),
+                    };
+                    short
+                };
+                for op in ctx.walk_block(ctx.module_block()) {
+                    let od = ctx.op(op);
+                    if !od.loc.as_deref().map(|l| l.contains(sub)).unwrap_or(false) {
+                        continue;
+                    }
+                    for (k, &v) in od.operands.iter().enumerate() {
+                        let users: Vec<String> = ctx.users(v).into_iter().map(|u| tag(u)).collect();
+                        println!(
+                            "vpux-dsie: USETRACE[{i:3}] {} opnd[{k}] n={:<2} [{}]",
+                            tag(op),
+                            users.len(),
+                            users.join(" ")
+                        );
+                    }
+                }
+            };
             let mul_audit_fn = |ctx: &zeolite::vpux::ir::IrContext| {
                 use std::collections::BTreeMap;
                 let mut rows: BTreeMap<String, usize> = BTreeMap::new();
@@ -2833,6 +2873,9 @@ fn main() {
                                 pre = post;
                                 if trace_loc.is_some() {
                                     trace_loc_fn(&ctx, i);
+                                }
+                                if use_trace.is_some() {
+                                    use_trace_fn(&ctx, i);
                                 }
                                 if mul_audit.as_deref() == Some(i.to_string().as_str()) {
                                     mul_audit_fn(&ctx);

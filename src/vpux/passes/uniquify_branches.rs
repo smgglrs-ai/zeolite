@@ -1538,6 +1538,139 @@ mod tests {
         assert!(hoisted_pos < first_band);
     }
 
+    /// THE ROUND-17 REPRO CANDIDATE (the o_proj/KV 12-band double
+    /// rewrite): the reference fires TWICE on the o_proj band — the
+    /// member-200 MoveAffineReshapeBeforeSlice hoist (2D ASC band →
+    /// 4D DESC band over the hoisted AR, r3-tree 25_10→28_13), then
+    /// the member-210 MoveReorderBeforeSlice hoist (the DESC band,
+    /// per-slice Reorders inserted by transpose-to-permute-cast +
+    /// adjust-layouts, → 4D ASC band over the hoisted Reorder,
+    /// 28_13→29_14). Each re-creation inverts the band (the use list
+    /// is newest-first, the advancing anchor walks it front-first).
+    /// This test runs BOTH rewrites back-to-back and pins the SECOND
+    /// product: DESC entering ⇒ ASC re-created (the reference's IE-exit
+    /// "two ASC 12-groups"). Ours re-creates DESC (the measured r16c
+    /// walk) if any use-list mutation between the two rewrites breaks
+    /// the newest-first invariant.
+    #[test]
+    fn reslice_twice_inverts_back_to_asc() {
+        let mut ctx = IrContext::default();
+        let root = ctx.root_op;
+        let region = ctx.op(root).regions[0];
+        let blk = ctx.region(region).blocks[0];
+        let input = ctx.add_block_arg(blk, f16(vec![1, 384], DimsOrder::from_num_dims(2)));
+        // the 2D ASC band: slice_0, slice_1, slice_2
+        let mut slices = Vec::new();
+        for i in 0..3i64 {
+            slices.push(make_slice(
+                &mut ctx,
+                blk,
+                input,
+                vec![1, 128],
+                vec![0, i * 128],
+                &format!("slice_{i}"),
+            ));
+        }
+        // each slice feeds the SAME AffineReshape (the input_reshape):
+        // [1,128] -> [1,128,1,1], dim 1 splitting into dims 1,2,3
+        let mk_ar = |ctx: &mut IrContext, slice_out: ValueId| {
+            let ar = create_op_at(
+                ctx,
+                OpName::new("IE", "AffineReshape"),
+                vec![slice_out],
+                vec![f16(vec![1, 128, 1, 1], DimsOrder::NCHW)],
+                Some("ar".into()),
+                InsertPos::BlockEnd(blk),
+            );
+            ctx.set_attr(
+                ar,
+                "dim_mapping",
+                ie::ar_dim_mapping_attr(&[vec![0], vec![1, 2, 3]]),
+            );
+            ctx.set_attr(ar, "shape_value", Attribute::IntArray(vec![1, 128, 1, 1]));
+            ar
+        };
+        let mut ars = Vec::new();
+        for &s in &slices {
+            let out = ctx.op(s).results[0];
+            ars.push(mk_ar(&mut ctx, out));
+        }
+        // FIRST rewrite: the member-200 AR hoist
+        let mut rw = PatternRewriter::new(&mut ctx);
+        let ar_pattern = MoveLayerBeforeSlice {
+            kind: LayerKind::AffineReshape,
+        };
+        assert!(ar_pattern.match_and_rewrite(ars[0], &mut rw).unwrap());
+        let mut band_offs = |ctx: &IrContext, root_v: ValueId| -> Vec<i64> {
+            ctx.block(blk)
+                .ops
+                .iter()
+                .copied()
+                .filter(|&o| ctx.op(o).name == slice(ctx) && ctx.op(o).operands[0] == root_v)
+                .map(|s| int_array(ctx, s, "static_offsets").unwrap()[1])
+                .collect()
+        };
+        let hoisted_ar = ctx
+            .users(input)
+            .into_iter()
+            .find(|o| ctx.op(*o).name == OpName::new("IE", "AffineReshape"))
+            .unwrap();
+        assert_eq!(
+            band_offs(&ctx, ctx.op(hoisted_ar).results[0]),
+            vec![256, 128, 0],
+            "the 2D ASC band re-creates DESC over the hoisted AR"
+        );
+        // transpose-to-permute-cast + adjust-layouts: one identical
+        // trivial Reorder above every NEW slice (dst == src: benefit 0<=0)
+        let mk_reorder = |ctx: &mut IrContext, in_v: ValueId, pos: InsertPos| {
+            let out_ty = ctx.value(in_v).ty.clone();
+            let ro = create_op_at(
+                ctx,
+                OpName::new("IE", "Reorder"),
+                vec![in_v],
+                vec![out_ty],
+                Some("reorder".into()),
+                pos,
+            );
+            ctx.set_attr(ro, "dst_order", Attribute::Opaque("[0, 1, 2, 3]".into()));
+            ro
+        };
+        let band: Vec<OpId> = ctx
+            .block(blk)
+            .ops
+            .iter()
+            .copied()
+            .filter(|&o| {
+                ctx.op(o).name == slice(&ctx)
+                    && ctx.op(o).operands[0] == ctx.op(hoisted_ar).results[0]
+            })
+            .collect();
+        let mut reorders = Vec::new();
+        for &s in band.iter() {
+            let out = ctx.op(s).results[0];
+            reorders.push(mk_reorder(&mut ctx, out, InsertPos::BlockEnd(blk)));
+        }
+        // SECOND rewrite: the member-210 Reorder hoist
+        let mut rw = PatternRewriter::new(&mut ctx);
+        let ro_pattern = MoveLayerBeforeSlice {
+            kind: LayerKind::Reorder,
+        };
+        assert!(ro_pattern.match_and_rewrite(reorders[0], &mut rw).unwrap());
+        let hoisted_ro = ctx
+            .users(ctx.op(hoisted_ar).results[0])
+            .into_iter()
+            .find(|o| ctx.op(*o).name == OpName::new("IE", "Reorder"))
+            .expect("the hoisted reorder reads the AR output");
+        let offs = band_offs(&ctx, ctx.op(hoisted_ro).results[0]);
+        assert_eq!(offs.len(), 3);
+        assert_eq!(
+            offs,
+            vec![0, 128, 256],
+            "the DESC band re-creates ASC (the use list of the DESC-created band is \
+             newest-first-inverted = ASC); the reference's 29_14 IE-exit layout"
+        );
+    }
+
     /// A branch with a DIFFERENT slice size blocks the hoist.
     #[test]
     fn keeps_mismatched_slice_branches() {
