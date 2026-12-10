@@ -1350,30 +1350,18 @@ fn fused_const_arrival(ctx: &IrContext, ops: Vec<OpId>) -> Vec<OpId> {
     let is_decl = |o: OpId| ctx.op(o).name.dialect == "const" && ctx.op(o).name.op == "Declare";
     let loc_of = |o: OpId| ctx.op(o).loc.clone().unwrap_or_default();
 
-    // (1) reverse every maximal contiguous `mlp.down_proj` fused band
-    // (the unroll_fully_connected per-part weight consts).
-    let is_down_part = |o: OpId| {
-        is_decl(o) && {
-            let l = loc_of(o);
-            l.contains("mlp.down_proj")
-                && l.contains("MatMulmatmul_")
-                && l.ends_with(".as_convolution_fused_constant")
-        }
-    };
+    // ROUND-16 (f.19): rule (1) — the `mlp.down_proj` band reversal —
+    // is RETIRED: with the upstream slice-order root landed (the
+    // uniquify re-created band DESC) and the EfficientIROrder
+    // unification, our walked final block's down-band arrival is
+    // NATURALLY m69-first (the reference's own arrival class — the
+    // golden emission m0-first == the frontier reversal over the DESC
+    // arrival); the pre-fix state was m0-first, needing the reversal.
+    // Keeping it double-reversed the band (the r16a first measurement:
+    // buffer.Constant 2.9M -> 62.9M differing words). Rules (2)+(3)
+    // stay (the after-family arrivals, undisturbed by the band-class
+    // fix — re-pinned by the r16c golden-order map).
     let mut ops = ops;
-    let mut i = 0;
-    while i < ops.len() {
-        if is_down_part(ops[i]) {
-            let mut j = i + 1;
-            while j < ops.len() && is_down_part(ops[j]) {
-                j += 1;
-            }
-            ops[i..j].reverse();
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
 
     // (2) + (3): the two after-their-family arrivals.
     let want_c3 = |o: OpId| {
@@ -1431,22 +1419,17 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
     let Some(block) = net_func_block(ctx) else {
         return ctx.walk_block(ctx.module_block());
     };
-    // ROUND-14 (qwen, THE ORDER PILLAR): the reference's FUSED-CONST
-    // ARRIVAL — the raw const run the ELF-lowering canonicalizer walks
-    // — differs from ours in exactly THREE byte-pinned rules (the
-    // q14-golden-map reconstruction: the golden's 5,200-member order
-    // matched BY CONTENT HASH against our manifest, the VPUASM body
-    // order calibrated == the golden's `.constant` section to the
-    // byte; docs/vpux-qwen-golden.md (f.17)):
-    //   (1) every 70-member mlp.down_proj fused band (`MatMulmatmul_N
-    //       .as_convolution_fused_constant`, unroll_fully_connected
-    //       naming, unroll_fully_connected.cpp:254-293 buildMatMuls)
-    //       arrives REVERSED (m69 first); ours arrives ASC (m0 first) —
-    //       the golden emission keeps these parts in PART order
-    //       (reference matmul_0 first) while EVERY other band (o_proj
-    //       12-form, gate/up + q/k/v concat_matmul forms) is emitted
-    //       band-REVERSED identically in both engines (the run as a
-    //       whole reverses at the ELF frontier — repinned below).
+    // ROUND-14 → ROUND-16 (qwen, THE ORDER PILLAR): the reference's
+    // FUSED-CONST ARRIVAL — the rules applied to our walked final block
+    // before the ELF-frontier folder simulation (the q14-golden-map
+    // reconstruction, docs/vpux-qwen-golden.md (f.17)/(f.19)):
+    //   (1) RETIRED (round-16): the 70-member mlp.down_proj fused band
+    //       used to arrive ASC (m0 first) and needed reversal to match
+    //       the reference's m69-first arrival — with the upstream
+    //       slice-order root + the EfficientIROrder unification landed,
+    //       our walked band arrives NATURALLY m69-first; the reversal
+    //       double-reversed it (the r16a measurement: buffer.Constant
+    //       2.9M -> 62.9M differing words).
     //   (2) the `aten::cat/Concat_3.branches_concat_to_conv
     //       .aligned_fused_constant` member (layer-27's) arrives AFTER
     //       the plain `aten::cat/Concat.branches_concat_to_conv
@@ -1455,12 +1438,9 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
     //       .affine_reshape` fold product arrives AFTER the LAST
     //       `Add.expand_act_channels.const_in_0` member; ours arrives
     //       interleaved inside the band (the r12 +0x800 probes).
-    // The three rules are pinned ON COMPLETE-BLOB CONTENT: after
-    // applying them to our walked run and letting the frontier
-    // reversal run, the emission reproduces the golden order ENTIRELY
-    // (the round-13 "±8.2-MB displacement band" + the two shift roots
-    // all collapse into them). The five corpus gates have no members
-    // of these families — the rules are structural no-ops there.
+    // Rules (2)+(3) are pinned ON COMPLETE-BLOB CONTENT (the corpus
+    // gates have no members of these families — structural no-ops
+    // there).
     let ordered = fused_const_arrival(ctx, ctx.block(block).ops.clone());
     let mut sim: Vec<Option<OpId>> = Vec::with_capacity(ordered.len() + 1);
     sim.push(None); // the dmaHwpScratch sentinel

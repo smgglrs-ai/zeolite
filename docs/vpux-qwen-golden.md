@@ -2259,6 +2259,154 @@ fmt clean, `zeolite blob` sha256
 EXACT twice (fresh paths, `~/.cache/zeolite/blobgate/r15/run{1,2}`),
 ds_* dormant.
 
+## (f.19) THE ROUND-16 REPORT — THE UPSTREAM SLICE-ORDER ROOT PINNED TO IE.uniquify-branches MEMBER 210 AND LANDED WITH THE EfficientIROrder UNIFICATION AS ONE UNIT: the FA exec order and the serialization CONVERGE (matmul_0-first, no alias panic), the per-part weights-table word0 class CONVERGES (1960/1960), the rela addend mass 4,312 → 392 — the residual re-roots to ONE new precise class (the o_proj/KV 12-band uniquify decline we do not model) + the standing tails
+
+**THE UPSTREAM ROOT (the round-16 ranked entry 1) — pinned with THREE
+on-disk captures + ONE new probe.** The q16-tree one-compile bisect
+(scripts/q16-ref-bandtree.sh — 23 candidate boundaries via the
+reference's own `IE_NPU_IR_PRINT_TO_FILE_TREE` regex filter, band
+order extracted per boundary by scripts/q16-band-order.py): the
+reference's layer-0 down_proj slice band is ASC entering member 210
+`IE.uniquify-branches` (file 28_13, RO=3594) and DESC entering member
+216 `IE.convert-to-mem-permute` (file 29_14, RO=652) — while
+members 211/212 (`propagate-reorder-to-nce`, `fuse-reorders`) are
+Reorder-only rewriters that CANNOT move Slice ops, and the r3-tree
+module-stream sub-anchors corroborate (ASC entering the member-207
+cse, DESC entering the 213 canonicalizer). THE MECHANISM (read off
+the cpp, pinned by the new unit test): `MoveLayerBeforeSlice::
+matchAndRewrite` (uniquify_branches.cpp:157-184) re-creates the whole
+slice band at the builder point pinned ONCE by
+`setInsertionPointAfterValue` (:191-192) — the MLIR OpBuilder
+ADVANCES past every `IE::SliceOp::create`, so the band accumulates in
+`getUsers()` iteration order = the use list, newest user FIRST (our
+substrate keeps the same order, mod.rs `uses.insert(0, u)`) — a band
+last-created ASC at unroll re-creates DESC, ABOVE the untouched convs
+= the golden's [slices DESC][convs ASC]. OUR translation re-anchored
+every re-slice at a FIXED `InsertPos::After(new_layer_op)` — reversing
+the accumulation to ASC — THE MIRROR'S UPSTREAM ROOT. FIXED in
+`uniquify_branches.rs` (advancing anchor) + the same class in
+`FuseChainedConvertsThroughSlices`; pinned by
+`reslice_band_accumulates_desc_use_list_order` (3-branch ASC band →
+DESC block order).
+
+**THE EfficientIROrder UNIFICATION (the ONE-UNIT's second and third
+members).** The reference's DefaultHW config runs TWO invocations:
+`buildTilingPipeline` pipelines.cpp:193 (STRATEGY, pre-wrap — the
+q15-efficient trace's 113 concat-band reorderings + "Reordering 4240
+operation(s)" main-block walk) and `buildVFPipeline` :308 (IN-VF,
+post-wrap — hasVFBlock TRUE ⇒ the VF arm + the early RETURN,
+q15-efficient.log:4586). OURS ran the strategy arms at the in-VF slot
+(the r15 member-44 flip). LANDED: the strategy-position member at its
+1:1 slot (after ConvolutionSplitOverInputChannel, before
+WrapVerticalFusionRegion) with the FULL `reorderConcatBranches`
+translation (:287-407: the ViewLike/SoftMax/NCE single-use branch
+walk, the ViewLike-filtered symmetry gate, the const-weights benefit,
+the topmost-position branch sort, the pair-stacking move loop; the
+SoftMax CMX early-stop :324-336 is the loud error — zero CMX lines in
+the qwen trace, no corpus branch reaches it); the in-VF member now
+takes the hasVFBlock gate (the wrap-class predicate
+`would_be_wrapped`; the net of the VF arm over single-op regions with
+no SDPA producers is the identity); and the main-block NCE list is
+built LIVE after the concat arm (:504-507 — a pass-start snapshot
+stacks the convs DESC, caught by the new
+`strategy_composes_the_golden_band_layout` test: the DESC-slice/
+ASC-conv state → the concat pairs DESC → the reversed main walk
+re-lands [slices DESC][convs ASC] = the golden layout).
+
+**THE MEASURED CONVERGENCE (r16a/b/c walks, all instruments batched
+per the operator process-cost rule — scripts/q16-walk.sh).**
+- **THE EXEC ORDER**: the FA entry/schedule/upd7 serialization now run
+  matmul_0 FIRST (r16a log: q15[entry]/[run1 sched] ranks ASC,
+  upd7 block pos 27428 = matmul_0) — the r15 mirror's direction is
+  GONE; the in-VF member flips NOTHING (dhworder rows ASC at DHW 40
+  strategy, 45 in-VF, through the leg — the old [DHW 44] flip pin is
+  dead).
+- **THE r15f EDGE DID NOT FIRE**: the aliases panic (visit_region_branch
+  → add_alias_raw, r15's gate-only negative) does not occur on the
+  converged arrangement — no fix was needed there.
+- **THE BLOB**: 1,530,556,736 = the EXACT golden size; r16a == r16b ==
+  r16c byte-identical (sha 2145965a…, instrument-walk-stable).
+- **THE WORD0 PILLAR (CLOSED)**: q14_word0_delta.py over the
+  ZEOLITE_DEBUG_CMX manifest — **all 1,960 down-part word0s MATCH the
+  golden exactly** (was mirror: 1,900 differ, ours == reverse(gold)
+  70/70/layer). The per-part weights-table class of (f.18) is done.
+- **THE RELA MASS**: rela.task.dma.0.0 differing words 4,312 → **392**
+  (the 392 = the known r12 addend-window class); task.dpu.invariant
+  2,742 → 2,462; the tails unchanged (dma.0.0 one word, dma.0.1 two
+  words, perf 26).
+- **THE CONST ORDER**: the golden-order map (q14-golden-order.py) at
+  r16c: 71 contiguous runs (r16b: 2,059; the identity runs
+  gold[i] = ours[i..] now cover the 154-member gate/qkv mass and the
+  whole lm_head tail) — with ONE reversal family left (below).
+
+**THE INTERIM NEGATIVE (recorded, fixed the same round)**: at r16a
+(with the upstream unit landed but the r14 fused_const_arrival rule
+(1) still active) the buffer.Constant differing words EXPLODED
+2,918,400 → 62,853,584 — our walked down-band arrival had become
+NATURALLY m69-first (the reference's own arrival class; the golden
+emission m0-first = the frontier reversal over the DESC arrival) and
+rule (1) DOUBLE-reversed it. Rule (1) is RETIRED
+(elf_lowering_const_order; rules (2)+(3) stay — re-pinned green at
+r16c: 8,771,920 differing words, the residual class below).
+
+**THE REMAINING ROOT (the round-17 entry 1) — THE O_PROJ/KV 12-BAND
+UNIQUIFY DECLINE.** At r16c the const-order map's non-identity family
+is the o_proj 12-bands: the GOLDEN emits them k-DESC (arrival ASC)
+while OURS emits k-ASC (arrival DESC) — ours RE-CREATES the 12-branch
+bands through MoveLayerBeforeSlice (making them DESC, the same
+mechanism as the down band) where the REFERENCE DECLINES: the
+reference's own IE-exit q15-efforder dump shows the layer-0 o_proj
+slices as TWO ASC 12-groups (24 members, monotone-group ASC) — the
+reference's member-210 rewrite fires on the down_proj band but
+declines on the o_proj/KV bands. Pre-fix this was MASKED: our fixed
+anchor re-created ASC = the reference's declined state (the
+reverse-accident), which is why r14's rule (1) never needed an o_proj
+arm. The decline clause lives in the
+isSameSliceLayer/isBeneficial/isLegal virtuals over the o_proj chain
+form entering member 210 (the r3-tree 25_10_uniquify-branches.mlir
+boundary holds the reference's pre-state; our side needs the r16c
+manifest's chain form). The residual masses this owns at r16c:
+buffer.Constant 8,771,920 differing words (the 12-band displacements
++ the 328 content-unmatched, of which the per-layer 12-member blocks
+gold[339]/[505]/… + the o_proj reversal-intertwined singles), all
+downstream of the one root.
+
+**THE LEDGER STATE (round 16)**: `vpux-diff` 7 DIFF / 151 OK
+(docs/data/census/q16-blob-diff.txt, the r16c standing census) —
+every section SIZE-EQUAL, blob the exact golden size; the section set
+is the r15 set but the measured mass inside collapsed: [4]
+buffer.Constant (8.77M words — the o_proj 12-band class above),
+[11] task.dpu.invariant (2,462), [12] task.dpu.variant (45
+weight_start records — the round-16 entry 2, the scale-table BAND
+dedup, unchanged this round), [13]/[14] one/two-word DMA tails, [22]
+perf.metrics (26 — the +0.2-0.35% cycle totals + the f64 word), [151]
+rela.task.dma.0.0 (392 addend windows).
+
+Gates round 16: `cargo test --release` **72 suites 1368/0** (three new
+tests: the reslice band pin, the in-VF gate pin, the strategy
+composition pin; the member-count pins 80→81; the five corpus byte
+gates green — the whole round is corpus-degenerate by construction,
+the advancing-anchor class only fires on multi-slice bands and the
+strategy/in-VF split keeps the corpus moves at the reference's own
+slot), cargo fmt clean, `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT twice at the FINAL state (fresh paths,
+`~/.cache/zeolite/blobgate/r16c/run{1,2}`; also EXACT twice at the
+pre-rule-retirement state, blobgate/r16), ds_* dormant.
+
+**THE INSTRUMENTS + ARTIFACTS COMMITTED**: scripts/q16-band-order.py
+(the streaming band-order extractor), scripts/q16-tree-map.py (the
+83-file tree census map), scripts/q16-ref-bandtree{,2}.sh (the
+reference IR-tree bisect probes — tree2 OOM-killed at the 16G
+ulimit, superseded by q16-tree + the r3 tree), scripts/q16-walk.sh
+(the batched instrument walk), scripts/q16-section-census.py (the
+per-section differing-word census), scripts/q14_word0_delta.py (the
+word0 before/after delta map), src/bin/q16-members.rs (the pinned IE
+member list dump). KEPT under refdump/qwen/: the q16-tree boundary
+set, qwen-ours-r16a/b/c blobs+logs (a == b == c), the
+q16a-shaveexit/q16b-dhwexit boundary dumps, and the
+r16c.log.q14golden order stream.
+
 ## (x) Reproduce (round 15)
 
 ```
@@ -2306,28 +2454,75 @@ zeolite vpux-diff …/qwen-ours-r15g.blob …/qwen-genai.blob
     # 7 DIFF / 150 OK — all size-equal, the round-14 section set
 ```
 
-**THE RANKED ROUND-16 ENTRY**:
-(1) **THE UPSTREAM SLICE-ORDER ROOT** — the MatMulslice_N band runs
-    DESC in the reference entering the strategy pipeline (the
-    q15-efforder dump) where ours runs ASC (our SHAVE-exit);
-    bisect inside the shared IE→VPU conversion legs (each boundary =
-    one mem-gated IR_FILTER probe, or one tree re-probe with the
-    wider filter — the r3 tree kept only the first 22 IE boundaries);
-    once converged, land as ONE UNIT: the reorderConcatBranches
-    translation (efficient_ir_order.cpp:250-407, the
-    enableReorderConcatBranches=TRUE NPU40XX arm — the pass-level
-    default-false note in our translation is CORRECTED by the
-    NPU40XX pipelines_options default) + the strategy-position
-    member (pipelines.cpp:189-193) + the member-44 hasVFBlock gate
-    (the VF-arm early return, wrap-product cited in (f.18)); the
-    negative-result risks: the r15f aliases edge (visit_region_branch
-    → add_alias_raw on the band-ASC arrangement) may need its own fix
-    once the arrangement is the reference's own.
+**THE RANKED ROUND-16 ENTRY — RESOLVED (see (f.19))**: (1) the
+    upstream slice-order root is PINNED to IE.uniquify-branches member
+    210 (the MoveLayerBeforeSlice advancing-builder-point semantics)
+    and LANDED with the EfficientIROrder strategy/in-VF unification
+    as ONE unit; the r15f aliases edge did not fire on the converged
+    arrangement.
+
+**THE RANKED ROUND-17 ENTRY**:
+(1) **THE O_PROJ/KV 12-BAND UNIQUIFY DECLINE** — ours re-creates the
+    12-branch bands through MoveLayerBeforeSlice (arrival DESC) where
+    the reference DECLINES (its IE-exit o_proj slices are two ASC
+    12-groups; its emitted o_proj const band is k-DESC). Pre-fix this
+    was masked by the reverse-accident (our fixed anchor reproduced
+    the reference's ASC). Find the decline clause in the
+    isSameSliceLayer/isBeneficial/isLegal virtuals over the chain form
+    entering member 210 (the r3-tree 25_10 boundary holds the
+    reference's pre-state; ours is in the r16c manifest); landing it
+    converges the band arrival and should collapse the
+    buffer.Constant residual (8.77M differing words: the 12-band
+    displacements + the 328 content-unmatched incl. the per-layer
+    12-member blocks) and with it the [4]-ripple of [151].
 (2) **THE SCALE-TABLE BAND DEDUP** — unchanged (the 45 weight_start
     records: ours one shared 0x1d800 table vs the golden's per-layer
     0x400-stride bands); SECOND only because the mirror chain is the
     bigger measured mass (word0 rides 4,312 rela addends + the
     invariant words with it).
-(3) the tails — one width_dst, one 2-D form, the perf cycle totals +
-    one f64, the ±2 kind-swap, the three tail GAP members.
+(3) the tails — the invariant 2,462-word map, the one/two-word DMA
+    records, the perf cycle totals + one f64, the ±2 kind-swap, the
+    three tail GAP members, the 392 rela addend windows (recount
+    after entry (1)).
 (4) THE GATE — `vpux-diff` IDENTICAL.
+
+## (y) Reproduce (round 16)
+
+```
+# THE UPSTREAM ROOT BISECT (one compile, 23 boundaries):
+bash scripts/q16-ref-bandtree.sh q16-tree
+for f in ~/.cache/zeolite/refdump/qwen/q16-tree/**/*.mlir; do
+    bash scripts/heavy-run.sh 4G python3 scripts/q16-band-order.py "$f" \
+        "layers.0.mlp.down_proj"   # ASC entering 210 (28_13), DESC
+                                  # entering 216 (29_14)
+done
+# the r3-tree corroboration (the content-anchored canonicalizer map):
+bash scripts/heavy-run.sh 4G python3 scripts/q16-tree-map.py \
+    ~/.cache/zeolite/refdump/qwen/qwen-tree/builtin_module_Model0
+
+# THE BATCHED INSTRUMENT WALK (one walk, every observable):
+bash scripts/q16-walk.sh qwen-ours-r16a
+    # dhworder rows ASC at DHW 40 (strategy) and 45 (in-VF, gated);
+    # q15[entry]/[run1]/[upd7] matmul_0-first; blob 1,530,556,736
+
+# THE WORD0 + SECTION CENSUSES (the manifest walk):
+ZEOLITE_DEBUG_CMX=1 scripts/qg-walk.sh qwen-ours-r16b
+bash scripts/heavy-run.sh 4G python3 scripts/q14_word0_delta.py \
+    …/qwen-ours-r16b.blob …/qwen-genai.blob …/qwen-ours-r16b.log
+    # total parts 1960: match 1960 differ 0 (was 1,900 differ)
+bash scripts/heavy-run.sh 4G python3 scripts/q16-section-census.py \
+    …/qwen-ours-r16c.blob …/qwen-genai.blob
+    # rela 4,312 -> 392; invariant 2,742 -> 2,462; tails unchanged
+
+# THE CONST-ORDER MAP (the rule-(1) retirement check):
+bash scripts/heavy-run.sh 4G python3 scripts/q14-golden-order.py \
+    …/q3-vpuasm.ir …/qwen-genai.blob …/qwen-ours-r16c.blob \
+    …/qwen-ours-r16c.log    # 71 runs (r16b: 2,059); the o_proj
+                            # 12-band reversal family = round-17 #1
+
+# THE GATES at the final state:
+cargo test --release                 # 72 suites 1368/0
+zeolite blob <fresh>                 # sha256 795525b2…c96 EXACT twice
+zeolite vpux-diff …/qwen-ours-r16c.blob …/qwen-genai.blob
+    # 7 DIFF / 151 OK — docs/data/census/q16-blob-diff.txt
+```
