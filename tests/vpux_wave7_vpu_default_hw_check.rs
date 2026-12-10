@@ -152,7 +152,7 @@ fn vpu_default_hw_pipeline_is_pinned_with_the_corrected_options() {
         .iter()
         .map(|e| e.name())
         .collect();
-    assert_eq!(names.len(), 80);
+    assert_eq!(names.len(), 81); // +1 the round-16 strategy-position EfficientIROrder
     assert_eq!(names.first().unwrap(), &"Shave.MaterializeScratchBuffers");
     assert_eq!(names.last().unwrap(), &"VPU.OutlineEntireMainContent");
 

@@ -1169,6 +1169,18 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     // :43-73) is a recorded follow-up. The predicate: no VF region
     // exists (the wrap/merge/unroll bodies are the loud debt — a graph
     // where the reference's merge survives would need them).
+    // :193 — EfficientIROrder, the STRATEGY-position invocation
+    // (buildTilingPipeline pipelines.cpp:193, pre-wrap: hasVFBlock
+    // false ⇒ the concat-branches arm + the main-block reorder — the
+    // qwen trace's "Reordering 70/36/12 branch(es)" + "Reordering 4240
+    // operation(s)" lines are THIS member; the corpus main-block moves
+    // (the zdec13 reconcile) happen here in the reference too).
+    // ROUND-16: landed together with the upstream slice-order root as
+    // ONE UNIT (docs f.19) — the in-VF member below now takes the
+    // hasVFBlock gate.
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::efficient_ir_order::EfficientIROrderPass::strategy(),
+    )));
     v.push(noop(
         "VPU.WrapVerticalFusionRegion",
         "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:13-42 — the wrap+merge+unroll family NETS to identity (no VFPatternMatcher merge survives: corpus — no Dequantize/SoftMax/SDPA root; LLM — the SDPA chains decline, dump-proven at the boundary censuses 17966 == 17966); the wrap/merge bodies stay the loud debt",
@@ -1199,11 +1211,15 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/vertical_fusion/merge_vertical_fusion_subgraphs.cpp — VPU.VerticalFusion regions",
         NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
     ));
-    // :193 — EfficientIROrder (TRANSLATED, the stage28-mnist session:
-    // the positional-effect check — every arm declines or moves
-    // nothing on the corpus; a would-move op errors loudly)
+    // :308 — EfficientIROrder, the IN-VF-pipeline invocation
+    // (buildVFPipeline pipelines.cpp:308, post-wrap: the wrap family
+    // has wrapped every VF-interface op ⇒ hasVFBlock TRUE ⇒ the VF arm
+    // and the early RETURN — the concat/main-block arms never run
+    // there, q15-efficient.log:4586; zdec13's main-block moves belong
+    // to the strategy member above). The translated position pin:
+    // gated ⇒ net identity (single-op VF regions reorder nothing).
     v.push(VpuEntry::Pass(Box::new(
-        crate::vpux::dialect::vpu::transforms::efficient_ir_order::EfficientIROrderPass,
+        crate::vpux::dialect::vpu::transforms::efficient_ir_order::EfficientIROrderPass::in_vf(),
     )));
     v.push(noop(
         "VPU.UnrollUnusedVerticalFusionRegion",
@@ -1686,13 +1702,22 @@ mod tests {
         // the last member is OutlineEntireMainContent (ON by default)
         assert_eq!(names.last().unwrap(), &"VPU.OutlineEntireMainContent");
         // TilingStrategyAssignment < ConvolutionSplitOverInputChannel
-        // < WrapVerticalFusionRegion (the tiling-pipeline flatten)
+        // < EfficientIROrder(STRATEGY, :193) < WrapVerticalFusionRegion
+        // (the tiling-pipeline flatten; the strategy member landed
+        // round-16 with the upstream slice-order root — f.19)
         let tsa = names
             .iter()
             .position(|n| *n == "VPU.TilingStrategyAssignment")
             .unwrap();
         assert_eq!(names[tsa + 1], "VPU.ConvolutionSplitOverInputChannel");
-        assert_eq!(names[tsa + 2], "VPU.WrapVerticalFusionRegion");
+        assert_eq!(names[tsa + 2], "VPU.EfficientIROrder");
+        assert_eq!(names[tsa + 3], "VPU.WrapVerticalFusionRegion");
+        // the IN-VF member (:308) sits after MergeVfSubgraphs
+        let merge = names
+            .iter()
+            .position(|n| *n == "VPU.MergeVfSubgraphs")
+            .unwrap();
+        assert_eq!(names[merge + 1], "VPU.EfficientIROrder");
     }
 
     #[test]
@@ -1707,12 +1732,13 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, VpuEntry::Pass(_)))
             .count();
-        // the wave-7 pinned flatten: 80 members — the tiling family is
-        // now TRANSLATED (stage28-mnist: TilingStrategyAssignment +
+        // the wave-7 pinned flatten: 80 members (+1 the round-16
+        // strategy-position EfficientIROrder = 81) — the tiling family
+        // is now TRANSLATED (stage28-mnist: TilingStrategyAssignment +
         // OutputPipelineTiling + ApplyTiling as dump-proven no-ops
         // with the derivational decline proof) — 0 loud gaps remain in
         // the VPU DefaultHW stage
-        assert_eq!(n, 80, "the flattened member count");
+        assert_eq!(n, 81, "the flattened member count");
         assert_eq!(gaps, 0);
         assert!(passes >= 8);
         // the wave-7 pinned flatten: 80 members — the tiling-family
@@ -1723,7 +1749,7 @@ mod tests {
         // EfficientIROrder-as-no-op-or-gap + ConvertOpToDMAForPerformantExecution
         // + the two EnsureNCEOpsSizeRequirements call-site slots +
         // TilingStrategyAssignment) + the canonicalizer slots
-        assert_eq!(n, 80, "the flattened member count");
+        assert_eq!(n, 81, "the flattened member count");
         assert_eq!(gaps, 0);
         assert!(passes >= 5);
     }
