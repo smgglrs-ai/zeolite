@@ -780,15 +780,25 @@ pub fn create_or_fold_convert(
         // (the golden holds the CONVERTED f16 bytes — placement-proven
         // round 12). Float->float != identity stamps the storage;
         // materialize_elem_bytes covers the width classes.
+        // AND the DEEPEST STORAGE WINS: a folded cast over an ALREADY
+        // STAMPED const keeps the source const's storage (Content's
+        // _storageElemType never changes under moveBuffer chains —
+        // the bf16 ->f32 fold stamps bf16, the f32->f16 fold over it
+        // must KEEP bf16, not re-stamp F32: the re-stamp made the
+        // stamp inconsistent with the byte window and the expand
+        // fold's MILE-18 validation dropped it, sending the raw bf16
+        // bits to the ELF).
         let is_int_to_float = in_ty.elem_type.is_integer() && dst_elem.is_float();
         if in_ty.elem_type != dst_elem
             && ((in_ty.elem_type.is_float() && dst_elem.is_float()) || is_int_to_float)
         {
-            ctx.set_attr(
-                new,
-                "storage_elem",
-                crate::vpux::ir::Attribute::Str(in_ty.elem_type.name().to_string()),
-            );
+            let deepest = ctx
+                .get_attr(decl, "storage_elem")
+                .cloned()
+                .unwrap_or(crate::vpux::ir::Attribute::Str(
+                    in_ty.elem_type.name().to_string(),
+                ));
+            ctx.set_attr(new, "storage_elem", deepest);
         }
         return ctx.op(new).results[0];
     }
