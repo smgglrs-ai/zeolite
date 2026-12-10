@@ -1347,21 +1347,24 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
         .filter(|&o| ctx.op(o).name.dialect == "const" && ctx.op(o).name.op == "Declare")
         .collect();
     for c in consts {
-        if ctx.get_attr(c, "fold_product").is_none() {
-            continue;
-        }
-        // the marker check is structural (fold_product) plus the
-        // locally registered set
-        let check = |o: OpId, registered: &std::collections::HashSet<OpId>| -> bool {
-            ctx.op(o).name.dialect == "const"
-                && ctx.op(o).name.op == "Declare"
-                && (ctx.get_attr(o, "fold_product").is_some() || registered.contains(&o))
-        };
+        // QWEN R12 (the round-13 entry, EVIDENCE KEPT): the all-consts
+        // simulation stays — the fold_product-only registration
+        // (only-marked consts hoist/block) was tried and REFUTED: it
+        // scrambled the qwen stream (the 973-member +0x1800 family +
+        // the bias band all relocate; located 1165 -> 3) and broke the
+        // mnist/gqa byte gates (the golden's marshalled consts also
+        // ride the folder even where THIS substrate materializes them
+        // outside fold_const_declare). The true model needs the
+        // reference's per-createOrFold call-form inventory: which of
+        // the qwen const creators are folder-registered.
         let pos = sim
             .iter()
             .position(|&o| o == Some(c))
             .expect("the const in the simulated block");
-        let prev_owned = pos > 0 && sim[pos - 1].map(|p| check(p, &registered)).unwrap_or(false);
+        let prev_owned = pos > 0
+            && sim[pos - 1]
+                .map(|p| registered.contains(&p))
+                .unwrap_or(false);
         if prev_owned {
             registered.insert(c);
             continue;
