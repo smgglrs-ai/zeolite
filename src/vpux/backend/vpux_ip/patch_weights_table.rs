@@ -413,6 +413,7 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // offset 0, originalOC 0 (canAutopadOutput false on the golden
     // config — auto_padding_utils.cpp:66-82), one cluster, offsets [0]
     let oc_count = num_entries / NUM_ELEM_PER_OC;
+    let compression_was = compression.is_some();
     if let Some(num_elems) = compression {
         // the compression arm (:308-337): the per-OC align'd steps
         let mut ptr_offset: i64 = 0;
@@ -449,6 +450,24 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         }
     }
     let _ = table_size;
+    // ROUND-13 (qwen): the arm census — which tasks take the
+    // compression arm (the per-OC numElems steps) vs the dense arm,
+    // with the first two patched word0s (the 0x40-step vs
+    // numElems-step discriminator the q13 X-class census keys on)
+    if std::env::var("ZEOLITE_DEBUG_PATCH").is_ok() {
+        let arm = if compression_was {
+            "compression"
+        } else {
+            "dense"
+        };
+        let w0 = rd(&window, 0);
+        let w4 = rd(&window, NUM_ELEM_PER_OC);
+        eprintln!(
+            "patch-arm: loc={:?} arm={arm} wptr={weights_ptr_val} bits={weights_elem_bit_size} \
+             w0={w0:#x} woc1={w4:#x} entries={num_entries}",
+            ctx.op(task).loc
+        );
+    }
 
     // the patched const (:131-134): a NEW const.Declare with the
     // relocated content, the DMA's input rewired, the old erased when
