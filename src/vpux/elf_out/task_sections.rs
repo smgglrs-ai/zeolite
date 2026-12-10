@@ -1336,11 +1336,7 @@ fn pos_dbg(ctx: &IrContext, sim: &[Option<OpId>], c: OpId) {
         Some(p) => format!("{}@{}", ctx.op(p).name.op, p.0),
         None => "-".to_string(),
     };
-    let loc = ctx
-        .op(c)
-        .loc
-        .clone()
-        .unwrap_or_default();
+    let loc = ctx.op(c).loc.clone().unwrap_or_default();
     eprintln!("const-order: pos={pos} prev={prev_s} prev2={prev2_s} {loc}");
 }
 
@@ -1401,11 +1397,11 @@ fn fused_const_arrival(ctx: &IrContext, ops: Vec<OpId>) -> Vec<OpId> {
             l.contains("expand_act_channels.balance_reshape_in.affine_reshape")
         }
     };
-    let want_add_band = |o: OpId| {
-        is_decl(o) && loc_of(o).ends_with("Add.expand_act_channels.const_in_0")
-    };
-    let anchor_after_last = |ops: &mut Vec<OpId>, pred_want: &dyn Fn(OpId) -> bool,
-                              pred_anchor: &dyn Fn(OpId) -> bool| {
+    let want_add_band =
+        |o: OpId| is_decl(o) && loc_of(o).ends_with("Add.expand_act_channels.const_in_0");
+    let anchor_after_last = |ops: &mut Vec<OpId>,
+                             pred_want: &dyn Fn(OpId) -> bool,
+                             pred_anchor: &dyn Fn(OpId) -> bool| {
         match ops.iter().rposition(|&o| pred_anchor(o)) {
             None => {}
             Some(_) => {
