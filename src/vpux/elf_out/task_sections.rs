@@ -2117,6 +2117,11 @@ fn emit_dpu_tasks(
     String,
 > {
     use crate::workload_dpu_gen::{DpuCmxPlan, DpuConvSpec, DpuPostOp, DpuTaskCfg, DpuTaskType};
+    // ROUND-11: the execution-group END tasks (the markers; see
+    // work_items.rs — GroupExecutionOps/SplitEnqueueOps). The variant
+    // chain below cuts at them, exactly where SplitEnqueueOps cut the
+    // enqueue ops.
+    let group_end_invariants = super::work_items::exec_group_end_tasks(ctx);
     let mut inv_data = Vec::new();
     let mut inv_relas = Vec::new();
     let mut var_data = Vec::new();
@@ -2560,6 +2565,15 @@ fn emit_dpu_tasks(
             let mut cfg = DpuTaskCfg {
                 inv_idx: idx,
                 workload_id: global_vi as u32,
+                // ROUND-11: the task's OWN resolved invariant-slot
+                // address (the self-referencing words carry it; the
+                // former linear slab form equals it only on the
+                // single-group corpora)
+                invariant_location: locations
+                    .location
+                    .get(&(t, super::task_locations::TaskListKind::DpuInvariant))
+                    .copied()
+                    .unwrap_or(0),
                 own_variant_addr: own_addr,
                 wait_mask_lo: if n_wl == 1 || vi == 0 { wait_lo } else { 0 },
                 post_mask_lo: if n_wl == 1 || vi + 1 == n_wl {
@@ -2598,11 +2612,19 @@ fn emit_dpu_tasks(
                 // words).
                 // GQA RECONCILE (zdec18): the predicate change (pages ->
                 // enqueue groups) is additive for single-group corpora.
+                // ROUND-11 (SplitEnqueueOps): the chain ALSO cuts at the
+                // execution-group markers — the link source variant is a
+                // marker (lastSecondaryTaskInExecutionGroup,
+                // group_exec_ops.cpp:196-197) when its parent task is a
+                // group END and it is the task's last variant, and
+                // split_enqueue_ops.cpp:60-89 cut the enqueue (and with it
+                // LinkEnqueueTargets' hard-link chain) right after it.
                 next_variant_addr: flat_variants.get(global_vi + 1).and_then(|&dn| {
                     let pn = flat_variant_parents[global_vi + 1];
                     let enq_of =
                         |op: OpId| ctx.get_attr(op, "enqueueBarrier").and_then(|a| a.as_int());
-                    if enq_of(t).is_some() && enq_of(t) == enq_of(pn) {
+                    let is_marker = group_end_invariants.contains(&t) && vi + 1 == n_wl;
+                    if !is_marker && enq_of(t).is_some() && enq_of(t) == enq_of(pn) {
                         locations
                             .location
                             .get(&(dn, super::task_locations::TaskListKind::DpuVariant))
@@ -2640,10 +2662,14 @@ fn emit_dpu_tasks(
                 let a_elems: usize = weights_v
                     .map(|wv| ctx.value(wv).ty.shape.raw().iter().product::<i64>().max(0) as usize)
                     .unwrap_or(c);
-                let a_addr = weights_v
+                a_addr = weights_v
                     .and_then(|wv| nce_operand_addr(ctx, wv).map(|(a, _)| a))
                     .unwrap_or(cmx_base);
-                let inv_addr = invariant_addr + 352 * idx as u64;
+                let inv_addr = if cfg_inv.invariant_location != 0 {
+                    cfg_inv.invariant_location
+                } else {
+                    invariant_addr + 352 * idx as u64
+                };
                 let mut inv = crate::workload_dpu_mm::gen_eltwise_add_invariant_clamped(
                     c,
                     a_addr,
@@ -2670,6 +2696,14 @@ fn emit_dpu_tasks(
                 // operand A's ELEMENT count (the golden eltwise's
                 // weight_size semantics — the whole A, not per-entry)
                 var.registers.weight_size = a_elems as u32;
+                // GQA14, ROUND-11: the ELTWISE arm needs the same
+                // global variant tag the conv arm overrides (the
+                // eltwise gens write inv_idx+1 — the parent-invariant
+                // form; the golden qwen pins the tag at the variant's
+                // OWN global list index + 1, dpu_variant_rewriter.cpp
+                // :35-37 — at a shared invariant the two differ)
+                var.registers.invar_ptr =
+                    (var.registers.invar_ptr & 0xFFFF) | (((global_vi as u32) + 1) << 16);
                 (inv, var)
             } else {
                 let mut inv =
@@ -3061,21 +3095,34 @@ fn emit_act_kernel_invocations(
     // R_VPU_32_BIT_OR_B21_B26_UNSET addend, resolved at build — the
     // golden carries the plain CMX address, no rela). Ranges shorter
     // than 3 carry NO link (0). The enqueue range = the maximal
-    // contiguous run of SHV tasks sharing the enqueueBarrier stamp.
+    // contiguous run of SHV tasks sharing the enqueueBarrier stamp —
+    // CUT at the execution-group markers (round 11: SplitEnqueueOps
+    // split the enqueue at every
+    // lastSecondaryTaskInExecutionGroup, and LinkEnqueueTargets links
+    // within each SPLIT enqueue — work_items.rs has the same cut).
     // GQA RECONCILE (zdec18): additive — the former form wrote the
     // in-section offset (i+1)*96 everywhere.
     let enq_of = |t: OpId| ctx.get_attr(t, "enqueueBarrier").and_then(|a| a.as_int());
+    let group_ends = super::work_items::exec_group_end_tasks(ctx);
     let next_aki = |i: usize| -> u64 {
         let run_barrier = enq_of(shv_tasks[i]);
         if run_barrier.is_none() {
             return 0;
         }
+        // the SPLIT piece containing i: the barrier run, cut right
+        // after every group-end task
         let mut start = i;
-        while start > 0 && enq_of(shv_tasks[start - 1]) == run_barrier {
+        while start > 0
+            && enq_of(shv_tasks[start - 1]) == run_barrier
+            && !group_ends.contains(&shv_tasks[start - 1])
+        {
             start -= 1;
         }
         let mut end = i;
-        while end + 1 < shv_tasks.len() && enq_of(shv_tasks[end + 1]) == run_barrier {
+        while end + 1 < shv_tasks.len()
+            && enq_of(shv_tasks[end + 1]) == run_barrier
+            && !group_ends.contains(&shv_tasks[end])
+        {
             end += 1;
         }
         if end - start + 1 < 3 || i + 2 > end {

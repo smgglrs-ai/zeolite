@@ -504,6 +504,12 @@ pub fn get_executor_kind(ctx: &IrContext, task: OpId) -> ExecutorKind {
 
 /// The variants region of an NCEClusterTask (region 0 in our transcription
 /// of the ODS regions; the DPUTask ops live there).
+pub fn nce_variant_ops_pub(ctx: &IrContext, task: OpId) -> Vec<OpId> {
+    nce_variant_ops(ctx, task)
+}
+
+/// The variants region of an NCEClusterTask (region 0 in our transcription
+/// of the ODS regions; the DPUTask ops live there).
 fn nce_variant_ops(ctx: &IrContext, task: OpId) -> Vec<OpId> {
     let inner = get_inner_task_op(ctx, task);
     let regions = &ctx.op(inner).regions;

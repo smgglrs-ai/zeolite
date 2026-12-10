@@ -165,23 +165,34 @@ fn tasks_of_kind(ctx: &IrContext, kind: TaskListKind) -> Vec<OpId> {
         .collect()
 }
 
-/// The execution groups for one type (ExecutionGroupAnalysis's packing
-/// — execution_group_analysis.cpp :52-95/:97-135: the budget is
-/// constraint/2 entries per group, FIFO-packed).
-fn execution_groups(kind: TaskListKind, tasks: &[OpId]) -> Vec<Vec<OpId>> {
-    let group_size = kind.constraint() / 2;
-    let mut groups: Vec<Vec<OpId>> = Vec::new();
-    let mut cur: Vec<OpId> = Vec::new();
-    for &t in tasks {
-        if cur.len() as u64 == group_size {
-            groups.push(std::mem::take(&mut cur));
-        }
-        cur.push(t);
+/// The execution groups for one type — GroupExecutionOps' ACTUAL
+/// groups (group_exec_ops.cpp:154-240, the metadata-capacity packing
+/// with the secondary weights), as the reference's location walk sees
+/// them (resolve_wlm_task_locations.cpp :95-123 runs between
+/// GroupExecutionOps and UnGroupExecutionOps and iterates the group
+/// ops' members): the DPUInvariant / ActKernelRange groups are the
+/// group ops' primary members; the DpuVariant / ActKernelInvocation
+/// groups are each group's SECONDARY members (the variants of the
+/// group's invariants — sizes vary with the weights; NOT flat
+/// constant chunks). On the small corpora (weights all 1, one group)
+/// this reduces to the former count-packed form byte-for-byte.
+fn execution_groups(ctx: &IrContext, kind: TaskListKind) -> Vec<Vec<OpId>> {
+    let eg = super::work_items::exec_groups(ctx);
+    match kind {
+        TaskListKind::DpuInvariant => eg.dpu,
+        TaskListKind::DpuVariant => eg
+            .dpu
+            .iter()
+            .map(|g| {
+                let mut vars = Vec::new();
+                for &t in g {
+                    vars.extend(crate::vpux::core::barrier_info::nce_variant_ops_pub(ctx, t));
+                }
+                vars
+            })
+            .collect(),
+        TaskListKind::ActKernelRange | TaskListKind::ActKernelInvocation => eg.shv,
     }
-    if !cur.is_empty() {
-        groups.push(cur);
-    }
-    groups
 }
 
 /// The resolved location model: every compute task's per-list CMX
@@ -220,13 +231,19 @@ impl TaskLocations {
             // populate(groupSize * 2) — the full window
             let window = tracker;
             tracker += group_size * 2 * binary;
-            // the slot walk (:111-121)
+            // the slot walk (:111-121) — `int offsetFromStart` is SIGNED
+            // in the reference (a pathological first group heavier than
+            // groupSize dips into the window's head); keep i64 here
             let mut group_ctr: u64 = 0;
-            for group in execution_groups(kind, &tasks) {
-                let offset_from_start = group_size - group.len() as u64;
+            for group in execution_groups(ctx, kind) {
+                let offset_from_start = group_size as i64 - group.len() as i64;
                 for (task_ctr, &t) in group.iter().enumerate() {
-                    let slot = group_ctr + offset_from_start + task_ctr as u64;
-                    location.insert((t, kind), CMX_METADATA_BASE + window + slot * binary);
+                    let slot = group_ctr as i64 + offset_from_start + task_ctr as i64;
+                    debug_assert!(slot >= 0 && (slot as u64) < group_size * 2);
+                    location.insert(
+                        (t, kind),
+                        CMX_METADATA_BASE + window + (slot as u64) * binary,
+                    );
                 }
                 group_ctr = (group_ctr + group_size) % (group_size * 2);
             }
@@ -258,7 +275,7 @@ impl TaskLocations {
     ) -> Option<u64> {
         // the group's tasks in FIFO order, resolved through the model
         let tasks = tasks_of_kind(ctx, kind);
-        let groups = execution_groups(kind, &tasks);
+        let groups = execution_groups(ctx, kind);
         let group = groups.get(group_idx)?;
         let first = *group.first()?;
         self.location.get(&(first, kind)).copied()
@@ -275,7 +292,7 @@ impl TaskLocations {
     ) -> Option<u64> {
         let _ = executor;
         let tasks = tasks_of_kind(ctx, kind);
-        let groups = execution_groups(kind, &tasks);
+        let groups = execution_groups(ctx, kind);
         Some(groups.get(group_idx)?.len() as u64)
     }
 }

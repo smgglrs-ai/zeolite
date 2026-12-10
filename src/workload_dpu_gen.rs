@@ -799,6 +799,15 @@ pub struct DpuTaskCfg {
     pub is_last_variant: bool,
     /// Next variant's CMX slot (None = terminate the chain).
     pub next_variant_addr: Option<u64>,
+    /// ROUND-11 (ResolveWLMTaskLocation): the task's OWN resolved CMX
+    /// invariant-slot address — the self-referencing words (the
+    /// invariant's tensor_mode pad_value, dpu.cpp:189-194; the
+    /// variant's invar_ptr low half, dpu.cpp:245-258) carry the task
+    /// location the resolve pass stamped (the group-op walk's slot,
+    /// resolve_WLM_task_locations.cpp :111-121). 0 = the corpus-scoped
+    /// linear fallback (plan.invariant_addr + 352 * inv_idx — the
+    /// single-group corpora, where the two coincide).
+    pub invariant_location: u64,
 }
 
 /// Generates the CONV invariant for ONE output slab of the spec — the
@@ -936,7 +945,18 @@ pub fn gen_conv_invariant(
                         // stride = strideX-1 (lower_to_registers.hpp:189-191), zm_input=1
                         // (z-minor/NHWC activation), pad_value = (invariant addr >> 5) &
                         // 0xFFFF (dpu.cpp:189-194, preemption workaround #E-97614).
-    let pad_value = ((plan.invariant_addr + 352 * cfg.inv_idx as u64) >> 5) as u32 & 0xFFFF;
+    // ROUND-11: the "invariant addr" is the task's OWN resolved CMX
+    // slot (the resolve pass's setTaskLocation — the group-op walk's
+    // slot, which CYCLES the 64-slot double window; the former linear
+    // `plan.invariant_addr + 352 * inv_idx` only reproduces the slots
+    // on the single-group corpora, where every slot <= the first
+    // group's window half).
+    let inv_addr = if cfg.invariant_location != 0 {
+        cfg.invariant_location
+    } else {
+        plan.invariant_addr + 352 * cfg.inv_idx as u64
+    };
+    let pad_value = ((inv_addr >> 5) as u32) & 0xFFFF;
     r.tensor_mode = pad_value << 16 | 1 << 11 | ((spec.stride_x as u32 - 1) & 0x7) << 8;
     // MAXPOOL: workload_operation = 0b10 (tensor_mode bits 14-15,
     // lowerToRegIDUWorkloadCfgOp:366-367) + dw_input = 1 (bit 12, :368)
@@ -1135,11 +1155,22 @@ pub fn gen_conv_variant(
     cfg: &DpuTaskCfg,
     tile: &DpuTile,
 ) -> VpuDPUVariant {
-    let inv_addr = plan.invariant_addr + 352 * cfg.inv_idx as u64;
+    // ROUND-11: the invariant pointer is the task's OWN resolved CMX
+    // slot (the group-op walk's, cycling the double window — not the
+    // linear slab form); the var_tag is the GLOBAL variant index + 1
+    // (dpu_variant_rewriter.cpp:35-37 — the golden's split pair pins
+    // tags 5/6 over invariant_index 4: two variants of invariant 4 =
+    // global variants 4,5; the parent-invariant form only agrees at
+    // weight-one), carried as cfg.workload_id.
+    let inv_addr = if cfg.invariant_location != 0 {
+        cfg.invariant_location
+    } else {
+        plan.invariant_addr + 352 * cfg.inv_idx as u64
+    };
     let own_addr = cfg.own_variant_addr;
     let mut r = VpuDPUVariantRegisters::default();
     // invar_ptr = (inv addr >> 5) | var_tag << 16 (dpu.cpp:245-258).
-    r.invar_ptr = (((inv_addr >> 5) as u32) & 0xFFFF) | ((cfg.inv_idx as u32 + 1) << 16);
+    r.invar_ptr = (((inv_addr >> 5) as u32) & 0xFFFF) | ((cfg.workload_id as u32 + 1) << 16);
     // workload_size = the SLAB's input window (buildIDUWorkloadSet:16-22
     // -> lower_to_registers.hpp:800-810, z aligned up to 16) plus the
     // IDU edge pad counts (IDUPaddingOp -> lowerToRegIDUPaddingOp:
@@ -1732,6 +1763,7 @@ pub fn build_dpu_blob_gen_data(
                 } else {
                     None
                 },
+                invariant_location: 0,
             };
             let inv = gen_conv_invariant(&specs[j], &plans[j], &task, tile);
             invariant_blobs.push(to_bytes_inv(&inv));
@@ -2593,6 +2625,7 @@ mod tests {
             post_mask_lo: 0x10, // b4: conv done
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            invariant_location: 0,
             is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2625,6 +2658,7 @@ mod tests {
             post_mask_lo: 0x10,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            invariant_location: 0,
             is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2659,6 +2693,7 @@ mod tests {
             post_mask_lo: 0x4,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            invariant_location: 0,
             is_last_variant: false,
         };
         let noop_inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);

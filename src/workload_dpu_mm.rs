@@ -934,6 +934,7 @@ pub fn build_dpu_mm_blob_probe(
                 } else {
                     None
                 },
+                invariant_location: 0,
             };
             let mut inv = gen_conv_invariant(&spec, &plans[j].partials[p], &task, &spec.tiles()[0]);
             // i4 class (stage17-int4): wmode = I4 — the ONLY register
@@ -966,6 +967,7 @@ pub fn build_dpu_mm_blob_probe(
                 deprecated_pad: reduce_wait_mask(wait_mask),
                 next_variant_addr: None, // the eltwise terminates the chain
                 is_last_variant: false,
+                invariant_location: 0,
             };
             let inv_addr = invariant_base + 352 * inv_idx as u64;
             let a_addr = plans[j].partials[0].odu_out_addr;
@@ -1724,6 +1726,7 @@ mod tests {
             post_mask_lo: 0x2,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            invariant_location: 0,
             is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2061,6 +2064,7 @@ mod tests {
             post_mask_lo: 0x2,
             deprecated_pad: 0x401,
             next_variant_addr: None,
+            invariant_location: 0,
             is_last_variant: false,
         };
         let inv =
