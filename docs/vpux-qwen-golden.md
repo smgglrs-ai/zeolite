@@ -743,12 +743,21 @@ remaining 7:
    the rotary `.affine_reshape` product (−0x1b400 → the 84-member
    +0x800 bias band). The fold/registration predicate inventory is
    the named work (the naive model refuted with evidence, r12).
+   **ROUND-14 RESOLUTION (see (f.17)): THE ORDER PILLAR IS LANDED —
+   all three pinned roots collapse into ONE emit-side model; every
+   const's placement is now +0x0.**
 2. **The CMX allocator classes (round-13 entry #2)**: the per-layer
    scale-table dedup (ours one shared 0x1d800 table vs the golden's
    per-layer 1-KiB swizzle-aligned 0x400-stride bands) + the +0x200
    packing family (28 records) — `task.dpu.variant` 45 records (all
    weight_start), `task.dpu.invariant` 2,351
    ({52:391, 112:391, 188:1960}).
+   **ROUND-14 REFINEMENT (see (f.17)): this class SPLIT into TWO
+   pinned roots — (A) the down-part STAGING MIRROR (the golden's
+   part↔buffer assignment is ours mirrored over each 70-member band)
+   and (B) the SCALE-TABLE BAND dedup (ours one shared 0x1d800
+   scale-table address for all 45 weight_start records vs the
+   golden's per-layer 0x400-stride bands).**
 3. `rela.task.dma.0.0.symtab` — 6,947 differing = 392 addend-0-where-
    golden-window (the 0x2c00-class SubView resolution) + 6,555
    const-placement ripples (riding entry #1).
@@ -1932,3 +1941,163 @@ vs ours' dedup, the 28-record +0x200 packing family, the 45-record
 weight_start class); (3) the 392 addend-window relas + the 6,555
 placement ripples (riding entry 1); (4) the three one-record tails +
 perf totals + the ±2 kind-swap.
+
+--- ROUND 14 CLOSED ALL OF ENTRY 1 — SEE (f.17) BELOW. ---
+
+## (f.17) THE ROUND-14 REPORT — THE ORDER PILLAR LANDED: the golden's full 5,200-member const order reconstructed (the VPUASM body order CALIBRATED against the golden `.constant` section to the byte) and proven == our emission with the reference's FUSED-CONST ARRIVAL differing from ours in exactly THREE byte-pinned rules; placed +0x0 across the whole stream; the residual splits into (A) the staging MIRROR and (B) the scale-table BAND dedup
+
+**THE ORDER PILLAR (entry #1) — CLOSED.** The instrument
+(`scripts/q14-golden-order.py`): the kept reference VPUASM dump
+(`refdump/qwen/q3-vpuasm.ir`) carries all **5,200** `VPUASM.ConstBuffer`
+ops in the reference's own serialized body order; the align-64 layout
+model over that order totals **1,522,216,896 == the golden
+`buffer.Constant.0.constant` section size EXACTLY (CALIBRATED)** — so
+the dump order IS the golden's const order. Matching every golden
+member against OUR manifest BY CONTENT HASH (blake2b at the layout
+offset) reconstructs the full golden order as ours-indices
+(`…r13e.log.q14golden`): **ours' emission is the EXACT REVERSE of our
+raw final-block const run (5,200/5,200 — the `ZEOLITE_DEBUG_CONSTORDER=2`
+raw block dump proves our 5,200 consts form ONE contiguous Declare run)**,
+and the golden is the same MILE-43 reversal applied over **the
+REFERENCE's arrival**, which differs from ours in exactly THREE rules:
+
+1. every 70-member `mlp.down_proj` fused band
+   (`MatMulmatmul_N.as_convolution_fused_constant` — the
+   unroll_fully_connected per-part weights, part naming
+   unroll_fully_connected.cpp:277 `appendLoc(loc, "matmul_{0}")`)
+   arrives REVERSED (matmul_69 first); ours arrives ascending,
+2. the layer-27 `aten::cat/Concat_3.branches_concat_to_conv
+   .aligned_fused_constant` member arrives AFTER the plain
+   `aten::cat/Concat.branches…` member (ours: 1484 slots earlier),
+3. the rotary `expand_act_channels.balance_reshape_in.affine_reshape`
+   fold product arrives AFTER the LAST `Add.expand_act_channels
+   .const_in_0` member (ours: interleaved inside the band — the r12
+   +0x800 class' true shape).
+
+All three of round-13's pinned displacement roots collapse into these
+rules: root (i) (the ±8.2-MB down-band placements) = rule 1; root (ii)
+(the +0x1800 shift at ours#170) = rule 2 (the golden at gold[170]
+hosts the Concat_3 member; ours' layer-0 branch member is IN PLACE at
+gold[171]); root (iii) (the −0x1b400/+0x800 rotary lug) = rule 3.
+Implemented as `fused_const_arrival()` ahead of the MILE-43 folder
+simulation in `elf_lowering_const_order` (`task_sections.rs`) — a
+structural no-op when the families are absent (the five-gate corpus
+has no members of these classes). The r12 "fold_product-only
+registration" refutation STANDS — the all-consts front-move
+simulation is unchanged; only the arrival pre-transform was added.
+
+**MEASURED (r14c/r14d walks, blob 1,530,556,736 = the golden size
+EXACT, r14c == r14d BYTE-IDENTICAL — deterministic):**
+`q13-const-family-map` now locates **3,300 with EVERY located member
+at +0x0** — the +0x800 family, the +0x1800 family and the ±8.2-MB
+PERM/ABSENT displacement classes are ALL GONE. `vpux-diff` stays at
+**7 DIFF sections (the same set), all size-equal**. What remains in
+`buffer.Constant`: 1,900 members (68/layer × 27 + 14) each differing
+in exactly **3,072 bytes inside a [1..24562] window** — the per-OC
+weights-table words (band edges matmul_0/matmul_69 already match);
+**word0 = the part's embedded CMX staging base** — which pins the
+round-14 CMX composition question:
+
+**(A) THE DOWN-PART STAGING MIRROR (the round-15 entry #1).**
+`q14-down-addr-map.py`: the per-part staging-base MULTISET is
+**IDENTICAL between ours and the golden** (the same buffers get
+allocated); only the part↔buffer assignment is **MIRRORED**: the
+golden's part m_k carries the staging base ours assigns m_{69−k} —
+verified EXACTLY across the layer-0/1/27 bands (e.g. layer 0: ours
+m_63..m_67 = {0xa0000, 0x82000, 0xbae00, 0x64000, 0x9ce00} = the
+golden's m_6..m_1). The final-block dump shows the SHAPE: ours'
+per-part staging DeclareBuffer pairs (`matmul_N.as_convolution
+.input-0-CMX` + `matmul_N.as_convolution_fused_constant`) run **DESC
+(matmul_69 first)** while our consts run ASC — the golden runs the
+buffer pairs ASC. The lead citations for the mechanism:
+feasible_allocation.cpp:308-336 (`updateAsyncExecuteOpPosition` —
+"All operations will appear in non-descending order of start time" +
+`moveDeclarationsToTop`) and :405-431 (the reversed-newOrder walk
+that rebuilds the schedule) — the list-scheduler's part order feeds
+the buffer layout; ours schedules the 70 down-part execs in the
+opposite direction. THE FIX IS NOT LOCAL: reversing the block runs
+is insufficient because the assignment keys on the SCHEDULE (the
+round-15 work: match the scheduler's part ordering for the
+unrolled-concat exec classes; the bytes then converge through
+patch_weights_table word0, the rela addends, the DPU weight_starts
+and task.dpu.invariant at once — 4,312 of the 16,724
+`rela.task.dma.0.0.symtab` records differ ADDEND-ONLY today,
+offsets/info identical, the record ORDER already converged).
+
+**(B) THE SCALE-TABLE BAND DEDUP (the round-15 entry #2).**
+`task.dpu.variant.0.0`: the 45 differing words are ONE class — ours
+carries the SAME high-half weight_start (the shared 0x1d800 class
+scale table) in all 45 records where the golden carries a
+**per-layer 0x400-stride band** (0x1d80+k·4 …); the accessor for the
+pin is the r13 `+0x200 family` record set. Ours DEDUPS the per-layer
+scale tables into one shared address where the reference stages each
+layer's table in its own swizzle-aligned band.
+
+**(C) The tails (unchanged in shape, now the ONLY other residuals):
+`task.dma.0.0` ONE record's `width_dst`; `task.dma.0.1` ONE record's
+2-D form; `perf.metrics` the ~+0.3% per-executor cycle totals (the
+pinned-ticks honest boundary) + one f64 word; the ±2
+LayoutCast/PermuteCast kind-swap; the three tail GAP members
+(247/248/249) census-neutral on qwen (proven round 2).**
+
+**THE DIFF STATE (see (g)): NOT IDENTICAL — 7 DIFF sections, every
+section SIZE-EQUAL: [4] `buffer.Constant` (the 1,900-member word0
+class = root (A)), [11] `task.dpu.invariant` (2,742 words — roots
+(A)+(B)), [12] `task.dpu.variant` (45 words — root (B)), [13]
+`task.dma.0.0` (ONE record — (C)), [14] `task.dma.0.1` (ONE record —
+(C)), [22] `perf.metrics` ((C)), [151] `rela.task.dma.0.0.symtab`
+(4,312 addend-only records — roots (A)+(B)).**
+
+Gates round 14: `cargo test --release` **1365/0 degraded 0** (the
+second pass; the one known `gqa4_dbg_compile_perf` flake passed on
+rerun, as documented), `cargo fmt` clean, `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT twice (fresh paths, `~/.cache/zeolite/blobgate/r14/run{1,2}`),
+the five corpus byte gates green in the suite, ds_* dormant.
+
+## (w) Reproduce (round 14)
+
+```
+# the golden order reconstruction (all mem-gated; the q3-vpuasm dump
+# is the r3 KEPT reference instrument):
+bash scripts/heavy-run.sh 4G python3 scripts/q14-golden-order.py \
+    ~/.cache/zeolite/refdump/qwen/q3-vpuasm.ir \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r13e.blob \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r13e.log
+    # golden 5200 consts, layout 1522216896 == section (CALIBRATED);
+    # the golden order stream -> ….log.q14golden
+ZEOLITE_DEBUG_CONSTORDER=2 scripts/qg-walk.sh qwen-ours-r14b
+    # the RAW final-block dump — our 5,200 consts ONE contiguous run;
+    # ours' emission == its exact reverse (5200/5200)
+ZEOLITE_DEBUG_CMX=1  scripts/qg-walk.sh qwen-ours-r14c   # the ORDER-FIXED walk
+scripts/qg-walk.sh qwen-ours-r14d  # == r14c byte-identical (determinism)
+zeolite vpux-diff …/qwen-ours-r14c.blob …/genai/qwen-genai.blob
+    # 7 DIFF / 150 OK — sizes all equal; every located const +0x0
+bash scripts/heavy-run.sh 4G python3 scripts/q13-const-family-map.py \
+    …/qwen-ours-r14c.blob …/qwen-genai.blob …/qwen-ours-r14c.log
+    # 3,300 located, ALL at delta +0x0 (was 3,239 with the
+    # +0x800/+0x1800/±8.2-MB families)
+bash scripts/heavy-run.sh 4G python3 scripts/q14-word0-probe.py \
+    …/qwen-ours-r14c.blob …/qwen-genai.blob …/qwen-ours-r14c.log
+    # 1,900 down parts, each 3,072 B in a [1..24562] window = word0
+bash scripts/heavy-run.sh 4G python3 scripts/q14-down-addr-map.py \
+    …/qwen-ours-r14c.blob …/qwen-genai.blob …/qwen-ours-r14c.log
+    # THE MIRROR: golden m_k = ours m_{69−k}'s staging base, multiset
+    # IDENTICAL (layers 0/1/27 printed)
+# kept under refdump/qwen/: r14a blob+log (the const-order census
+# walk), r14b (the raw block dump walk), r14c/r14d (the ORDER-FIXED
+# state, byte-identical pair) + the .q14golden stream
+```
+
+**THE RANKED ROUND-15 ENTRY**: (1) THE DOWN-PART STAGING MIRROR — the
+list-scheduler's part-order divergence for the unrolled-concat exec
+classes (feasible_allocation.cpp:308-336/:405-431; ours schedules the
+70 down-part execs DESC where the reference schedules ASC — the
+buffer band runs then mirror and word0/rela/weight_start/invariant
+converge at once; the multiset is already identical, byte-proof in
+the addr-map); (2) THE SCALE-TABLE BAND DEDUP (the 45-record
+weight_start class: ours shares one 0x1d800 table where the reference
+stages per-layer 0x400-stride bands); (3) the tails (the one-record
+DMA forms, the perf cycle totals, the ±2 kind-swap, the three tail
+GAP members); (4) THE GATE — `vpux-diff` IDENTICAL.

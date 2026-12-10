@@ -58,10 +58,9 @@ def main(ours_path, gold_path, manifest):
         if ours == gold:
             continue
         idx = [k for k in range(size) if ours[k] != gold[k]]
-        # word0 = the relocation-embedded CMX base (masked 0x0FFFFFFF)
         w0o = struct.unpack_from("<I", ours, 0)[0] & 0x0FFFFFFF
         w0g = struct.unpack_from("<I", gold, 0)[0] & 0x0FFFFFFF
-        diffs[(Tuple0 := idx[0], idx[-1], len(idx))] += 1
+        diffs[(idx[0], idx[-1], len(idx))] += 1
         if len(samples) < 8:
             samples.append((loc, off, idx, w0o, w0g, len(idx), size))
     print(f"down fused parts differing: {sum(diffs.values())}")
