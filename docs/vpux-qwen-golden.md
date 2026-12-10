@@ -1329,17 +1329,28 @@ DPU splits at those sites). The barrier layer no longer feeds it false
 inputs — the round-11 entry is the tail chain itself.
 
 **THE RANKED ROUND-11 ENTRY**: (1) translate the WLM-tail enqueue
-chain 1:1 — start by reading `add_enqueue_ops.cpp` + `split_enqueue_
-ops.cpp` + `link_enqueue_ops_for_same_barrier.cpp` + `add_bootstrap_
-work_items.cpp` (~the whole VPUMI40XX/passes family) to find the
-SPLIT PREDICATE that creates the second DPU run at the attribution
-sites (the per-barrier instrument already carries the per-site
-signature); prediction: workItem 2,593 → 2,759 size-equal → THEN THE
-GATE (all other sections are content ripples of the work-item
-population, per the round-6 precedent). (2) the ±2
-LayoutCast/PermuteCast kind-swap + loc-naming skew (unchanged). (3)
-the three tail GAP members (census-neutral) + the q8-enq-trace-diff
-parser residue (4 tasks).
+chain 1:1 — and round 10's reconnaissance already names the SPLIT
+PREDICATE: the work-item splits are the METADATA-CAPACITY
+EXECUTION-GROUP boundaries — `group_exec_ops.cpp:158-217` walks each
+queue's DPUInvariant×DPUVariant (and ActKernelRange×ActKernelInvocation)
+lists with `getNextUntil` bounded by
+`getConstraint(METADATA_MAX_INVARIANT_COUNT)`/`_VARIANT_COUNT`/
+`_KERNEL_RANGE_COUNT` (each /2, cpp:130-149) and marks each group's
+max-secondary task `lastSecondaryTaskInExecutionGroup` (:196-197);
+`split_enqueue_ops.cpp:60-89` then splits every EnqueueOp at the
+markers — EACH SPLIT = ONE MORE WORK ITEM (the ~118 recurring DPU
+sites = the invariant-list capacity boundaries; the −15 SHV = the
+ActKernelRange capacity splits). The chain:
+GroupExecOps (281 l) → AddEnqueueOps (693 l) → SplitEnqueueOps
+(119 l) → LinkEnqueueOpsForSameBarrier (65 l) → LinkEnqueueTargets
+(219 l) → AddBootstrapWorkItems (232 l) → UnrollEnqueueOps (52 l) —
+with the per-barrier instrumentation already carrying the per-site
+signature (q8-wi-barrier-attribution.py). Prediction: workItem
+2,593 → 2,759 size-equal → THEN THE GATE (all other sections are
+content ripples of the work-item population, per the round-6
+precedent). (2) the ±2 LayoutCast/PermuteCast kind-swap + loc-naming
+skew (unchanged). (3) the three tail GAP members (census-neutral)
++ the q8-enq-trace-diff parser residue (4 tasks).
 
 Instruments kept under `refdump/qwen/`: q10-ref-obsu2.log (the
 335-MB reference barrier-info trace), q10-obsu-after.ir +
