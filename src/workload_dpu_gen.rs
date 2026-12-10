@@ -2924,6 +2924,8 @@ mod tests {
             deprecated_pad: 0x201,
             next_variant_addr: None,
             is_last_variant: false,
+            invariant_location: 0,
+            wt_swizzle_key: 0,
         };
         let inv1 = gen_conv_invariant(&tall, &plan, &mk(1), &tiles[1]);
         let r = &inv1.registers;
@@ -2994,6 +2996,8 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
             is_last_variant: false,
+            invariant_location: 0,
+            wt_swizzle_key: 0,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let r = &inv.registers;
@@ -3256,6 +3260,8 @@ mod tests {
                 deprecated_pad: 0x401,
                 next_variant_addr: None,
                 is_last_variant: false,
+                invariant_location: 0,
+                wt_swizzle_key: 0,
             };
             gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]).registers
         };
@@ -3469,6 +3475,8 @@ mod maxpool_tests {
                 deprecated_pad: 0x401,
                 next_variant_addr: None,
                 is_last_variant: false,
+                invariant_location: 0,
+                wt_swizzle_key: 0,
             };
             gen_conv_invariant(s, &plan, &task, &s.tiles()[0])
         };
@@ -3527,6 +3535,8 @@ mod maxpool_tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
             is_last_variant: false,
+            invariant_location: 0,
+            wt_swizzle_key: 0,
         };
         let var = gen_conv_variant(&pool, &plan, &task, &pool.tiles()[0]);
         let vb = unsafe { std::slice::from_raw_parts(&var as *const _ as *const u8, 224) };
@@ -3655,6 +3665,8 @@ mod maxpool_tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
             is_last_variant: false,
+            invariant_location: 0,
+            wt_swizzle_key: 0,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
         let (kpc, pallet) = {

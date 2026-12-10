@@ -1661,9 +1661,12 @@ LOG_FILTER='Swizzling' bash scripts/q8-ref-enq-trace.sh q11-ref-swizzle
 # the r11j/k/q probe logs (the swizzle/fetch censuses).
 ```
 
-Gates round 11: `cargo test --release` (the count recorded with the
-commit; the five corpus byte gates MUST hold — the fetch-operand
-materialization keeps the first-2-groups corpus arm bare, the slot
-model is corpus-degenerate, the eltwise tag equals the parent form at
-weight-1), fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT
-(twice, fresh paths, under ~/.cache/zeolite/blobgate/r11).
+Gates round 11: `cargo test --release` **1364/0 over 71 suites**
+(+3: the execution-group boundary tests — dpu invariant/variant
+bounds + the SHV range bound; the five corpus byte gates green — the
+split/operand/#slot-model changes are corpus-degenerate: weights-1
+single-group corpora keep the same groups, the first-2-groups
+fetches keep the bare operand frame, and the eltwise tag equals the
+parent form at weight-1; the ds_* tests untouched/dormant), fmt
+clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
+paths, under ~/.cache/zeolite/blobgate/r11).
