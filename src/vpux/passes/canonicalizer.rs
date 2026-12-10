@@ -1742,6 +1742,17 @@ fn fold_const_declare(
     // convert.cpp:59-68 appends #const.CastElemType — see
     // stamp_const_transform; the reorder kind stays materialized,
     // the recorded print gap)
+    // QWEN R12 debug (ZEOLITE_DEBUG_CSTFOLD): the fold census trace
+    if std::env::var("ZEOLITE_DEBUG_CSTFOLD").is_ok() {
+        eprintln!(
+            "cstfold: kind {kind} in_elem {:?} out_elem {:?} storage_def {:?} new_storage {:?} loc {base_loc}",
+            ctx.value(input).ty.elem_type,
+            out_ty.elem_type,
+            crate::vpux::dialect::ie::storage_elem_of(ctx, def),
+            crate::vpux::dialect::ie::storage_elem_of(ctx, new),
+            base_loc
+        );
+    }
     match kind {
         "reshape" => {
             let shape = out_ty_for_perm.shape.raw();
@@ -1824,8 +1835,9 @@ fn fold_const_declare(
 /// when the base const carried none (the int→float data casts the
 /// ov_ext importer folds — i4/u8→f16 — are what
 /// initial-low-precision's getTrueElemType reads; without the marker
-/// the base content element is lost). Same condition as
-/// create_or_fold_convert: int→float, or float narrowing.
+/// the base content element is lost). QWEN R12: every float→float
+/// cast stamps (moveBuffer is uniform — the equal-width bf16→f16
+/// decompression folds included).
 fn stamp_folded_cast_storage(
     ctx: &mut IrContext,
     new: OpId,
@@ -1839,12 +1851,12 @@ fn stamp_folded_cast_storage(
     let in_elem = ctx.value(input).ty.elem_type;
     let out_elem = out_ty.elem_type;
     let is_int_to_float = in_elem.is_integer() && out_elem.is_float();
-    if in_elem != out_elem
-        && ((in_elem.is_float()
-            && out_elem.is_float()
-            && in_elem.bit_width() > out_elem.bit_width())
-            || is_int_to_float)
-    {
+    // QWEN R12: moveBuffer keeps the storage for EVERY float cast
+    // (cast_elem_type.cpp:34-38) — the >16-bit guard let the
+    // EQUAL-WIDTH bf16->f16 decompression folds through unstamped (the
+    // q/k/v bias class: raw bf16 bits rode under the F16 type to the
+    // ELF; the golden holds the CONVERTED bytes).
+    if in_elem != out_elem && ((in_elem.is_float() && out_elem.is_float()) || is_int_to_float) {
         ctx.set_attr(
             new,
             "storage_elem",

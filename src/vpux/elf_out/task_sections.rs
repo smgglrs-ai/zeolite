@@ -2521,107 +2521,116 @@ fn emit_dpu_tasks(
         let odu_addr = odu_resolved.map(|(a, _)| a).unwrap_or(cmx_base);
         let act_swizzled = act_resolved.map(|(_, s)| s).unwrap_or(false);
         let odu_swizzled = odu_resolved.map(|(_, s)| s).unwrap_or(false);
-        // ROUND-11 — VPUIP::Swizzling's weights arm
-        // (swizzling.cpp:251-412, the reference's own qwen trace
-        // q11-ref-swizzle.log: the fused-const matmuls are REJECTED, the
-        // scale_query as_scaleshift + the reduceSum as_avgpool splits
-        // pass; the weight CONST updates are 29, and the variant
-        // register carries SWIZZLING_KEY_5 on the scaleshift class):
-        // canSwizzleWeights over OUR graph — the task's OWN
-        // constantsFused gate, the ELTWISE exclusion, the rank-5
-        // rule, and the weights/weight-table chains both resolving
-        // to a const through the marshalling DMA (the Copy-of-Const
-        // form). The checkCMXUsage permutation net never rejects on
-        // qwen (the reference's own trace: zero "increase in memory
-        // demand" lines) — recorded as the named boundary.
+        // QWEN R12 — THE REGISTER READ: the reference's wt_swizzle_key
+        // is lowered from the VPUIPDPU variant's weightsSwizzlingKey,
+        // which the Swizzling pass itself decided — the scheme travels
+        // the BUFFER TYPES (constantBufferSwizzling stamps the const's
+        // type-scheme + the Copy's output allocation, :472-540; the
+        // alloc → DeclareBuffer propagation) and the variant reads it.
+        // The round-11 re-derivation over the POST-UNROLL graph cannot
+        // see the pass-time state: BatchMatMulToMatMul (pipelines.cpp
+        // :166) runs AFTER Swizzling (:113-115 — the reference's own
+        // swizzling.cpp:289-296 comment: "individual buffers ... appear
+        // after BatchMatMulToMatMul"), so the re-derived rank gate read
+        // the 4-D PER-GROUP SLICES and could not reproduce the pass's
+        // rank-5 rejection of the qk/output new_group_mul class. The
+        // honest model: the register reads the SAME stamps the pass
+        // left — the weights buffer's swizzlingKey (the DeclaredBuffer/
+        // DeclareBuffer) or the resolved const's, exactly the state the
+        // reference's buffer types carry.
         let wt_swizzle_key: u32 = {
-            let fused = ctx.get_attr(inner, "constantsFused").is_some();
-            let gates = (
-                task_type != 4,
-                !fused,
-                weights_v.is_some(),
-                weight_table_v.is_some(),
-                weights_v
-                    .map(|w| ctx.value(w).ty.shape.0.len() < 5)
-                    .unwrap_or(false),
-                weights_v
-                    .map(|w| swizzle_weights_const_of(ctx, w).is_some())
-                    .unwrap_or(false),
-                weight_table_v
-                    .map(|w| swizzle_weights_const_of(ctx, w).is_some())
-                    .unwrap_or(false),
-            );
-            // the reference's rank rule runs over the weights' TYPE at
-            // the Swizzling stage — pre-flattening (the qwen trace:
-            // the qk/output new_group_mul ops REJECTED by "rank 5 or
-            // higher" while the shrunken 4-D views ours carries lost
-            // it) — so prefer the ORIGIN const's rank when the chain
-            // resolves to one
-            let rank_ok = weights_v
+            let wt_swizzled_buf = weights_v
+                .and_then(|w| nce_operand_addr(ctx, w))
+                .map(|(_, s)| s)
+                .unwrap_or(false);
+            let wt_swizzled_const = weights_v
                 .and_then(|w| swizzle_weights_const_of(ctx, w))
-                .map(|c| {
-                    let rank = ctx.value(ctx.op(c).results[0]).ty.shape.0.len();
-                    rank < 5
-                })
-                .unwrap_or(gates.4);
-            let eligible =
-                gates.0 && gates.1 && gates.2 && gates.3 && rank_ok && gates.5 && gates.6;
-            let key = if eligible { 5 } else { 0 };
-            // THE HONEST GATE-OFF (round 11): the reference's rank-5
-            // rejection cannot fire here — our shrink/conversion
-            // transcription flattens the qk/output group-mul weights
-            // to rank 4 (the reference's own qwen trace
-            // q11-ref-swizzle.log REJECTS the new_group_mul class by
-            // "rank 5 or higher" and swizzles ONLY the 28 scale_query
-            // as_scaleshift ops' 29 'loc(unknown)' consts — 141
-            // candidates pass OUR gates). The 5-D weights-type
-            // fidelity gap is the recorded round-12 entry; until it
-            // closes, writing key 5 would diverge 113 records the
-            // golden leaves at 0. The census stays as the instrument
-            // (ZEOLITE_DEBUG_SWIZZLE).
-            let key = 0;
-            let _ = eligible;
-            if std::env::var("ZEOLITE_DEBUG_SWIZZLE").is_ok() {
+                .map(|c| ctx.get_attr(c, "swizzlingKey").is_some())
+                .unwrap_or(false);
+            if wt_swizzled_buf || wt_swizzled_const {
+                5
+            } else {
+                0
+            }
+        };
+        // the ZEOLITE_DEBUG_SWIZZLE census (the round-11 instrument
+        // kept verbatim — the re-derived gates remain the evidence
+        // surface for the pass-time composition)
+        let fused = ctx.get_attr(inner, "constantsFused").is_some();
+        let gates = (
+            task_type != 4,
+            !fused,
+            weights_v.is_some(),
+            weight_table_v.is_some(),
+            weights_v
+                .map(|w| ctx.value(w).ty.shape.0.len() < 5)
+                .unwrap_or(false),
+            weights_v
+                .map(|w| swizzle_weights_const_of(ctx, w).is_some())
+                .unwrap_or(false),
+            weight_table_v
+                .map(|w| swizzle_weights_const_of(ctx, w).is_some())
+                .unwrap_or(false),
+        );
+        let rank_ok = weights_v
+            .and_then(|w| swizzle_weights_const_of(ctx, w))
+            .map(|c| {
+                let rank = ctx.value(ctx.op(c).results[0]).ty.shape.0.len();
+                rank < 5
+            })
+            .unwrap_or(gates.4);
+        let eligible = gates.0 && gates.1 && gates.2 && gates.3 && rank_ok && gates.5 && gates.6;
+        if std::env::var("ZEOLITE_DEBUG_SWIZZLE").is_ok() {
+            eprintln!(
+                "swizzle: task {:?} type {} gates {:?} eligible {} key {wt_swizzle_key}",
+                ctx.op(inner).loc,
+                task_type,
+                gates,
+                eligible
+            );
+            // QWEN R12 (the rank-5 fidelity hunt): the weights
+            // operand's and the origin const's SHAPES in the census
+            if let Some(w) = weights_v {
+                let cshape = weights_v
+                    .and_then(|w| swizzle_weights_const_of(ctx, w))
+                    .map(|c| ctx.value(ctx.op(c).results[0]).ty.shape.0.clone());
                 eprintln!(
-                    "swizzle: task {:?} type {} gates {:?} eligible {} key {key}",
-                    ctx.op(inner).loc,
-                    task_type,
-                    gates,
-                    eligible
+                    "  shapes: w {:?} origin {:?}",
+                    ctx.value(w).ty.shape.0,
+                    cshape
                 );
-                if gates.2 && gates.3 && !gates.5 {
-                    let mut v = weights_v;
-                    for _ in 0..6 {
-                        let Some(vv) = v else { break };
-                        match ctx.value(vv).def {
-                            ValueDef::OpResult { op, .. } => {
-                                eprintln!(
-                                    "  wchain: {} ({})",
-                                    ctx.op(op).name.to_string(),
-                                    ctx.op(op).operands.len()
-                                );
-                                v = ctx.op(op).operands.first().copied();
-                            }
-                            _ => {
-                                eprintln!("  wchain: <arg/end>");
-                                break;
-                            }
+            }
+            if gates.2 && gates.3 && !gates.5 {
+                let mut v = weights_v;
+                for _ in 0..6 {
+                    let Some(vv) = v else { break };
+                    match ctx.value(vv).def {
+                        ValueDef::OpResult { op, .. } => {
+                            eprintln!(
+                                "  wchain: {} ({})",
+                                ctx.op(op).name.to_string(),
+                                ctx.op(op).operands.len()
+                            );
+                            v = ctx.op(op).operands.first().copied();
+                        }
+                        _ => {
+                            eprintln!("  wchain: <arg/end>");
+                            break;
                         }
                     }
                 }
-                if gates.0 && gates.1 && gates.2 && gates.3 && gates.5 && gates.6 {
-                    let g = ctx.get_attr(inner, "groups").and_then(|a| a.as_int());
-                    eprintln!(
-                        "  candidate: groups_attr {g:?} input_rank {} w_rank {}",
-                        ctx.value(input_v).ty.shape.0.len(),
-                        weights_v
-                            .map(|w| ctx.value(w).ty.shape.0.len())
-                            .unwrap_or(0),
-                    );
-                }
             }
-            key
-        };
+            if gates.0 && gates.1 && gates.2 && gates.3 && gates.5 && gates.6 {
+                let g = ctx.get_attr(inner, "groups").and_then(|a| a.as_int());
+                eprintln!(
+                    "  candidate: groups_attr {g:?} input_rank {} w_rank {}",
+                    ctx.value(input_v).ty.shape.0.len(),
+                    weights_v
+                        .map(|w| ctx.value(w).ty.shape.0.len())
+                        .unwrap_or(0),
+                );
+            }
+        }
         let wt_base = weights_v
             .and_then(|w| nce_operand_addr(ctx, w).map(|(a, _)| a))
             .unwrap_or(cmx_base);

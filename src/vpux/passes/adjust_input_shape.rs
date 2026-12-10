@@ -620,6 +620,16 @@ fn expand_eltwise_rewrite(
             let mut new_ty = cur_ty.clone();
             new_ty.shape = Shape(new_expanded_shape.clone());
             let reshaped: Vec<u8> = unpadded.to_vec();
+            if std::env::var("ZEOLITE_DEBUG_CSTFOLD").is_ok() {
+                eprintln!(
+                    "cstin: loc {} cur_elem {:?} cur_shape {:?} window_len {} storage_src {:?}",
+                    rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                    cur_ty.elem_type,
+                    cur_ty.shape.0,
+                    unpadded.len(),
+                    crate::vpux::dialect::ie::storage_elem_of(rw.ctx, c),
+                );
+            }
             let new = rw.create_before(op, OpName::new("const", "Declare"), vec![], vec![new_ty]);
             let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
             rw.ctx.op_mut(new).loc = Some(format!("{base}.const_in_{idx}"));
