@@ -1325,6 +1325,20 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
     sim.push(None); // the dmaHwpScratch sentinel
     sim.extend(ctx.block(block).ops.iter().copied().map(Some));
     let mut registered: std::collections::HashSet<OpId> = std::collections::HashSet::new();
+    // QWEN R12 (the order pillar): the OperationFolder only knows the
+    // consts IT materialized through folds (FoldUtils.cpp:158-165
+    // insertKnownConstant) — consts created by PATTERN REWRITES
+    // (adjust_input_shape's const_in_0 products, the expand folds'
+    // padded consts — every const WITHOUT the fold marker) never enter
+    // the folder: they neither hoist NOR block a later fold's hoist
+    // (the reference's qwen stream hoists the rotary .affine_reshape
+    // fold product to the FRONT of the whole 84-const bias band —
+    // +0x800 probes on every band member — while the band itself keeps
+    // its walk positions; the previous all-consts-register simulation
+    // kept the rotary in place behind the band). `fold_product` is
+    // stamped by the canonicalizer's fold machinery
+    // (fold_const_declare/fold_const_quantize_cast) — the corpus
+    // golden's every const is a fold product, so the pins hold.
     let consts: Vec<OpId> = ctx
         .block(block)
         .ops
@@ -1333,14 +1347,21 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
         .filter(|&o| ctx.op(o).name.dialect == "const" && ctx.op(o).name.op == "Declare")
         .collect();
     for c in consts {
+        if ctx.get_attr(c, "fold_product").is_none() {
+            continue;
+        }
+        // the marker check is structural (fold_product) plus the
+        // locally registered set
+        let check = |o: OpId, registered: &std::collections::HashSet<OpId>| -> bool {
+            ctx.op(o).name.dialect == "const"
+                && ctx.op(o).name.op == "Declare"
+                && (ctx.get_attr(o, "fold_product").is_some() || registered.contains(&o))
+        };
         let pos = sim
             .iter()
             .position(|&o| o == Some(c))
             .expect("the const in the simulated block");
-        let prev_owned = pos > 0
-            && sim[pos - 1]
-                .map(|p| registered.contains(&p))
-                .unwrap_or(false);
+        let prev_owned = pos > 0 && sim[pos - 1].map(|p| check(p, &registered)).unwrap_or(false);
         if prev_owned {
             registered.insert(c);
             continue;

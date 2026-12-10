@@ -1758,6 +1758,10 @@ fn fold_const_declare(
             crate::vpux::dialect::ie::storage_elem_of(ctx, new),
         );
     }
+    // QWEN R12 (the order pillar): the OperationFolder-registered
+    // marker — only fold-materialized consts hoist/block in
+    // elf_lowering_const_order
+    ctx.set_attr(new, "fold_product", crate::vpux::ir::Attribute::Unit);
     match kind {
         "reshape" => {
             let shape = out_ty_for_perm.shape.raw();
