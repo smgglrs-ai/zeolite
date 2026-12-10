@@ -758,6 +758,14 @@ remaining 7:
    and (B) the SCALE-TABLE BAND dedup (ours one shared 0x1d800
    scale-table address for all 45 weight_start records vs the
    golden's per-layer 0x400-stride bands).**
+   **ROUND-15 ATTRIBUTION (see (f.18)): root (A) is now ROOTED THREE
+   MILES EARLIER than the scheduler — the feasible_allocation
+   list-scheduler hypothesis is REFUTED (ours and the reference both
+   order the ready set by block order; ours' allocator and the
+   multiset are already identical); the real chain is
+   VPU.EfficientIROrder + an UPSTREAM slice-order divergence (the
+   reference's MatMulslice_N band runs DESC entering the strategy
+   pipeline, ours ASC). Root (B) unchanged — the round-16 entry #2.**
 3. `rela.task.dma.0.0.symtab` — 6,947 differing = 392 addend-0-where-
    golden-window (the 0x2c00-class SubView resolution) + 6,555
    const-placement ripples (riding entry #1).
@@ -2101,3 +2109,225 @@ weight_start class: ours shares one 0x1d800 table where the reference
 stages per-layer 0x400-stride bands); (3) the tails (the one-record
 DMA forms, the perf cycle totals, the ±2 kind-swap, the three tail
 GAP members); (4) THE GATE — `vpux-diff` IDENTICAL.
+
+--- THE ROUND-15 SESSION RE-RANKED THE ENTRY-1 CHAIN — SEE (f.18). ---
+
+## (f.18) THE ROUND-15 REPORT — THE MIRROR ROOT ATTRIBUTION (dry): the staging MIRROR's root is NOT the feasible_allocation list scheduler (REFUTED with instruments) — it is VPU.EfficientIROrder's member-level control flow plus an UPSTREAM slice-order divergence, both pinned by the reference's own LOG_TRACE and boundary dumps; the fix is upstream-ordered and NOT landable this round (two negative results recorded with the exact failure states)
+
+**THE SCHEDULER HYPOTHESIS IS REFUTED.** The round-14 lead ("ours
+schedules the 70 down-part execs DESC where the reference runs ASC —
+fix the scheduling direction rule, feasible_allocation.cpp:308-336
+/:405-431") does not survive the instruments:
+
+- `ZEOLITE_DEBUG_BANDORDER` (the new FA-instrument): ours' part execs
+  enter FeasibleAllocation **already DESC** (matmul_69 first at
+  `entry`), and run-1's ready-list order follows the block order
+  verbatim — the BTreeSet ready-set keys on the block-position op
+  indices, EXACTLY as the reference's `std::set<operationIdxType,
+  operationIdxSort>` does (feasible_memory_scheduler.hpp:576-580, our
+  async_deps_info.rs `build_deps_map` — both sides order by the IR).
+  The allocator scan sequence S (the staging-base assignment order)
+  is IDENTICAL ours vs golden: the whole layer-0 band is proven
+  ours == reverse(gold) member-for-member, 70/70 (q14-down-addr-map
+  re-run this round), and the multiset is equal — the scheduler and
+  the scan are faithful; they merely consume the DESC block.
+- The effective citation for the mirror is therefore NOT the
+  scheduler's exec-reposition (updateAsyncExecuteOpPosition) — that
+  code faithfully re-serializes whatever the schedule holds, in both
+  compilers.
+
+**THE REAL CHAIN (all three pinned by the reference's own instruments
+this round).**
+
+1. **The FLIP: our DHW member 44 `VPU.EfficientIROrder`**
+   (`ZEOLITE_DEBUG_DHWORDER`, the new per-member band-order probe): the
+   layer-0 band is ASC through every DHW member 0..43 and flips to
+   DESC at member 44 — the translated main-block reorder
+   (reorder_ir_utils.cpp:31-108) runs its REVERSED walk over the 70
+   part convs, which all share ONE Concat user
+   ("reshape_0.concat.concat_in.concat_out"), so each moveBefore
+   stacks matmul_69 first = the mirror's injection point. The
+   reference does NOT flip here: its own LOG_TRACE
+   (scripts/q15-efficient-probe.sh — the "efficient-ir-order" logger,
+   q15-efficient.log) shows its member-44-course invocation takes the
+   **hasVFBlock early return** ("Function contains VerticalFusion
+   block(s); reordering intra-block ops and SDPA producers", :4586)
+   — the v1 wrap rewriter
+   (wrap_vpu_ops_in_vertical_fusion.cpp + v1/wrap_vf_rewriter.cpp
+   :13-42) has wrapped ALL 4,586 VF-interface ops into single-op
+   VPU.VerticalFusion regions (3688 NCE.Convolution, 224
+   NCE.AveragePool, 215 NCE.Eltwise, 119 Convert, 85 Multiply, 57
+   RMS, 56 NCE.MatMul, 29 NCE.DepthConvolution, 28× {Swish, SoftMax,
+   MaxPool, RoPE}, 1 Sin — the q15-vfwrap census), which
+   UnrollUnusedVerticalFusionRegion then restores POSITION-IDENTICALLY
+   (canUnrollUnusedVF: isSingleOp ⇒ unroll; :142-174). Our wrap family
+   is the recorded modeled-identity noop — no VF ops exist in our IR
+   at member 44, so our translation falls through to the main-block
+   arms where the reference early-returns.
+2. **The reference also runs a SECOND EfficientIROrder we do not have
+   at all** — the STRATEGY-position invocation
+   (dialect/VPU/transforms/pipelines.cpp:189-193, pre-wrap), whose
+   trace runs BOTH the **concat-branches arm**
+   (enableReorderConcatBranches = TRUE on NPU40XX —
+   NPU40XX/core/pipelines_options.hpp:37-40, `cl::init(true)`; our
+   module-doc options table already carried the true value; the
+   earlier "dead at the golden config" note cited the PASS's own
+   default, passes.hpp:139-142 — the DEFAULTHW option is the one that
+   fires) — "Reordering 70 branch(es) in execution order before
+   ConcatOp" per down-proj layer (q15-efficient.log:1-343; also
+   36-branch gate_proj/o_proj and 12-branch q_proj bands) — AND the
+   main-block reorder ("Reordering 4240 operation(s)", :344-345).
+   This invocation is where the reference RESTORES the band to ASC:
+   on its input state the concat arm stacks the per-part
+   [slice_k, conv_k] branch pairs (branch walk = conv up to the
+   shared multi-use source, sort by the topmost op's position) and
+   the reversed main-block walk then lands the convs matmul_0-first —
+   the end state is the dump-proven [slices DESC][convs ASC] layout
+   of q3-dhw-exit.ir (:21518-21591 the 70 DESC slices, :21592+ the
+   ASC convs).
+3. **THE UPSTREAM LEVER (the round-16 root)**: the reference's
+   MatMulslice_N group runs **DESC** entering the strategy position
+   (offsets 8832→0, the q15-efforder BEFORE-EfficientIROrder dump
+   :7731-7745, behind a shared PermuteCast) where **OURS runs ASC**
+   (our SHAVE-exit dump q15c-shaveexit.txt: walk#3388 slice_0
+   … walk#3457 slice_69, walk#3459 conv_0, the Concat at 3460). This
+   ordering is the input the concat arm's branch sort consumes — with
+   DESC slices the arm yields the golden ASC-conv end state; with our
+   ASC slices the FAITHFUL translation of the very same code yields
+   convs DESC. The divergence is created upstream of the whole DHW
+   leg — inside the shared IE→VPU conversion legs (both sides' unroll
+   creates the parts ASC; some reference pass in between reverses
+   the slice group).
+
+**THE TWO NEGATIVE RESULTS (recorded with the exact failure states).**
+
+- Implementing the member-44 hasVFBlock gate alone (the VF-arm
+  behavior: no main-block reorder) was built and walked (r15e): the
+  band stays ASC as intended — and FeasibleAllocation then PANICS at
+  the aliases analysis (`aliases_info.rs:220 — value ValueId(117491)
+  is not covered` via visit_region_branch → add_alias_raw, the
+  r15f backtrace): the band-ASC arrangement is NOT reachable through
+  the downstream legs as they stand (the wrap/view-move legs of
+  BT38-40 hit an unvisited-region edge our translation does not
+  model). The gate code is REVERTED (it changes qwen behavior without
+  converging) and its full translation + citations live in this
+  ledger; the efficient_ir_order.rs doc block carries the same.
+- A strategy-position member + concat arm on our ASC-slice state is
+  provably the mirror AGAIN (the branch sort keys on the ASC slices
+  ⇒ pairs ASC ⇒ the reversed walk lands matmul_69 first — convs
+  DESC): landing it before the upstream slice root would be faithful
+  code on a divergent state, and is NOT landed. The round-16 order
+  is therefore STRICT: the slice-order root first, THEN the
+  concat-branches arm + the strategy-position member + the 44 gate
+  as one unit, then the r15f aliases edge if it survives the
+  converged arrangement.
+
+**THE LEDGER STATE (round 15)**: NO byte convergence this round — the
+diff state is EXACTLY the round-14 state (the r15g walk blob is
+BYTE-IDENTICAL to r14c; vpux-diff 7 DIFF / 150 OK, every section
+SIZE-EQUAL; the same section set: [4] buffer.Constant (the 1,900-part
+word0 mirror — root chain attributed above), [11]
+task.dpu.invariant, [12] task.dpu.variant (45 weight_start records —
+entry #2), [13] task.dma.0.0 (ONE record), [14] task.dma.0.1 (ONE
+record), [22] perf.metrics, [151] rela.task.dma.0.0.symtab (4,312
+addend-only records riding the mirror)). The round was a
+root-attribution round: the mission's ranked entry-1 hypothesis is
+REFUTED and re-rooted with instruments; the true remainder is one
+upstream order root + one dedup root + the tails.
+
+**THE INSTRUMENTS COMMITTED (all env-gated, zero behavior)**:
+`ZEOLITE_DEBUG_BANDORDER` (feasible_allocation.rs — the down-part
+exec order at every FA milestone: entry / run1 / postprefetch / run2
+/ upd7 / upd8, layers 0/1/27), `ZEOLITE_DEBUG_DHWORDER` (main.rs —
+the layer-0 band op order after every DHW member; the flip pin =
+member 44), scripts/q15-efficient-probe.sh (the reference LOG_TRACE
+driver: the efficient-ir-order / vertical-fusion loggers — the
+two-invocation control-flow proof + the 4,586-wrap census),
+scripts/q15-efficient-order.sh (the reference's BEFORE-
+EfficientIROrder boundary dump — the DESC-slice pre-state),
+scripts/q15-ref-part-order.py (the reference DHW-exit part-conv
+order extractor: ASC by chunk 0..69, 70/70). KEPT DUMPS under
+refdump/qwen/: q15-efficient.log, q15-vfwrap.log (the trace pair),
+q15-efforder.ir (1.6 GB — the strategy-entry boundary),
+q15b-dhwexit.txt + q15c-shaveexit.txt (our two boundary dumps), the
+r15g blob+log (the round-15 verified state == r14c).
+
+Gates round 15: `cargo test --release` **1365/0** (the five corpus
+byte gates green; the state is behavior-identical to round 14), cargo
+fmt clean, `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT twice (fresh paths, `~/.cache/zeolite/blobgate/r15/run{1,2}`),
+ds_* dormant.
+
+## (x) Reproduce (round 15)
+
+```
+# THE MIRROR THEOREM (ours == reverse(gold), the round-15 re-proof):
+bash scripts/heavy-run.sh 4G python3 scripts/q14-down-addr-map.py \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r15g.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r15g.log
+    # ours layer-0 [0x28000,0x46000,...,0x28000] == reverse(gold);
+    # multiset equal; the allocator sequence S is shared
+
+# OURS: the flip point + the FA-entry state:
+ZEOLITE_DEBUG_DHWORDER=1 scripts/qg-walk.sh qwen-ours-r15d
+    # layer-0 band ASC at DHW 0..43, DESC from [DHW 44] on
+ZEOLITE_DEBUG_BANDORDER=1 scripts/qg-walk.sh qwen-ours-r15a
+    # ours' part execs enter FeasibleAllocation DESC (q15[entry
+    # block]); run1 schedules them 1:1 with the block order
+ZEOLITE_DSIE_SHAVE_DUMP=…/q15c-shaveexit.txt scripts/qg-walk.sh …
+ZEOLITE_DSIE_DHW_EXIT_DUMP=…/q15b-dhwexit.txt scripts/qg-walk.sh …
+    # our boundaries: slices ASC + convs ASC pre-DHW; per-part DESC
+    # groups at the DHW exit (the member-44 product)
+
+# THE REFERENCE'S OWN CONTROL FLOW (mem-gated, ~2-4 min each):
+bash scripts/q15-efficient-probe.sh q15-efficient     # the trace:
+    # :1-343 the concat-branches arm (70/36/12-branch bands),
+    # :344-345 "Reordering 4240 operation(s)",
+    # :4586 "Function contains VerticalFusion block(s)"
+LOG_FILTER=vertical-fusion bash scripts/q15-efficient-probe.sh \
+    q15-vfwrap   # the 4,586-op wrap census (every VF-interface op)
+bash scripts/q15-efficient-order.sh q15-efforder
+    # the BEFORE-EfficientIROrder dump — :7731+ the DESC slice group
+bash scripts/heavy-run.sh 4G python3 scripts/q15-ref-part-order.py \
+    ~/.cache/zeolite/refdump/qwen/q3-dhw-exit.ir
+    # the reference DHW-exit conv order: chunk offsets 0,128,...,8832
+    # — ASC, against our DHW-exit DESC
+
+# THE NO-FLIP NEGATIVE (recorded, reverted): the member-44 hasVFBlock
+# gate walk (r15e/r15f, blobs deleted, logs kept) — band ASC into the
+# allocator, panic at aliases_info.rs:220 (visit_region_branch →
+# add_alias_raw), the r15f RUST_BACKTRACE in the log.
+
+# THE ROUND-15 VERIFIED STATE (== round 14):
+scripts/qg-walk.sh qwen-ours-r15g   # blob BYTE-IDENTICAL to r14c
+zeolite vpux-diff …/qwen-ours-r15g.blob …/qwen-genai.blob
+    # 7 DIFF / 150 OK — all size-equal, the round-14 section set
+```
+
+**THE RANKED ROUND-16 ENTRY**:
+(1) **THE UPSTREAM SLICE-ORDER ROOT** — the MatMulslice_N band runs
+    DESC in the reference entering the strategy pipeline (the
+    q15-efforder dump) where ours runs ASC (our SHAVE-exit);
+    bisect inside the shared IE→VPU conversion legs (each boundary =
+    one mem-gated IR_FILTER probe, or one tree re-probe with the
+    wider filter — the r3 tree kept only the first 22 IE boundaries);
+    once converged, land as ONE UNIT: the reorderConcatBranches
+    translation (efficient_ir_order.cpp:250-407, the
+    enableReorderConcatBranches=TRUE NPU40XX arm — the pass-level
+    default-false note in our translation is CORRECTED by the
+    NPU40XX pipelines_options default) + the strategy-position
+    member (pipelines.cpp:189-193) + the member-44 hasVFBlock gate
+    (the VF-arm early return, wrap-product cited in (f.18)); the
+    negative-result risks: the r15f aliases edge (visit_region_branch
+    → add_alias_raw on the band-ASC arrangement) may need its own fix
+    once the arrangement is the reference's own.
+(2) **THE SCALE-TABLE BAND DEDUP** — unchanged (the 45 weight_start
+    records: ours one shared 0x1d800 table vs the golden's per-layer
+    0x400-stride bands); SECOND only because the mirror chain is the
+    bigger measured mass (word0 rides 4,312 rela addends + the
+    invariant words with it).
+(3) the tails — one width_dst, one 2-D form, the perf cycle totals +
+    one f64, the ±2 kind-swap, the three tail GAP members.
+(4) THE GATE — `vpux-diff` IDENTICAL.
