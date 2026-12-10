@@ -723,22 +723,26 @@ mask — the round-6 expectation was wrong here):
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
 DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
-exit is EXACT modulo the ±2. **THE ROUND-12 STATE (see (f.15))**: the
+exit is EXACT modulo the ±2. **THE ROUND-13 STATE (see (f.16))**: the
 blob stays the EXACT golden size — **1,530,556,736 = 1,530,556,736**,
-and **7 DIFF / 150 OK with EVERY section SIZE-EQUAL**: the 56-record
-`wt_swizzle_key` variant class CONVERGED (the register reads the
-pass-time stamps), the 84-const q/k/v bias band is FULL-CONTENT
-byte-identical in the golden (the three-root bf16 storage chain),
-`program.workItem` stays IDENTICAL, `managedBarrier` / `bootstrap` /
-`mapped_inference` / `nnrt_config` / `rela.program.workItem` / all
-SHV sections OK. The remaining 7:
+and **7 DIFF / 150 OK with EVERY section SIZE-EQUAL** — the section
+set unchanged from round 12, but the `buffer.Constant` content class
+is GONE (the dense-arm word-0 DELTA root: located 3,239/1,961 vs
+round 12's 1,169/4,031; the 1,900 ABSENT members proven
+content-identical byte-for-byte in the golden, only word0 — the
+location-embedding CMX base — differs ⇒ PURE PLACEMENT). The
+remaining 7:
 
-1. **`buffer.Constant` — the ORDER pillar (round-13 entry #1)**: every
-   const's CONTENT now matches the golden; the residual is PLACEMENT —
-   the golden hoists the rotary `.affine_reshape` fold product to the
-   front of the whole 84-const bias band (+0x800 on every member) and
-   a +0x1800 late-stream family; the fold-registration inventory is
-   the named work (the naive model refuted with evidence).
+1. **`buffer.Constant` — the ORDER pillar (round-14 entry #1, the
+   sole owner of the const residual)**: every const's CONTENT now
+   matches the golden (content classes GONE — the round-13 dense-arm
+   delta root); the residual is PURE PLACEMENT with three pinned
+   displacement roots: the down/o_proj fused-part band (70
+   members/layer, ±8.2 MB — ours per-layer interleaved), the
+   +0x1800 shift starting at the layer-0 branches member (6,144 B),
+   the rotary `.affine_reshape` product (−0x1b400 → the 84-member
+   +0x800 bias band). The fold/registration predicate inventory is
+   the named work (the naive model refuted with evidence, r12).
 2. **The CMX allocator classes (round-13 entry #2)**: the per-layer
    scale-table dedup (ours one shared 0x1d800 table vs the golden's
    per-layer 1-KiB swizzle-aligned 0x400-stride bands) + the +0x200
@@ -1813,3 +1817,114 @@ close commit; the five corpus byte gates green at every intermediate
 commit — the one BROKEN state (the fold_product-only hoist) was
 caught BY the mnist/gqa gates, refuted and reverted the same round),
 fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (fresh paths).
+
+## (f.16) THE ROUND-13 REPORT — THE X-CLASS POINTER-COLUMN ROOT LANDED (the dense-arm step is the word-0 DELTA, relocate_weights_table.cpp:249-258 — the raw-OC1-value bug): every not-found const in the golden is now PLACEMENT, not content; the build-time hypothesis REFUTED by the WTBUILD census; the ORDER pillar owns the whole const residual
+
+Round 13 resumed the placement endgame from the two r13 census commits
+(the X-class reframing 5ffdf76 + the ZEOLITE_DEBUG_WTBUILD knob
+d287bb7 — whose binary predated the knob, so BOTH censuses ran fresh
+this round, plus a new ZEOLITE_DEBUG_PATCH=2 `patch-orig` window print
+in patch_weights_table.rs).
+
+**THE DUMP-FIRST CHAIN (all on the r13c censused walk):**
+- `wt-build` (the build census): ours builds EVERY table with the
+  CORRECT per-shape steps — [1536/2048,128,1,1]xI4 → 0x40
+  (down/o/q/k/v), [17920,128,1,1]xI4 → 0x40 (the gate/up MERGED
+  master), [151936,1536,1,1]xU8 → 0x600 (the lm_head master), the 5-D
+  f16 forms 0x100/0x900/0x20 — the r12/d287bb7 hypothesis "BIG
+  per-shape placeholder steps ours builds" is REFUTED at build time;
+  the concat parts slice ONE master table per projection.
+- `patch-orig` (the window census): every part's ORIGINAL window is
+  CORRECT — word0 = the per-part running base (k·partDataBytes:
+  0x0/0x2ec00/0x5d800/0x8c400/0xbb000/0xe9800 for the gate parts,
+  k·0x96000 for the lm_head chunks) + oc·rowBytes. The bases were
+  never wrong.
+- `patch-arm` (the post-patch census): the patched word0 column steps
+  0xBB040/0x2EC40/0x96600-class — BIG — despite the correct originals.
+- **THE ROOT** (patch_weights_table.rs, the dense arm): the step was
+  computed as the RAW word0[OC1] VALUE (`rd(window,4) & 0x0FFFFFFF`)
+  — the reference computes `weightPtrStep = dataPtrOC1 - dataPtrOC0`
+  (relocate_weights_table.cpp:249-258, BOTH masked): the DELTA. Our
+  `data_oc0`/`data_oc1` were computed for exactly this and then
+  literally discarded (`let _ =`). The raw value folds the per-part
+  base into the step (`step_j = j·partData + row`): every base-0
+  table — the whole mnist/gqa surface, every FIRST concat part —
+  hides it (value == delta there). FIX: `step =
+  data_oc1.wrapping_sub(data_oc0)`, pinned by the unit test
+  `the_dense_arm_steps_by_the_word0_delta_not_the_raw_value`.
+
+**MEASURED (r13d/r13e walks, blob 1,530,556,736 = golden size
+EXACT):** `q13-const-family-map` located **1,169 → 3,239**, not-found
+**4,031 → 1,961**; `q13-x-census` splits the residual into 61 PERM +
+1,900 ABSENT — and the new `q13-down-probe.py` PROVES the ABSENT
+class (the down/o_proj 122,880-B `mm_parts` blobs, 12 parts × the
+1536-IC projections) is PLACEMENT, not content: our part's DATA
+region is byte-equal in the golden (0 of 98,304 bytes differ) at
+ours+0x7EA800-class, scale/bias/word1 columns ALL equal — ONLY word0
+differs (the location-embedding CMX base). The prior r13 claim "77%
+of the const stream carries a different pointer column" is
+RESOLVED: content converges; what remains is WHERE each member sits.
+
+**THE REMAINING const ORDER STRUCTURE (the round-14 shader, pinned on
+the r13e family stream):**
+- the down/o_proj fused-part band (70 members/layer, 1,900 total):
+  ours emits it INTERLEAVED per layer; the golden holds the band
+  ±8.2 MB away (X-census PERM deltas {+8484864:27, −8472576:27,
+  ±7741440/±7004160 single members, −789688320:1}).
+- the +0x1800 family shift starts EXACTLY at ours#170 — the layer-0
+  `branches_concat_to_conv.aligned_fused_constant` (6,144 B
+  = 0x1800): 14 members in-place just before it, then the whole late
+  stream (the 96-member mm_parts runs × the 70-member X runs
+  alternating per layer) rides +0x1800.
+- the rotary lug rides on: ours#155 (the `.affine_reshape` product,
+  4,096 B) → golden −0x1b400 (band front), producing the 83/84-member
+  +0x800 bias-band shift (2,048 B = its padded payload; r12's known
+  root), and the k_proj/q_proj Add bias pair sits swapped (ours#154
+  vs #156).
+
+Gates round 13: `cargo test --release` **1365/0** (the five corpus
+byte gates green; the ds_* fixtures run as dormant trivial gates),
+fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
+paths — /tmp/opencode/q13).
+
+## (v) Reproduce (round 13)
+
+```
+# the censused walks (the build + window + arm censuses):
+ZEOLITE_DEBUG_PATCH=2 ZEOLITE_DEBUG_WTBUILD=1 \
+    scripts/qg-walk.sh qwen-ours-r13d           # blob 1,530,556,736
+ZEOLITE_DEBUG_CMX=1 ZEOLITE_DEBUG_PATCH=2 \
+    scripts/qg-walk.sh qwen-ours-r13e           # the manifest walk
+    #           (r13d == r13e byte-identical — the censuses are pure
+    #            observation; ZEOLITE_DEBUG_PATCH=1 keeps the plain
+    #            arm census, =2 adds the patch-orig window print)
+zeolite vpux-diff …/qwen-ours-r13e.blob …/genai/qwen-genai.blob
+    # 7 DIFF / 150 OK — sizes all equal; the content classes GONE
+# the placement/content decomposition:
+bash scripts/heavy-run.sh 4G python3 scripts/q13-const-family-map.py \
+    …/qwen-ours-r13e.blob …/qwen-genai.blob …/qwen-ours-r13e.log
+    # located 3,239 / not-found 1,961 (was 1,169/4,031)
+bash scripts/heavy-run.sh 4G python3 scripts/q13-x-census.py <blob> <gold> \
+    …/qwen-ours-r13e.log.q13families        # 61 PERM / 1,900 ABSENT
+bash scripts/heavy-run.sh 4G python3 scripts/q13-down-probe.py <blob> <gold> \
+    0x1d1adfc0   # the ABSENT-class discriminator: data byte-equal at
+                 # +0x7EA800, only word0 differs ⇒ PLACEMENT
+# kept under refdump/qwen/: qwen-ours-r13b blob+log (the pre-fix r13
+# baseline), r13c blob+log (the censused pre-fix walk), r13d/r13e
+# blob+log (the DELTA-FIXED state, byte-identical pair) and the
+# .q13families/.q13x streams
+```
+
+**THE RANKED ROUND-14 ENTRY**: (1) THE ORDER pillar — now the SOLE
+owner of the `buffer.Constant` residual, with three pinned
+displacement roots: the down/o_proj band placement (the golden's
+emit arrangement of the `matmul_N`-declared fused parts vs the
+`concat_matmul_N` class — the registration/OPC-order question the
+naive fold-product model could not answer, r12's refutation stands),
+the 6,144-B branches boundary (the +0x1800 shift), the rotary fold
+product (−0x1b400 → the 84-member +0x800 band); (2) the CMX allocator
+composition (unchanged: the per-layer 0x400-stride scale-table bands
+vs ours' dedup, the 28-record +0x200 packing family, the 45-record
+weight_start class); (3) the 392 addend-window relas + the 6,555
+placement ripples (riding entry 1); (4) the three one-record tails +
+perf totals + the ±2 kind-swap.
