@@ -2407,6 +2407,107 @@ set, qwen-ours-r16a/b/c blobs+logs (a == b == c), the
 q16a-shaveexit/q16b-dhwexit boundary dumps, and the
 r16c.log.q14golden order stream.
 
+## (f.20) THE ROUND-17 REPORT — THE 12-BAND RE-ROOT: the round-16 "uniquify DECLINE" hypothesis is DISPROVEN (both sides FIRE at BOTH uniquify slots); the measured divergence is the band-root USE-LIST direction at the uniquify-210 entry — OURS DESC / the reference ASC — ours flipped once by our member-201 canonicalizer's compose RAUW and never flipped back
+
+**THE FALSIFICATION (the r3 tree, no new reference runs needed).** The
+f.19 entry-1 model — "the reference DECLINES the rewrite entirely on the
+o_proj/KV 12-bands; ours re-creates them DESC" — does not survive the
+boundary chain:
+
+- **25_10** (uniquify#1 ENTRY, member 200): the layer-0 o_proj band is
+  12 ASC 2D Slices [1,128] of the SDPA reshape output, each feeding an
+  identical `IE.AffineReshape` (dim_mapping [[0],[1,2,3]], shape_value
+  [1,128,1,1]) — the `MoveAffineReshapeBeforeSlice` shape.
+- **28_13** (uniquify#2 ENTRY, member 210): the band is 12 **DESC** 4D
+  Slices [1,128,1,1] on a hoisted, ALREADY-COMPOSED
+  `IE.AffineReshape(SDPA MatMul [1,2,6,128])` root (dim_mapping
+  [[0],[1],[1],[1,2,3]], shape_value [1,1536,1,1]), each Slice feeding
+  an identical `IE.Reorder` (dstOrder (d0,d2,d3,d1)) and then a Conv —
+  the FIRING product of uniquify#1's AR-hoist + the intermediate
+  transpose-to-permute-cast/adjust-layouts Reorder insertions.
+- **29_14** (member-216 ENTRY): the band is 12 **ASC** Slices on a
+  hoisted `IE.Reorder` root (feeding the convs DIRECTLY — the per-slice
+  Reorders GONE) — the FIRING product of uniquify#2's
+  `MoveReorderBeforeSlice`.
+
+So the reference fires TWICE on the 12-band: ASC → DESC (member 200)
+→ ASC (member 210) — an EVEN inversion count, and its IE-exit "two ASC
+12-groups" (q15-efforder) is the second fire's product. Ours (q17a
+TRACE_LOC walk over layer-0): the same first hoist lands DESC (block
+parity with 28_13), the same per-slice Reorders exist at the 210 entry
+— but OUR member-210 product is DESC (q16a-shaveexit: [slices DESC]
+[convs ASC]) — ONE fewer inversion. **Nobody declines.**
+
+**THE RE-ROOT (the new ZEOLITE_DSIE_USE_TRACE instrument — per-member,
+per-operand USER lists in use-list order; the q17b walk).** The 210
+re-creation order IS `getUsers()` (the use list, newest-first) — the
+r16 mechanism, unchanged. The measured band-root list:
+
+- our member-200 exit: **[s0 s1 … s11]** — the newest-first image of
+  the DESC-creation order [s11..s0]; `reslice_twice_inverts_back_to_asc`
+  (the new pin test) proves this state re-creates **ASC** — the copy of
+  the reference's 29_14 product, on an untouched list. The uniquify
+  translation is FAITHFUL.
+- our member-201 (mlir.canonicalizer): the list FLIPS to
+  **[s11 s10 … s0]** — the `FuseAffineReshapes` compose
+  (dialect/IE/IR/ops/affine_reshape.cpp:150-205) replaces the hoisted
+  root `AR(AR1)` with the composed `AR(SDPA)`
+  (`replaceOpWithNewOp` → RAUW; MLIR moves the use block REVERSED —
+  `UseDefLists.h` replaceAllUsesWith head-walk + head-reinsert; our
+  mod.rs `replace_all_uses_with` matches). Census: [-252 IE.AffineReshape].
+- it STAYS DESC through member 209 — so our member-210 re-creation
+  iterates [s11..s0] and lands DESC: the [4] buffer.Constant 8.77M-word
+  o_proj/KV 12-band class, ours' arrival k-DESC / emission k-ASC.
+
+**THE REMAINING ROOT (round-18 entry 1).** The reference's own 210
+entry must iterate [s0..s11] (its 29_14 product is ASC) — after ITS
+canonicalizer composed the very same root (26_11 shows the composed
+mapping at the member-203 entry, BEFORE ours' equivalent state). Both
+sides run the same MLIR RAUW reversal, so the reference either
+composes without moving the band uses or re-registers them once more
+somewhere in members 202–209. Every translated in-window pass
+provably preserves the slice uses (adjust-layouts uses
+`insertReorderForInput` = `input.set` on the CONSUMER —
+IE/utils/adjust_layouts_utils.cpp:24-40; swap-transpose-concat is
+Concat-rooted; cse/optimize-reorders replace Reorders and Concat
+operands, never the Slices), and the window's three GAP members
+(swap-transpose-concat, fuse-reshape-mvn,
+optimize-reorders-across-function-calls) look inert on this chain.
+The r3/83-file reference tree has **NO boundary dump inside
+26_12..28_13** — the net-ASC agent is uncaptured. THE ROUND-18 PROBE
+(one batched reference tree run, mem-gated): dump boundaries at every
+in-window member and content-anchor the 12 slices' identity churn;
+IF no member churns the slices, the composition-preserve hypothesis is
+left standing and the divergence is inside the reference's member-201
+compose itself — then the discriminator is a eaddr-instrumented look
+at WHERE its composed root registers (the one boundary .mlir signature
+visible: the 26_11 root loc/mapping change vs our own).
+
+Entry (2) (THE SCALE-TABLE BAND DEDUP — the 45 task.dpu.variant
+weight_start records, ours' shared 0x1d800-class table vs the golden's
+per-layer 0x400-stride bands) and entry (3) (the tails): UNCHANGED
+this round (the session budget went to the entry-1 falsification +
+re-root; the capture set before/after is identical for them).
+
+**THE LEDGER STATE (round 17, unchanged from r16c)**: `vpux-diff` 7
+DIFF / 151 OK (docs/data/census/q16-blob-diff.txt), every section
+SIZE-EQUAL, blob the exact golden size; [4] buffer.Constant 8,771,920
+differing words (the o_proj/KV 12-band class above — now root-attributed
+to the use-list parity), [11] invariant 2,462, [12] variant 45
+weight_start, [13]/[14] DMA tails, [22] perf 26, [151] rela 392.
+
+Gates round 17: `cargo test --release` **1369/0** (72 suites + the new
+`reslice_twice_inverts_back_to_asc` pin; the five corpus byte gates
+green, ds_* dormant), `cargo fmt` clean, `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT twice (`~/.cache/zeolite/blobgate/r17/run{1,2}.blob`).
+
+**INSTRUMENTS COMMITTED**: `ZEOLITE_DSIE_USE_TRACE` (main.rs — the
+after-every-member use-list trace; the per-op loc-substr filter), the
+q17 artifacts kept under refdump/qwen/ (q17a-trace.log = the
+TRACE_LOC member-by-member band walk; q17b-usetrace.log = the use-list
+flip trace).
+
 ## (x) Reproduce (round 15)
 
 ```
@@ -2461,25 +2562,29 @@ zeolite vpux-diff …/qwen-ours-r15g.blob …/qwen-genai.blob
     as ONE unit; the r15f aliases edge did not fire on the converged
     arrangement.
 
-**THE RANKED ROUND-17 ENTRY**:
-(1) **THE O_PROJ/KV 12-BAND UNIQUIFY DECLINE** — ours re-creates the
-    12-branch bands through MoveLayerBeforeSlice (arrival DESC) where
-    the reference DECLINES (its IE-exit o_proj slices are two ASC
-    12-groups; its emitted o_proj const band is k-DESC). Pre-fix this
-    was masked by the reverse-accident (our fixed anchor reproduced
-    the reference's ASC). Find the decline clause in the
-    isSameSliceLayer/isBeneficial/isLegal virtuals over the chain form
-    entering member 210 (the r3-tree 25_10 boundary holds the
-    reference's pre-state; ours is in the r16c manifest); landing it
-    converges the band arrival and should collapse the
-    buffer.Constant residual (8.77M differing words: the 12-band
-    displacements + the 328 content-unmatched incl. the per-layer
-    12-member blocks) and with it the [4]-ripple of [151].
+**THE RANKED ROUND-17 ENTRY — RESOLVED-AND-RE-ROOTED (see (f.20))**:
+    (1) the "o_proj/KV 12-band uniquify DECLINE" is DISPROVEN — both
+    sides fire at both uniquify slots; the measured divergence is the
+    band-root use-list direction at the uniquify-210 entry (ours
+    flat-listed [s11..s0] by our member-201 compose RAUW, one inversion
+    short of the reference's even count).
+
+**THE RANKED ROUND-18 ENTRY**:
+(1) **THE 210-ENTRY USE-LIST PARITY** — pin the reference's net-ASC
+    agent: one batched mem-gated reference tree dump at every member
+    201..209 boundary (the r3/83-file set has none inside
+    26_12..28_13), content-anchoring the 12 slices' identity churn;
+    the two hypotheses: (a) some in-window reference pass re-registers
+    the slice uses (ours missing/mistranslating it), (b) the
+    reference's member-201 compose does NOT move the band uses (their
+    composition happens on the OLD hoisted root's value — the
+    mechanism to find in MLIR's rewriter notify path or the reference
+    canonicalizer's fold shortcut). Landing it converges the
+    buffer.Constant 8.77M-word residual + the [4]-ripple of [151] +
+    the const-order map's o_proj reversal family.
 (2) **THE SCALE-TABLE BAND DEDUP** — unchanged (the 45 weight_start
     records: ours one shared 0x1d800 table vs the golden's per-layer
-    0x400-stride bands); SECOND only because the mirror chain is the
-    bigger measured mass (word0 rides 4,312 rela addends + the
-    invariant words with it).
+    0x400-stride bands).
 (3) the tails — the invariant 2,462-word map, the one/two-word DMA
     records, the perf cycle totals + one f64, the ±2 kind-swap, the
     three tail GAP members, the 392 rela addend windows (recount
@@ -2525,4 +2630,55 @@ cargo test --release                 # 72 suites 1368/0
 zeolite blob <fresh>                 # sha256 795525b2…c96 EXACT twice
 zeolite vpux-diff …/qwen-ours-r16c.blob …/qwen-genai.blob
     # 7 DIFF / 151 OK — docs/data/census/q16-blob-diff.txt
+```
+
+## (z) Reproduce (round 17)
+
+```
+# THE FALSIFICATION (the reference's own boundaries, no rerun needed):
+for f in 25_10_uniquify-branches 28_13_uniquify-branches \
+         29_14_convert-to-mem-permute; do
+    grep "layers.0.self_attn.o_proj.*IE.Slice" \
+        ~/.cache/zeolite/refdump/qwen/qwen-tree/builtin_module_Model0/func_func_main/$f.mlir
+done   # 2D ASC (25_10) -> 4D DESC on the composed AR (28_13) ->
+       # 4D ASC on the hoisted Reorder, convs fed directly (29_14):
+       # the reference FIRES at BOTH uniquify slots
+
+# OURS: the member-by-member band walk (the q17a trace):
+ZEOLITE_DSIE_TRACE_LOC="layers.0.self_attn." \
+    bash scripts/heavy-run.sh 19G ./target/release/zeolite vpux-dsie \
+    …/genai/openvino_model.xml …/genai/openvino_model.bin \
+    > …/refdump/qwen/q17a-trace.log
+    # TRACE[199] (member 200): the 2D ASC band re-created 4D DESC
+    # (parity with 28_13); TRACE[209] (member 210): STILL DESC
+    # (the reference's 29_14 is ASC) — one inversion short
+
+# THE USE-LIST FLIP (the q17b trace — the new instrument):
+ZEOLITE_DSIE_USE_TRACE="layers.0.self_attn.o_proj" \
+    bash scripts/heavy-run.sh 19G ./target/release/zeolite vpux-dsie \
+    …/genai/openvino_model.xml …/genai/openvino_model.bin \
+    > …/refdump/qwen/q17b-usetrace.log
+    # USETRACE[199]: the new-root list [s0..s11] (the ASC image of the
+    # DESC creation order — re-creates ASC, the reference product);
+    # USETRACE[200] (member 201 canonicalizer): FLIPPED [s11..s0] —
+    # the FuseAffineReshapes compose RAUW on the hoisted root;
+    # DESC through USETRACE[209];
+
+# THE UNIT PIN (the double rewrite, one invocation each as the
+# reference runs them at members 200 and 210):
+cargo test --release reslice_twice_inverts_back_to_asc
+    # the 2D ASC band -> AR-hoist -> DESC; per-slice Reorders ->
+    # Reorder-hoist -> ASC: GREEN — the uniquify translation is
+    # faithful; a DESC second product on THIS test = the real-walk's
+    # list had been flipped upstream (the member-201 compose)
+
+# THE GATES (no code-behavior change this round — instrumentation +
+# the pin test only):
+cargo test --release    # 1369/0 (the five corpus byte gates green)
+cargo fmt --check       # clean
+zeolite blob ~/.cache/zeolite/blobgate/r17/run1.blob   # \
+zeolite blob ~/.cache/zeolite/blobgate/r17/run2.blob   # sha256
+    # 795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96 twice
+zeolite vpux-diff …/qwen-ours-r16c.blob …/qwen-genai.blob
+    # 7 DIFF / 151 OK — unchanged (docs/data/census/q16-blob-diff.txt)
 ```
