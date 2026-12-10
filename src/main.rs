@@ -3575,6 +3575,46 @@ fn main() {
                                             );
                                         }
                                     }
+                                    // QWEN round-15 probe: the layer-0
+                                    // down-part body ORDER (the walk
+                                    // positions' matmul indices, compute
+                                    // ops only) after every DHW member —
+                                    // the staging-MIRROR flip-point bisect.
+                                    if std::env::var("ZEOLITE_DEBUG_DHWORDER").is_ok() {
+                                        let mut seq: Vec<String> = Vec::new();
+                                        for o in ctx.walk_block(ctx.module_block()) {
+                                            let od = ctx.op(o);
+                                            if od.name.dialect == "const" {
+                                                continue;
+                                            }
+                                            let Some(loc) = &od.loc else {
+                                                continue;
+                                            };
+                                            if !loc.contains("layers.0.mlp.down_proj")
+                                                || !loc.contains("MatMulmatmul_")
+                                            {
+                                                continue;
+                                            }
+                                            let idx = loc.split("MatMulmatmul_").nth(1).and_then(
+                                                |rest| {
+                                                    rest.chars()
+                                                        .take_while(|c| c.is_ascii_digit())
+                                                        .collect::<String>()
+                                                        .parse::<u32>()
+                                                        .ok()
+                                                },
+                                            );
+                                            seq.push(
+                                                idx.map(|k| k.to_string())
+                                                    .unwrap_or_else(|| "?".into()),
+                                            );
+                                        }
+                                        println!(
+                                            "vpux-dsie: dhworder[DHW{i:>3}] {}: {}",
+                                            e.name(),
+                                            seq.join(",")
+                                        );
+                                    }
                                     // MILE-46 (memory): the between-member
                                     // compaction (the DHW leg's first)
                                     maybe_compact(&mut ctx);

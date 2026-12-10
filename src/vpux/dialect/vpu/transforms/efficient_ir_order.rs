@@ -91,8 +91,48 @@ impl Pass for EfficientIROrderPass {
     fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(ctx) {
             let order = ctx.walk_block(body);
-            // arm 1: no VF blocks in the substrate (the wrap is
-            // unmodeled; its net is the dump-proven identity)
+            // arm 1: hasVFBlock — safeRunOnFunc's first gate (:478-487:
+            // blocks exist → reorderOperationsInVFBlock +
+            // collectVfOpsToMoveBeforeSDPA, then RETURN — the
+            // concat/reorder arms never run at that position).
+            //
+            // QWEN ROUND-15 ATTRIBUTION (the staging-MIRROR root, f.17
+            // (A) — NOT yet a landed fix; see docs (f.18)): the
+            // reference's own LOG_TRACE pins the control flow on this
+            // graph (scripts/q15-efficient-probe.sh):
+            //  - the STRATEGY-position invocation (pipelines.cpp:193,
+            //    pre-wrap) runs BOTH the concat-branches arm
+            //    (enableReorderConcatBranches = TRUE for NPU40XX,
+            //    NPU40XX/core/pipelines_options.hpp:37-40 — "Reordering
+            //    70 branch(es) in execution order before ConcatOp" per
+            //    down_proj band, q15-efficient.log:1-343) and the
+            //    main-block reorder (:505-507, "Reordering 4240
+            //    operation(s)", :344-345);
+            //  - the In-VF-pipeline invocation (:308, post-wrap) takes
+            //    the VF arm and returns ("Function contains
+            //    VerticalFusion block(s)" :4586) — the wrap rewriter
+            //    has wrapped all 4586 VF-interface ops into single-op
+            //    VPU.VerticalFusion regions (q15-vfwrap: 3688
+            //    NCE.Convolution, 224 NCE.AveragePool, 215 NCE.Eltwise,
+            //    119 Convert, 85 Multiply, 57 RMS, 56 NCE.MatMul, 29
+            //    NCE.DepthConvolution, 28×{Swish, SoftMax, MaxPool,
+            //    RoPE}, 1 Sin) and UnrollUnusedVerticalFusionRegion
+            //    restores them position-identically afterwards.
+            // OURS runs only the In-VF position member with the
+            // main-block reorder arms (no VF ops exist in our IR — the
+            // wrap family is the recorded modeled-identity noop), so
+            // ours moves the 70-part down band (patrs sharing ONE
+            // Concat user) matmul_69-first = the staging MIRROR. The
+            // fix is NOT this member alone: replicating the reference
+            // requires the strategy-position member with the
+            // concat-branches arm, WHICH on our upstream state (the
+            // MatMulslice_N group runs ASC where the reference runs
+            // DESC — the q15-efforder BEFORE-dump: slice offsets
+            // 8832..0, :7731-7745) produces the band DESC, and with no
+            // strategy member at all FeasibleAllocation's aliases
+            // analysis panics on the unvisited-region edge (r15f) —
+            // the band-ASC downstream is not reachable until the
+            // UPSTREAM SLICE-ORDER root lands. ROUND-16 entry #1.
             for &op in &order {
                 if ctx.op(op).name == OpName::new("VPU", "VerticalFusion") {
                     return Err(PassError {

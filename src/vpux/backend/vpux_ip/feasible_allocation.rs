@@ -861,6 +861,66 @@ fn update_async_execute_op_position_of_spill_ops(
     *scheduled_ops = new_order;
 }
 
+/// QWEN round-15 probe (session-private, env-gated `ZEOLITE_DEBUG_BANDORDER`):
+/// the mlp.down_proj unrolled-part exec ORDER at the pass's milestones —
+/// the down-part staging MIRROR attribution surface (f.17 (A)). Two forms:
+/// the BLOCK order (direct func-block positions of the part execs) and the
+/// SCHEDULE order (band members in `scheduled` sequence). Off = zero
+/// behavior. One line per band member (layers 0/1/27 only, 70 parts each).
+fn q15_band_loc(ctx: &IrContext, exec: OpId) -> Option<String> {
+    let body = ctx.exec_body_block(exec);
+    for o in ctx.walk_block(body) {
+        if let Some(loc) = &ctx.op(o).loc {
+            if loc.contains("MatMulmatmul_") && loc.contains("mlp.down_proj") {
+                let layer = if loc.contains("layers.0.")
+                    || loc.contains("layers.1.")
+                    || loc.contains("layers.27.")
+                {
+                    true
+                } else {
+                    false
+                };
+                if layer {
+                    return Some(loc.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn q15_band_trace_block(ctx: &IrContext, func_block: crate::vpux::ir::BlockId, tag: &str) {
+    if std::env::var("ZEOLITE_DEBUG_BANDORDER").is_err() {
+        return;
+    }
+    for (pos, &op) in ctx.block(func_block).ops.iter().enumerate() {
+        let n = &ctx.op(op).name;
+        if n.dialect != "async" || n.op != "execute" {
+            continue;
+        }
+        if let Some(loc) = q15_band_loc(ctx, op) {
+            eprintln!("q15[{tag} block] pos={pos} {loc}");
+        }
+    }
+}
+
+fn q15_band_trace_schedule(
+    ctx: &IrContext,
+    deps: &AsyncDepsInfo,
+    scheduled: &[ScheduledOp],
+    tag: &str,
+) {
+    if std::env::var("ZEOLITE_DEBUG_BANDORDER").is_err() {
+        return;
+    }
+    for (rank, sched) in scheduled.iter().enumerate() {
+        let exec = deps.get_execute_op_at_index(sched.op);
+        if let Some(loc) = q15_band_loc(ctx, exec) {
+            eprintln!("q15[{tag} sched] rank={rank} op={} {loc}", sched.op);
+        }
+    }
+}
+
 pub struct FeasibleAllocationPass;
 
 impl Pass for FeasibleAllocationPass {
@@ -875,6 +935,7 @@ impl Pass for FeasibleAllocationPass {
             pass: PASS,
             message: "no net function (the bufferized chain is absent)".into(),
         })?;
+        q15_band_trace_block(module, func_block, "entry");
 
         // checkNoUnboundedAllocation (shared with static_allocation.cpp)
         for &o in &module.block(func_block).ops {
@@ -955,6 +1016,7 @@ impl Pass for FeasibleAllocationPass {
         let mut scheduler1 =
             FeasibleMemoryScheduler::new(&model, graph, live1, scan1, out_degree.clone(), 1);
         let mut scheduled_ops = scheduler1.generate_schedule();
+        q15_band_trace_schedule(module, &deps_info, &scheduled_ops, "run1");
 
         // 3. linearize the compute ops (analysis-side, feeding
         //    PrefetchDataOps' dependency checks)
@@ -975,6 +1037,7 @@ impl Pass for FeasibleAllocationPass {
             AsyncDepsInfo::index_exec_ops(module, func_block);
             deps_info = AsyncDepsInfo::new(module, func_block);
             deps_info.build_cons_map();
+            q15_band_trace_block(module, func_block, "postprefetch");
         }
 
         // 5. run 2 — the final schedule + THE FINAL SCAN
@@ -990,6 +1053,7 @@ impl Pass for FeasibleAllocationPass {
         let mut scheduler2 =
             FeasibleMemoryScheduler::new(&model2, graph2, live2, scan2, out_degree2, 1);
         scheduled_ops = scheduler2.generate_schedule();
+        q15_band_trace_schedule(module, &deps_info, &scheduled_ops, "run2");
         let mut final_scan = scheduler2.into_scan();
         drop(model2);
 
@@ -1104,10 +1168,14 @@ impl Pass for FeasibleAllocationPass {
         // dependencies (:829-830), then the general order
         update_async_execute_op_position_of_spill_ops(&deps_info, &mut scheduled_ops);
         update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
+        q15_band_trace_block(module, func_block, "upd7");
+        q15_band_trace_schedule(module, &deps_info, &scheduled_ops, "upd7");
 
         // 8. the final cycles + order (the per-queue FIFO replay)
         update_cycle_after_all_schedule_optimizations(module, &deps_info, &mut scheduled_ops);
         update_async_execute_op_position(module, func_block, &deps_info, &scheduled_ops);
+        q15_band_trace_block(module, func_block, "upd8");
+        q15_band_trace_schedule(module, &deps_info, &scheduled_ops, "upd8");
 
         // the workspace budget check (the scan's total)
         let used_end = final_scan
