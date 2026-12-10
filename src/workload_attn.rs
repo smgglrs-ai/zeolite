@@ -560,6 +560,7 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
             deprecated_pad: reduce_wait_mask(wait),
             next_variant_addr: None,
             invariant_location: 0,
+            wt_swizzle_key: 0,
             is_last_variant: false,
         };
         let tile = &cs.tiles()[0];
@@ -704,6 +705,7 @@ pub fn build_attn_blob(spec: &AttnSpec) -> Vec<u8> {
             deprecated_pad: reduce_wait_mask((1 << B_S0) | (1 << B_S1)),
             next_variant_addr: None,
             invariant_location: 0,
+            wt_swizzle_key: 0,
             is_last_variant: false,
         };
         let inv_addr = invariant_base + 352 * inv_idx as u64;

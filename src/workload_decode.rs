@@ -379,6 +379,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
             deprecated_pad: reduce_wait_mask(1u64 << b_in),
             next_variant_addr: None,
             invariant_location: 0,
+            wt_swizzle_key: 0,
             is_last_variant: false,
         };
         let plan = DpuCmxPlan {

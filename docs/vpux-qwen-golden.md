@@ -723,51 +723,37 @@ mask — the round-6 expectation was wrong here):
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
 DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
-exit is EXACT modulo the ±2. The blob is NOT IDENTICAL:
-1,530,546,112 vs the golden 1,530,556,736 (−10,624 B, **12 DIFF /
-146 OK** section rows — the round-10 ledger, see (f.13) + the
-round-10 reproduce block (s)):
+exit is EXACT modulo the ±2. **THE ROUND-11 STATE (see (f.14))**: the
+blob is the EXACT golden size — **1,530,556,736 = 1,530,556,736**, and
+**7 DIFF / 150 OK with EVERY section SIZE-EQUAL** (was 12 DIFF/146 OK
+at −10,624): `program.workItem` **IDENTICAL** (2,759 == 2,759 — the
+metadata-capacity enqueue splits landed), `managedBarrier` /
+`bootstrap` / `mapped_inference` / `nnrt_config` / `rela.program.
+workItem` / all SHV sections OK. The remaining 7:
 
-- **THE −27,648 PLACEMENT SHIFT (CLOSED round 7)**: the severed
-  async.yield→future edge is fixed (the five missing ViewLike DMA
-  ops in `DMA_VIEW_OPS`); the [2,1152] class sits at the golden's
-  EXACT 26×145920+142336+1360384.
-- **`task.dpu.invariant` (SIZE-EQUAL round 8)**: SplitLargeInvariants
-  translated; 1,998,304 = 1,998,304.
-- **THE ROUND-9 CONVERGENCE (see (f.12))**: the boundary-task wiring
-  decomposed to FOUR roots, all landed (the legalizer order call,
-  SimplifySchedule + the simulator, InsertBarrier, the SmallSet
-  substrate).
-- **THE ROUND-10 CONVERGENCE (see (f.13))**: the legalizer
-  boundary-arm fanout fixed (the missing isDepFromTaskAToTaskB filter
-  in getBoundaryTaskPairsMissingDepInBetween) — the OBSU input is
-  EXACT edge-for-edge, the enqueue per-task trace converged to the
-  parser residue, and the entire barrier layer from the legalizer
-  through the enqueue classification is reference-exact (the
-  "USKP/canonicalizer wiring" hypothesis dead — the two 735-MB IR
-  dumps prove those passes are no-ops on qwen).
-- **`program.workItem` −10,624 (the ONLY remaining size delta — the
-  re-identified round-11 entry)**: ours 2,593 vs the golden's 2,759
-  records (−166: type-0 DPU −151 / type-2 SHV −15 / DMA −1). With the
-  barrier layer converged, the cause is NOT wiring: it is our
-  corpus-scoped work-item MODEL (wlm_sections.rs: "one work item per
-  DMA descriptor LIST then one per compute task") vs the reference's
-  WLM-tail enqueue chain (GroupExecOps → AddEnqueueOps →
-  SplitEnqueueOps → LinkEnqueueOpsForSameBarrier → LinkEnqueueTargets
-  → AddBootstrapWorkItems → UnrollEnqueueOps — one work item per
-  unrolled EnqueueOp): at ~118 enqueue-barrier sites the golden
-  splits a SECOND DPU run that our model merges (the
-  q8-wi-barrier-attribution per-site signature: ours
-  [DPU,SHV,SHV,DMA,DMA/1] vs golden [DPU,DPU,SHV,SHV,DMA,DMA/1]).
-  All other DIFF rows (buffer.Constant / task.dma / dpu.invariant /
-  managedBarrier / mapped_inference / perf.metrics / the rela
-  mirrors) are size-equal CONTENT ripples of that population.
-- **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
-  (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
-- The three tail GAP members (247/248/249) — census-neutral on qwen
-  (proven round 2); translate for completeness or record the
-  no-fire proofs. AddSwKernelInstructionPrefetch remains a gap with
-  the task-count-matched evidence recorded (round 9).
+1. **`buffer.Constant` — the ConstantFusing composition/order pillar
+   (round-12 entry #1)**: the golden reorders the fused-const stream
+   (placement-proven: our weight consts sit byte-identical at +0x1800)
+   and ABSENTS our q/k/v Add.const_in_0 class entirely — the
+   ConstantFusing + canonicalizer-order family over the 5,200-const
+   qwen stream, instruments in (f.14).
+2. **The Swizzling weights arm (round-12 entry #2)**: (a) the
+   `wt_swizzle_key`-5 register on 56 variant records (gated OFF — the
+   5-D weights-type fidelity gap; the census + the reference's own
+   trace kept), and (b) the 169 swizzled allocs' size/address
+   alignments that shift the CMX packing — the invariant `odu_ac_base`
+   (+188, 1,960) / +52/+112 (391) and variant `weight_start` (+188,
+   45) residuals.
+3. `rela.task.dma.0.0.symtab` — 6,947 addend-0 entries (the
+   const-slot remap's SubView resolution), riding entry #1.
+4. `task.dma.0.0` — ONE record's `width_dst`; `task.dma.0.1` — ONE
+   record's 2-D form; `perf.metrics` — the ~+0.7% per-executor cycle
+   totals + one f64 word.
+5. **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
+   (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
+6. The three tail GAP members (247/248/249) — census-neutral on qwen
+   (proven round 2). AddSwKernelInstructionPrefetch remains a gap with
+   the task-count-matched evidence recorded (round 9).
 
 Instruments kept under `refdump/qwen/`: q5-catb.ir (the reference's
 run-2 schedule with cycles), the r5e blob/log/sched-trace (the fixed
@@ -1208,7 +1194,153 @@ reference ALSO shrinks between the legalizer exit and the enqueue
 them is `OptimizeBarriersSlotsUsage`** (translated, never probed on
 qwen).
 
+## (f.14) THE ROUND-11 REPORT — THE ENQUEUE-SPLIT CHAIN LANDED (GroupExecutionOps + SplitEnqueueOps 1:1): THE workItem POPULATION CONVERGED (2,759 == 2,759, program.workItem IDENTICAL, the blob now the EXACT golden size); THE ResolveWLMTaskLocation SLOT MODEL REWRITTEN OVER THE TRUE GROUPS; THE FETCH-DMA WIRES MATERIALIZED; the remainder re-attributed to TWO pass-arm pillars (ConstantFusing's const placement + Swizzling's register/allocator effects)
+
+Round 11 followed the armed entry (f.13's split predicate) and it
+DELIVERED the mission-1 arm exactly as predicted:
+
+**THE CHAIN, 1:1.** `GroupExecutionOps` (group_exec_ops.cpp:154-240)
+walks each queue's DPUInvariant×DPUVariant (and ActKernelRange×
+ActKernelInvocation) chain with `getNextUntil` (:60-86) bounded by the
+getMetadataSize /2 values (:131-152; the NPU40XX capacities —
+wlm_constraint_utils.cpp:12-16: invariant 64/variant 128/kernel-range
+64/kernel-invo 64, and the SHAVE pair NOT divided per engine on
+PWLM_V0_1 — `_enableSwFifoPerShave` is FWLM_V1_PAGES-only,
+setup_npu_constraint.cpp:118) and stamps each group's max-secondary
+`lastSecondaryTaskInExecutionGroup` (:196-197); `SplitEnqueueOps`
+(split_enqueue_ops.cpp:60-89) splits every EnqueueOp right after the
+marked tasks (the walk EXCLUDES the enqueue's last task). THE
+TRANSLATION RIDES THE ALREADY-TRANSLATED PACKING: the getNextUntil
+boundary ("extend while the counts INCLUDING the candidate stay in
+bounds" — the first overflowing task starts the next group) is
+semantically identical to `ExecutionGroupAnalysis`'s packing
+(execution_group_analysis.cpp:42-142 — the same groups the fetch-DMA
+placeholders carry via `exec_group_idx` from the mile-29 pass), so
+`work_items.rs` computes the groups over its own queues + weights
+(DPUTask counts / SwKernelRun counts) and cuts every DPU/SHV enqueue
+run at each group's last task (each SPLIT = one more work item; the
+pieces keep the barrier + the run's list order — :74-97's insertion
+at the split op). The enqueue chain's other members already lived in
+the emitter flip (AddEnqueueOps' runs + order, AddBootstrapWorkItems,
+LinkEnqueueTargets' link model, UnrollEnqueueOps); the DPU variant
+chain (next_variant_addr) and the SHV round-robin links
+(task_sections) now cut at the SAME markers, and the SHV work-item
+heads are per split PIECE.
+
+**THE VERIFICATION.** The walk (r11a) landed the blob at **EXACTLY
+1,530,556,736 B — the golden size** (was −10,624): `program.workItem`
+176,576 == 176,576 (2,759 records; the per-barrier census
+q8-wi-barrier-attribution: DPU/SHV/DMA missing all +0 — the ~118
+metadata-capacity pair sites landed), and after the record-level
+census (`q11-wi-record-diff.py`) the ORDERING was type-for-type
+IDENTICAL with only the desc_ptr words differing — the pointer root
+below.
+
+**THE SECOND ROOT — ResolveWLMTaskLocation's slot model.** Our
+location model packed per-type lists in flat count chunks
+(task_locations.rs's count-only `execution_groups`) — the reference
+runs between Group and UnGroup and iterates the ACTUAL group ops'
+members (resolve_WLM_task_locations.cpp:95-123), so the DpuVariant
+groups are each invariant-group's VARIANT SET (sizes vary with the
+weights) and the slots cycle the 64-slot double window. Rewritten
+over `work_items::exec_groups` (the true group membership,
+corpus-degenerate: weights-1 single-group corpora keep the old form).
+TWO MORE SLOT-MODEL ROOTS in the same family: the invariant's
+`tensor_mode.pad_value` (the encoded SELF pointer, dpu.cpp:189-194)
+and the variant's `invar_ptr` low half were computed by the corpus
+linear-slab form (`plan.invariant_addr + 352 * inv_idx`) — now the
+task's OWN resolved slot (`DpuTaskCfg.invariant_location`); and the
+variant's `invar_ptr` var_tag is the GLOBAL VARIANT index+1
+(dpu_variant_rewriter.cpp:35-37 — the golden's split pair "tags 5/6
+over invariant_index 4" is the global form), which the ELTWISE arm
+(workload_dpu_mm) also needed. After these: the invariant slot
+sequences DECODE-EQUAL through the window cycle
+(q11-invariant-slots.py: 0 slot mismatches, the 0..63 cycling both
+sides), `program.workItem` IDENTICAL, `managedBarrier` /
+`bootstrap` / `mapped_inference` / `rela.program.workItem` all OK.
+
+**THE THIRD ROOT — the fetch-DMA barrier wires.** The 195
+`task.dma.0.0` residuals were the ≥3-group fetch placeholders' EMPTY
+wait masks: our ≥3 arms (mile-29) wired only `barrier_info` — the
+reference carries the resolved waits ON the placeholder FetchDMA
+(ConvertFetchDmasToFetchTaskOps reads `insertionDma.getWaitBarriers()`
+and threads them into the FetchTaskOp, whose unrolled NNDMA pair
+SPLITS them — unroll_fetch_task_ops.cpp:121-125/:135-138: the PRIMARY
+fetch DMA gets the waits, the SECONDARY the updates). FIXED: the pass
+now materializes the wait/update barrier VALUES as the placeholder's
+operands (the corpus first-2-groups arm keeps the bare frame — the
+corpus byte gates stay green), and the serializer reads the task's
+own segments. THE 194 RECORDS CONVERGED (task.dma.0.0 residual = ONE
+record, a single marshalling DMA's `width_dst`: 0xc00 vs 0x800).
+
+**THE REMAINDER, RE-ATTRIBUTED (dump-first, 7 DIFF/150 OK — every
+section size-equal):**
+- **`buffer.Constant` — THE ConstantFusing COMPOSITION/ORDER PILLAR
+  (THE round-12 entry #1).** The divergence is NOT the content: the
+  golden holds our o_proj weight consts BYTE-IDENTICAL at +0x1800
+  (placement-proven, 3840/3840 32-B chunks) — the golden REORDERS the
+  fused-constant stream (+0x1800 ≈ one 6-KiB Concat const placed
+  elsewhere + the rotary const at −0x1b400) AND ABSENTS our q/k/v
+  `Add.expand_act_channels.const_in_0` bytes ENTIRELY (their content
+  exists NOWHERE in the golden — fused/replaced upstream). The
+  instruments: `q11-const-placement-map.py` (the probe-located
+  per-const delta map), `q11-constant-blocks.py` (the block-range
+  census), and the `ZEOLITE_DEBUG_CMX` const-slot manifest (r11d
+  log kept).
+- **THE Swizzling weights arm (round-12 entry #2) — TWO effects.**
+  (a) The REGISTER: 56 variant records carry `wt_swizzle_key`=5
+  (bits 27-29 of offset_addr, NPUReg40XX types.td:515) that ours
+  writes 0; the reference's own trace (`q11-ref-swizzle.log`, LOG_
+  FILTER=Swizzling — KEPT) rejects the fused-const matmuls by name,
+  rejects the qk/output `new_group_mul` class BY RANK ("rank 5 or
+  higher") and swizzles 168 ops' buffers / 29 'loc(unknown)' consts —
+  the register set is the 28 per-layer `scale_query as_scaleshift`
+  ops (2 variants each = 56). OUR gates see 141 candidates because
+  the rank-5 rule CANNOT FIRE: our shrink/conversion transcription
+  flattens the group-mul weights to rank 4 — the 5-D weights-type
+  FIDELITY GAP (recorded; the write is gated OFF — landing 141 keys
+  would diverge 113 records the golden leaves at 0; the census stays
+  under ZEOLITE_DEBUG_SWIZZLE). (b) THE ALLOCATOR: the reference
+  creates 169 swizzled ALLOCS with new size/address alignments
+  (alignSizeForSwizzling 1024 / getAddressAlignmentForSwizzling
+  key-5 = 32768 on 40XX) — the CMX packing shifts downstream, which
+  is exactly the residual address class: the invariant `odu_ac_base`
+  (+188, 1,960 records, deltas up to −0x33C00) and the variant
+  `weight_start` (+188, 45 records) — these CMX placements CANNOT
+  converge until the swizzle aura (its alignment effects) is
+  translated.
+- **task.dpu.variant residual = 73 records**: 56 × the wt_swizzle
+  word (pending (a)) + 45 × weight_start (pending (b), overlapping).
+- **task.dpu.invariant residual = 2,351 records**: +52/+112 (391 —
+  the same family as (b), embedded CMX addresses) + +188 odu_ac_base
+  (1,960).
+- **rela.task.dma.0.0.symtab**: 6,947 entries with ours addend-0
+  where the golden carries per-const offsets (0x2c00-class) — the
+  const-slot remap's SubView resolution gap, riding the C pillar.
+- **task.dma.0.0**: the one `width_dst` record (0xc00 vs 0x800 — a
+  single marshalling DMA's dst transaction width); **task.dma.0.1**:
+  ONE record (rec 7: a 2-D form cfg bit + src_dim1 vs ours 1-D);
+  **perf.metrics**: the per-executor cycle totals ~+0.7% ours (the
+  5×-word pattern, 0x1ffe2e vs 0x1fe286-class) + one f64 word.
+
+**THE RANKED ROUND-12 ENTRY**: (1) **ConstantFusing + the ELF const
+placement order** — translate the fusing pass's composition rules and
+extend the MILE-43 canonicalizer-order simulation over the qwen
+5,200-const stream (the golden's order reconstruction comes from the
+placement map; the q/k/v Add.const_in_0 class's ABSENCE says the
+reference folds/replaces it — a q2-probe AFTER the fusing band gives
+the membership oracle); this owns `buffer.Constant` AND the 6,947
+addend-0 relas. (2) **The Swizzling weights arm** — first the 5-D
+weights-type fidelity (the shrink/conversion transcription must keep
+the reference's operand rank so the rank-5 rejection can fire and the
+wt_swizzle_key-5 register lands), then the 169 swizzled allocs'
+alignments through the allocator (owns the odu_ac_base/weight_start/
++52/+112 address classes). (3) The three one-record tails (width_dst,
+the 2-D record, the perf totals). Each pillar is independently
+verifiable against the kept instruments; the gate sits behind (1)+(2).
+
 ## (f.13) THE ROUND-10 REPORT — THE LEGALIZER BOUNDARY-ARM FANOUT ROOT (getBoundaryTaskPairsMissingDepInBetween'S MISSING isDepFromTaskAToTaskB FILTER); THE OBSU INPUT EXACT; THE workItem −166 RE-IDENTIFIED AS THE KNOWN WLM-TAIL MODEL REMAINDER
+
 
 Round 10 followed the ranked entry (OBSU as the last unverified member
 between the legalizer and the enqueue) with a NEW reference capture
@@ -1493,3 +1625,45 @@ q10-enq-before.ir, the fine r10c blob+log pair; the committed
 ZEOLITE_DEBUG_OBSU probe (PRE/POST + SPLIT-PRE/LEG-PRE brackets +
 FRD scan evidence) and scripts/q10-obsu-trace-diff.py; the
 regenerable probe blobs (r10a/r10b/r10d) deleted after verification.
+
+## (t) Reproduce (round 11)
+
+```
+# THE ENQUEUE-SPLIT CHAIN + the slot model + the fetch wires:
+scripts/qg-walk.sh qwen-ours-r11r  # the fixed walk — blob 1,530,556,736
+    # (the EXACT golden size)
+zeolite vpux-diff …/qwen-ours-r11r.blob …/genai/qwen-genai.blob
+    # 7 DIFF / 150 OK, every section SIZE-EQUAL; program.workItem OK
+# THE CONVERGENCE CENSUSES (streaming, heavy-run 4G):
+python3 scripts/q8-wi-barrier-attribution.py …/qwen-ours-r11r.blob \
+    …/qwen-genai.blob   # the per-barrier deltas: DPU/SHV/DMA ALL +0
+python3 scripts/q11-wi-record-diff.py …/qwen-ours-r11r.blob \
+    …/qwen-genai.blob   # workItem: 2759 == 2759 — now 0 mismatching
+                        # records (IDENTICAL)
+python3 scripts/q11-invariant-slots.py …/qwen-ours-r11r.blob \
+    …/qwen-genai.blob   # the invariant slot sequences decode-equal
+python3 scripts/q11-section-record-diff.py <ours> <gold> \
+    task.dpu.variant.0.0 224     # 73 records (56 wt_swizzle + 45 links)
+python3 scripts/q11-section-record-diff.py <ours> <gold> \
+    task.dma.0.0 224             # ONE record (width_dst)
+# THE REMAINDER ATTRIBUTION INSTRUMENTS:
+python3 scripts/q11-constant-blocks.py <ours> <gold>       # the 455
+    # block-ranges census (the placement-shift family)
+python3 scripts/q11-const-placement-map.py <ours> <gold> <r11d-log>
+    # the per-const ours->golden placement delta map
+python3 scripts/q11-constant-shift.py <ours> <gold> <hex>  # the shift probe
+ZEOLITE_DEBUG_SWIZZLE=1 scripts/qg-walk.sh <stem>  # the 141-candidate
+    # census (gates + chains + groups_attr + the rank evidence)
+LOG_FILTER='Swizzling' bash scripts/q8-ref-enq-trace.sh q11-ref-swizzle
+    # the reference's own eligibility verdicts (KEPT: q11-ref-swizzle.log)
+# the kept evidence: qwen-ours-r11r blob+log (the round state),
+# q11-ref-swizzle.log, the r11d CMX manifest log (the const slots),
+# the r11j/k/q probe logs (the swizzle/fetch censuses).
+```
+
+Gates round 11: `cargo test --release` (the count recorded with the
+commit; the five corpus byte gates MUST hold — the fetch-operand
+materialization keeps the first-2-groups corpus arm bare, the slot
+model is corpus-degenerate, the eltwise tag equals the parent form at
+weight-1), fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT
+(twice, fresh paths, under ~/.cache/zeolite/blobgate/r11).

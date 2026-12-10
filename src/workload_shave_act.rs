@@ -2127,6 +2127,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                             None
                         },
                         invariant_location: 0,
+                        wt_swizzle_key: 0,
                     };
                     let mut inv =
                         gen_conv_invariant(&spec, &plans[j].partials[f], &task, &spec.tiles()[0]);
@@ -2164,6 +2165,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         deprecated_pad: reduce_wait_mask(wait_mask),
                         next_variant_addr: None,
                         invariant_location: 0,
+                        wt_swizzle_key: 0,
                         is_last_variant: false,
                     };
                     let inv_addr = invariant_base + 352 * inv_idx as u64;
@@ -2209,6 +2211,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                         None
                     },
                     invariant_location: 0,
+                    wt_swizzle_key: 0,
                 };
                 let inv = gen_conv_invariant(&spec, &plans[j].partials[p], &task, &spec.tiles()[0]);
                 invariant_blobs.push(to_bytes_inv(&inv));
@@ -2232,6 +2235,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     deprecated_pad: reduce_wait_mask(wait_mask),
                     next_variant_addr: None,
                     invariant_location: 0,
+                    wt_swizzle_key: 0,
                     is_last_variant: false,
                 };
                 let inv_addr = invariant_base + 352 * inv_idx as u64;

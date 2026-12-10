@@ -1139,6 +1139,7 @@ pub fn golden_placement_task_pair(model: &CompiledModel) -> (Vec<u8>, Vec<u8>) {
         deprecated_pad: 0x401,
         next_variant_addr: None,
         invariant_location: 0,
+        wt_swizzle_key: 0,
         is_last_variant: false,
     };
     let spec = &model.convs[0].spec;

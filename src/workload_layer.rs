@@ -2047,6 +2047,7 @@ pub fn build_layer_blob_w(
             deprecated_pad: reduce_wait_mask(wait_mask),
             next_variant_addr: next_variant,
             invariant_location: 0,
+            wt_swizzle_key: 0,
             is_last_variant: false,
         };
         inv_idx.set(inv_idx.get() + 1);

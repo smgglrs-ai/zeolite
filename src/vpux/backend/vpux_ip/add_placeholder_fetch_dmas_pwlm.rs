@@ -830,6 +830,7 @@ fn realize_planned_insertions(
 
     // the fetch tasks (:128-135)
     let mut fetch_dmas: Vec<usize> = vec![];
+    let mut fetch_task_ops: Vec<crate::vpux::ir::OpId> = vec![];
     for value in planned.fetch_dmas_to_insert.iter() {
         let insertion_point_op = barrier_info.get_task_op_at_index(module, value.insertion_point);
         let (task, _body) = create_fetch_dma_task(module, in_val, out_val);
@@ -880,6 +881,7 @@ fn realize_planned_insertions(
         // createFetchDma's barrierInfo.addNewTaskOp (:66-70)
         let idx = barrier_info.add_new_task_op(module, task);
         fetch_dmas.push(idx);
+        fetch_task_ops.push(task);
     }
 
     // adjust dependencies (:138-151) — updateBarriersForDma over the
@@ -896,6 +898,76 @@ fn realize_planned_insertions(
             Ref::Dummy(i) => fetch_dmas[i],
         }
     };
+    // ROUND-11 (the ≥3-group fetch barrier wiring's serialization
+    // feed): the resolved per-fetch WAIT/UPDATE barrier ops, stamped
+    // on the placeholder task — the CORPUS fetches (the first-2-group
+    // arm) carry none and stay mask-less; the reuse/new-B1-B2 arms
+    // (:215-221/:318-325/:244-255) wire the FetchTaskOp's barriers,
+    // which UnrollFetchTaskOps SPLITS across the unrolled pair
+    // (unroll_fetch_task_ops.cpp:121-125/:135-138 — the PRIMARY fetch
+    // DMA inherits the FetchTask's waitBarriers, the SECONDARY its
+    // updateBarriers); elf_out's fetch serializer composes the mask
+    // words from these attrs.
+    for (i, value) in planned.fetch_dmas_to_insert.iter().enumerate() {
+        let wait_ops: Vec<i64> = value
+            .consumes
+            .iter()
+            .map(|&c| barrier_info.get_barrier_op_at_index(resolve_bar(c)).0 as i64)
+            .collect();
+        let prod_ops: Vec<i64> = value
+            .produces_in
+            .iter()
+            .map(|&p| barrier_info.get_barrier_op_at_index(resolve_bar(p)).0 as i64)
+            .collect();
+        if std::env::var("ZEOLITE_DEBUG_FETCH").is_ok() {
+            eprintln!(
+                "fetch-plan: i {i} group {} consumes {:?} produces {:?} wait_ops {wait_ops:?} prod_ops {prod_ops:?} task {:?}",
+                value.group_idx, value.consumes, value.produces_in, fetch_task_ops[i]
+            );
+        }
+        module.set_attr(
+            fetch_task_ops[i],
+            "fetch_wait_bar_ops",
+            Attribute::IntArray(wait_ops),
+        );
+        module.set_attr(
+            fetch_task_ops[i],
+            "fetch_prod_bar_ops",
+            Attribute::IntArray(prod_ops),
+        );
+        // ROUND-11 — THE OPERAND MATERIALIZATION: the placeholder
+        // FetchDMA's wait/update barrier VALUES (the reference carries
+        // them on the task — ConvertFetchDmasToFetchTaskOps reads
+        // insertionDma.getWaitBarriers() and threads them into the
+        // FetchTaskOp whose unrolled NNDMA pair splits them
+        // (unroll_fetch_task_ops.cpp:121-138)); the corpus arm (the
+        // first-2-groups placeholders, empty consumes) keeps the bare
+        // operand frame and stays byte-identical.
+        let wait_vals: Vec<crate::vpux::ir::ValueId> = value
+            .consumes
+            .iter()
+            .map(|&c| {
+                let bop = barrier_info.get_barrier_op_at_index(resolve_bar(c));
+                module.op(bop).results[0]
+            })
+            .collect();
+        let prod_vals: Vec<crate::vpux::ir::ValueId> = value
+            .produces_in
+            .iter()
+            .map(|&p| {
+                let bop = barrier_info.get_barrier_op_at_index(resolve_bar(p));
+                module.op(bop).results[0]
+            })
+            .collect();
+        let mut operands = wait_vals.clone();
+        operands.extend(prod_vals.iter().copied());
+        module.op_mut(fetch_task_ops[i]).operands = operands;
+        module.set_attr(
+            fetch_task_ops[i],
+            "operandSegmentSizes",
+            Attribute::IntArray(vec![wait_vals.len() as i64, prod_vals.len() as i64]),
+        );
+    }
     for (i, value) in planned.fetch_dmas_to_insert.iter().enumerate() {
         let dma_idx = fetch_dmas[i];
         for &produce in &value.produces_in {

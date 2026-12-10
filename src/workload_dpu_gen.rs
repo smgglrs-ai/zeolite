@@ -808,6 +808,15 @@ pub struct DpuTaskCfg {
     /// linear fallback (plan.invariant_addr + 352 * inv_idx — the
     /// single-group corpora, where the two coincide).
     pub invariant_location: u64,
+    /// ROUND-11 (VPUIP::Swizzling's weights arm,
+    /// swizzling.cpp:251-412 + expand_dpu_config_variant_idu.cpp:92:
+    /// the weights const's swizzle key written into the variant's
+    /// offset_addr wt_swizzle_key field, bits 27-29 — SWIZZLING_KEY_5
+    /// for the eligible tasks (the register's default carry of
+    /// key 0). The compiler-side const CONTENT stays raw: the swizzle
+    /// rides the CMX buffer types (the blob's weight bytes are
+    /// identical both sides on qwen — placement-proven).
+    pub wt_swizzle_key: u32,
 }
 
 /// Generates the CONV invariant for ONE output slab of the spec — the
@@ -945,12 +954,12 @@ pub fn gen_conv_invariant(
                         // stride = strideX-1 (lower_to_registers.hpp:189-191), zm_input=1
                         // (z-minor/NHWC activation), pad_value = (invariant addr >> 5) &
                         // 0xFFFF (dpu.cpp:189-194, preemption workaround #E-97614).
-    // ROUND-11: the "invariant addr" is the task's OWN resolved CMX
-    // slot (the resolve pass's setTaskLocation — the group-op walk's
-    // slot, which CYCLES the 64-slot double window; the former linear
-    // `plan.invariant_addr + 352 * inv_idx` only reproduces the slots
-    // on the single-group corpora, where every slot <= the first
-    // group's window half).
+                        // ROUND-11: the "invariant addr" is the task's OWN resolved CMX
+                        // slot (the resolve pass's setTaskLocation — the group-op walk's
+                        // slot, which CYCLES the 64-slot double window; the former linear
+                        // `plan.invariant_addr + 352 * inv_idx` only reproduces the slots
+                        // on the single-group corpora, where every slot <= the first
+                        // group's window half).
     let inv_addr = if cfg.invariant_location != 0 {
         cfg.invariant_location
     } else {
@@ -1203,6 +1212,10 @@ pub fn gen_conv_variant(
     oa |= 1 << 13; // odu_stat_en (profiling)
     oa |= 1 << 14; // idu_stat_en (profiling)
     oa |= 1 << 30; // wt_swizzle_sel
+                   // ROUND-11: wt_swizzle_key, bits 27-29 (dpu_variant_rewriter.cpp:92
+                   // — the weights buffer's swizzle key, SWIZZLING_KEY_5 for the
+                   // Swizzling-eligible weights)
+    oa |= (cfg.wt_swizzle_key & 7) << 27;
     r.offset_addr = oa;
     r.hwp_wload_id = cfg.workload_id;
     // var_cfg: invar_lptr_force bit 14 on EVERY variant (the golden's
@@ -1764,6 +1777,7 @@ pub fn build_dpu_blob_gen_data(
                     None
                 },
                 invariant_location: 0,
+                wt_swizzle_key: 0,
             };
             let inv = gen_conv_invariant(&specs[j], &plans[j], &task, tile);
             invariant_blobs.push(to_bytes_inv(&inv));
@@ -2626,6 +2640,7 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
             invariant_location: 0,
+            wt_swizzle_key: 0,
             is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2659,6 +2674,7 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
             invariant_location: 0,
+            wt_swizzle_key: 0,
             is_last_variant: false,
         };
         let inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
@@ -2694,6 +2710,7 @@ mod tests {
             deprecated_pad: 0x401,
             next_variant_addr: None,
             invariant_location: 0,
+            wt_swizzle_key: 0,
             is_last_variant: false,
         };
         let noop_inv = gen_conv_invariant(&spec, &plan, &task, &spec.tiles()[0]);
