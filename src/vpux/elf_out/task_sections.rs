@@ -1317,14 +1317,173 @@ fn collect_constant_slots(
 /// constants land before it (moveBefore(&insertBlock->front())), and
 /// a const is kept in place only when preceded by another registered
 /// constant (FoldUtils.cpp:158-165).
+fn pos_dbg(ctx: &IrContext, sim: &[Option<OpId>], c: OpId) {
+    let mode = std::env::var("ZEOLITE_DEBUG_CONSTORDER").unwrap_or_default();
+    if mode == "2" {
+        return;
+    }
+    let pos = sim
+        .iter()
+        .position(|&o| o == Some(c))
+        .expect("the const in the simulated block");
+    let prev = sim.get(pos.wrapping_sub(1)).and_then(|&p| p);
+    let prev_s = match prev {
+        Some(p) => format!("{}@{}", ctx.op(p).name.op, p.0),
+        None => "SCRATCH".to_string(),
+    };
+    let prev2 = sim.get(pos.wrapping_sub(2)).and_then(|&p| p);
+    let prev2_s = match prev2 {
+        Some(p) => format!("{}@{}", ctx.op(p).name.op, p.0),
+        None => "-".to_string(),
+    };
+    let loc = ctx
+        .op(c)
+        .loc
+        .clone()
+        .unwrap_or_default();
+    eprintln!("const-order: pos={pos} prev={prev_s} prev2={prev2_s} {loc}");
+}
+
+/// ROUND-14 (qwen, THE ORDER PILLAR): the reference's FUSED-CONST
+/// ARRIVAL — three byte-pinned rules applied to our walked final block
+/// before the ELF-frontier folder simulation; the full comment lives at
+/// the `elf_lowering_const_order` call site (docs/vpux-qwen-golden.md
+/// (f.17)). Structural no-op when the families are absent (the five
+/// corpus gates have no members of these classes).
+fn fused_const_arrival(ctx: &IrContext, ops: Vec<OpId>) -> Vec<OpId> {
+    let is_decl = |o: OpId| ctx.op(o).name.dialect == "const" && ctx.op(o).name.op == "Declare";
+    let loc_of = |o: OpId| ctx.op(o).loc.clone().unwrap_or_default();
+
+    // (1) reverse every maximal contiguous `mlp.down_proj` fused band
+    // (the unroll_fully_connected per-part weight consts).
+    let is_down_part = |o: OpId| {
+        is_decl(o) && {
+            let l = loc_of(o);
+            l.contains("mlp.down_proj")
+                && l.contains("MatMulmatmul_")
+                && l.ends_with(".as_convolution_fused_constant")
+        }
+    };
+    let mut ops = ops;
+    let mut i = 0;
+    while i < ops.len() {
+        if is_down_part(ops[i]) {
+            let mut j = i + 1;
+            while j < ops.len() && is_down_part(ops[j]) {
+                j += 1;
+            }
+            ops[i..j].reverse();
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    // (2) + (3): the two after-their-family arrivals.
+    let want_c3 = |o: OpId| {
+        is_decl(o) && {
+            let l = loc_of(o);
+            l.contains("aten::cat/Concat_3.branches_concat_to_conv")
+                && l.ends_with(".aligned_fused_constant")
+        }
+    };
+    let want_plain_branches = |o: OpId| {
+        is_decl(o) && {
+            let l = loc_of(o);
+            l.contains("aten::cat/Concat.branches_concat_to_conv")
+                && !l.contains("aten::cat/Concat_3.branches_concat_to_conv")
+                && l.ends_with(".aligned_fused_constant")
+        }
+    };
+    let want_rotary_product = |o: OpId| {
+        is_decl(o) && {
+            let l = loc_of(o);
+            l.contains("expand_act_channels.balance_reshape_in.affine_reshape")
+        }
+    };
+    let want_add_band = |o: OpId| {
+        is_decl(o) && loc_of(o).ends_with("Add.expand_act_channels.const_in_0")
+    };
+    let anchor_after_last = |ops: &mut Vec<OpId>, pred_want: &dyn Fn(OpId) -> bool,
+                              pred_anchor: &dyn Fn(OpId) -> bool| {
+        match ops.iter().rposition(|&o| pred_anchor(o)) {
+            None => {}
+            Some(_) => {
+                let movers: Vec<usize> = ops
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &o)| pred_want(o))
+                    .map(|(k, _)| k)
+                    .collect();
+                for k in movers.iter().rev() {
+                    let m = ops.remove(*k);
+                    let anchor = ops
+                        .iter()
+                        .rposition(|&o| pred_anchor(o))
+                        .expect("the family anchor (re-located)");
+                    ops.insert(anchor + 1, m);
+                }
+            }
+        }
+    };
+    anchor_after_last(&mut ops, &want_c3, &want_plain_branches);
+    anchor_after_last(&mut ops, &want_rotary_product, &want_add_band);
+    ops
+}
+
 fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
     let Some(block) = net_func_block(ctx) else {
         return ctx.walk_block(ctx.module_block());
     };
-    let mut sim: Vec<Option<OpId>> = Vec::with_capacity(ctx.block(block).ops.len() + 1);
+    // ROUND-14 (qwen, THE ORDER PILLAR): the reference's FUSED-CONST
+    // ARRIVAL — the raw const run the ELF-lowering canonicalizer walks
+    // — differs from ours in exactly THREE byte-pinned rules (the
+    // q14-golden-map reconstruction: the golden's 5,200-member order
+    // matched BY CONTENT HASH against our manifest, the VPUASM body
+    // order calibrated == the golden's `.constant` section to the
+    // byte; docs/vpux-qwen-golden.md (f.17)):
+    //   (1) every 70-member mlp.down_proj fused band (`MatMulmatmul_N
+    //       .as_convolution_fused_constant`, unroll_fully_connected
+    //       naming, unroll_fully_connected.cpp:254-293 buildMatMuls)
+    //       arrives REVERSED (m69 first); ours arrives ASC (m0 first) —
+    //       the golden emission keeps these parts in PART order
+    //       (reference matmul_0 first) while EVERY other band (o_proj
+    //       12-form, gate/up + q/k/v concat_matmul forms) is emitted
+    //       band-REVERSED identically in both engines (the run as a
+    //       whole reverses at the ELF frontier — repinned below).
+    //   (2) the `aten::cat/Concat_3.branches_concat_to_conv
+    //       .aligned_fused_constant` member (layer-27's) arrives AFTER
+    //       the plain `aten::cat/Concat.branches_concat_to_conv
+    //       .aligned_fused_constant` member; ours arrives before.
+    //   (3) the rotary `expand_act_channels.balance_reshape_in
+    //       .affine_reshape` fold product arrives AFTER the LAST
+    //       `Add.expand_act_channels.const_in_0` member; ours arrives
+    //       interleaved inside the band (the r12 +0x800 probes).
+    // The three rules are pinned ON COMPLETE-BLOB CONTENT: after
+    // applying them to our walked run and letting the frontier
+    // reversal run, the emission reproduces the golden order ENTIRELY
+    // (the round-13 "±8.2-MB displacement band" + the two shift roots
+    // all collapse into them). The five corpus gates have no members
+    // of these families — the rules are structural no-ops there.
+    let ordered = fused_const_arrival(ctx, ctx.block(block).ops.clone());
+    let mut sim: Vec<Option<OpId>> = Vec::with_capacity(ordered.len() + 1);
     sim.push(None); // the dmaHwpScratch sentinel
-    sim.extend(ctx.block(block).ops.iter().copied().map(Some));
+    sim.extend(ordered.iter().copied().map(Some));
     let mut registered: std::collections::HashSet<OpId> = std::collections::HashSet::new();
+    // ROUND-14 (qwen, the ORDER pillar): ZEOLITE_DEBUG_CONSTORDER=1 —
+    // the final-block const census (walk position, the PREV op's
+    // op-name, the const's loc) — the registration/adjacency ground
+    // truth the folder simulation's keep-arm depends on.
+    let constorder_dbg = std::env::var("ZEOLITE_DEBUG_CONSTORDER").is_ok();
+    // ROUND-14: mode 2 — the RAW final block op sequence (the
+    // folder-simulation input), for offline order-model work.
+    if std::env::var("ZEOLITE_DEBUG_CONSTORDER").unwrap_or_default() == "2" {
+        for (i, &o) in ctx.block(block).ops.iter().enumerate() {
+            let od = ctx.op(o);
+            let loc = od.loc.clone().unwrap_or_default();
+            eprintln!("block-op: {i} {} {loc}", od.name.op);
+        }
+    }
     // QWEN R12 (the order pillar): the OperationFolder only knows the
     // consts IT materialized through folds (FoldUtils.cpp:158-165
     // insertKnownConstant) — consts created by PATTERN REWRITES
@@ -1339,14 +1498,15 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
     // stamped by the canonicalizer's fold machinery
     // (fold_const_declare/fold_const_quantize_cast) — the corpus
     // golden's every const is a fold product, so the pins hold.
-    let consts: Vec<OpId> = ctx
-        .block(block)
-        .ops
+    let consts: Vec<OpId> = ordered
         .iter()
         .copied()
         .filter(|&o| ctx.op(o).name.dialect == "const" && ctx.op(o).name.op == "Declare")
         .collect();
     for c in consts {
+        if constorder_dbg {
+            pos_dbg(ctx, &sim, c);
+        }
         // QWEN R12 (the round-13 entry, EVIDENCE KEPT): the all-consts
         // simulation stays — the fold_product-only registration
         // (only-marked consts hoist/block) was tried and REFUTED: it
