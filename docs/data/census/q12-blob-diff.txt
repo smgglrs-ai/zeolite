@@ -1,0 +1,9 @@
+== qwen round-12 blob-diff census (r12e = the three content roots landed; r12c = register landed) ==
+-- r12c (register): 7 DIFF/150 OK, every section size-equal; task.dpu.variant residual 73 -> 45 (the 56 wt_swizzle-key records CONVERGED)
+-- r12e (content): 7 DIFF/150 OK; buffer.Constant STILL DIFF with every q/k/v bias const now FULL-CONTENT byte-identical in the golden (84/84 located);
+   placement map: 973 +0x1800 / 107 in-place / 83+1 +0x800 (the bias band) / 1 at -0x1b400 (the rotary hoist, == +0x800 shift of the whole band) / 1 +0x400
+-- the remaining greedy classes:
+   task.dpu.invariant 2351 records {52:391, 112:391, 188:1960} - the CMX address classes (the per-layer scale-table dedup + 0x200 packing deltas)
+   task.dpu.variant 45 records (all +188 weight_start: 28x +0x200 family stride-190, the 17-record layer-0 table band)
+   rela.task.dma.0.0 6947 differing = 392 addend-0-where-golden-window (0x2c00-class) + 6555 placement ripples
+   task.dma.0.0 rec157 width_dst 0xc00 vs 0x800; task.dma.0.1 rec7 the 2-D cfg bit + word96 0 vs 0xb; perf.metrics ~+0.3% cycle totals + one f64

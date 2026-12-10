@@ -792,12 +792,9 @@ pub fn create_or_fold_convert(
         if in_ty.elem_type != dst_elem
             && ((in_ty.elem_type.is_float() && dst_elem.is_float()) || is_int_to_float)
         {
-            let deepest = ctx
-                .get_attr(decl, "storage_elem")
-                .cloned()
-                .unwrap_or(crate::vpux::ir::Attribute::Str(
-                    in_ty.elem_type.name().to_string(),
-                ));
+            let deepest = ctx.get_attr(decl, "storage_elem").cloned().unwrap_or(
+                crate::vpux::ir::Attribute::Str(in_ty.elem_type.name().to_string()),
+            );
             ctx.set_attr(new, "storage_elem", deepest);
         }
         return ctx.op(new).results[0];

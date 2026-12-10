@@ -1727,12 +1727,9 @@ fn fold_const_declare(
     }
     // QWEN R12 debug (ZEOLITE_DEBUG_CSTFOLD): capture the fold's
     // element/storage state BEFORE out_ty moves into the new op
-    let dbg = std::env::var("ZEOLITE_DEBUG_CSTFOLD").ok().map(|_| {
-        (
-            ctx.value(input).ty.elem_type,
-            out_ty.elem_type,
-        )
-    });
+    let dbg = std::env::var("ZEOLITE_DEBUG_CSTFOLD")
+        .ok()
+        .map(|_| (ctx.value(input).ty.elem_type, out_ty.elem_type));
     let content = ctx.op(def).attrs.get("content").cloned();
     let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();

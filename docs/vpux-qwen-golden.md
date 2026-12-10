@@ -723,32 +723,34 @@ mask — the round-6 expectation was wrong here):
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
 DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
 kind-swap; the bufferize-exit census is EXACT (91,113 ops); the DHW
-exit is EXACT modulo the ±2. **THE ROUND-11 STATE (see (f.14))**: the
-blob is the EXACT golden size — **1,530,556,736 = 1,530,556,736**, and
-**7 DIFF / 150 OK with EVERY section SIZE-EQUAL** (was 12 DIFF/146 OK
-at −10,624): `program.workItem` **IDENTICAL** (2,759 == 2,759 — the
-metadata-capacity enqueue splits landed), `managedBarrier` /
-`bootstrap` / `mapped_inference` / `nnrt_config` / `rela.program.
-workItem` / all SHV sections OK. The remaining 7:
+exit is EXACT modulo the ±2. **THE ROUND-12 STATE (see (f.15))**: the
+blob stays the EXACT golden size — **1,530,556,736 = 1,530,556,736**,
+and **7 DIFF / 150 OK with EVERY section SIZE-EQUAL**: the 56-record
+`wt_swizzle_key` variant class CONVERGED (the register reads the
+pass-time stamps), the 84-const q/k/v bias band is FULL-CONTENT
+byte-identical in the golden (the three-root bf16 storage chain),
+`program.workItem` stays IDENTICAL, `managedBarrier` / `bootstrap` /
+`mapped_inference` / `nnrt_config` / `rela.program.workItem` / all
+SHV sections OK. The remaining 7:
 
-1. **`buffer.Constant` — the ConstantFusing composition/order pillar
-   (round-12 entry #1)**: the golden reorders the fused-const stream
-   (placement-proven: our weight consts sit byte-identical at +0x1800)
-   and ABSENTS our q/k/v Add.const_in_0 class entirely — the
-   ConstantFusing + canonicalizer-order family over the 5,200-const
-   qwen stream, instruments in (f.14).
-2. **The Swizzling weights arm (round-12 entry #2)**: (a) the
-   `wt_swizzle_key`-5 register on 56 variant records (gated OFF — the
-   5-D weights-type fidelity gap; the census + the reference's own
-   trace kept), and (b) the 169 swizzled allocs' size/address
-   alignments that shift the CMX packing — the invariant `odu_ac_base`
-   (+188, 1,960) / +52/+112 (391) and variant `weight_start` (+188,
-   45) residuals.
-3. `rela.task.dma.0.0.symtab` — 6,947 addend-0 entries (the
-   const-slot remap's SubView resolution), riding entry #1.
+1. **`buffer.Constant` — the ORDER pillar (round-13 entry #1)**: every
+   const's CONTENT now matches the golden; the residual is PLACEMENT —
+   the golden hoists the rotary `.affine_reshape` fold product to the
+   front of the whole 84-const bias band (+0x800 on every member) and
+   a +0x1800 late-stream family; the fold-registration inventory is
+   the named work (the naive model refuted with evidence).
+2. **The CMX allocator classes (round-13 entry #2)**: the per-layer
+   scale-table dedup (ours one shared 0x1d800 table vs the golden's
+   per-layer 1-KiB swizzle-aligned 0x400-stride bands) + the +0x200
+   packing family (28 records) — `task.dpu.variant` 45 records (all
+   weight_start), `task.dpu.invariant` 2,351
+   ({52:391, 112:391, 188:1960}).
+3. `rela.task.dma.0.0.symtab` — 6,947 differing = 392 addend-0-where-
+   golden-window (the 0x2c00-class SubView resolution) + 6,555
+   const-placement ripples (riding entry #1).
 4. `task.dma.0.0` — ONE record's `width_dst`; `task.dma.0.1` — ONE
-   record's 2-D form; `perf.metrics` — the ~+0.7% per-executor cycle
-   totals + one f64 word.
+   record's 2-D form; `perf.metrics` — the ~+0.3% per-executor cycle
+   totals (the pinned-ticks honest boundary) + one f64 word.
 5. **THE ±2 LayoutCast/PermuteCast kind-swap** + the loc-naming skew
    (the `lcast_in1`/`reorder_out` base-loc spellings) — unchanged.
 6. The three tail GAP members (247/248/249) — census-neutral on qwen
@@ -1670,3 +1672,144 @@ fetches keep the bare operand frame, and the eltwise tag equals the
 parent form at weight-1; the ds_* tests untouched/dormant), fmt
 clean, `zeolite blob` sha256 `795525b2…c96` EXACT (twice, fresh
 paths, under ~/.cache/zeolite/blobgate/r11).
+
+## (f.15) THE ROUND-12 REPORT — THE TWO PILLars' HEADLINE ROOTS LANDED: THE SWIZZLE REGISTER CONVERGED (the 56-record wt_swizzle class GONE) + THE q/k/v CONST CONTENT byte-identical in the golden (84/84, the three-root bf16 storage chain); the "ConstantFusing composition" hypothesis RETIRED; the rank-5 "fidelity gap" RESOLVED as pipeline ORDER (swizzling runs BEFORE BatchMatMulToMatMul)
+
+Round 12 followed the ranked entries and Dump-first REVERSED two of
+round 11's interpretations before the real roots fell out.
+
+**THE CONSTANT PILLAR — the composition hypothesis RETIRED.** Round
+11 read `buffer.Constant`'s residual as ConstantFusing's const
+composition/reorder. The round-12 full-section content search found
+the golden holds the L0 q_proj bias as the FLAT f16 conversion of the
+canonical bf16 [1536] (3,072 B contiguous at const-sec +0x1bdd0380) —
+round 11's probes searched OUR permuted-raw-bf16 bytes and the flat
+conversion was invisible to them. THREE ROOTS chained (all landed,
+all citation-diffed against npu_compiler @ 0ce4ad625):
+1. `create_or_fold_convert`'s storage_elem guard required
+   `bit_width > 16` — the EQUAL-WIDTH bf16→f16 CastElemType rode
+   UNSTAMPED (moveBuffer keeps the storage for EVERY float cast,
+   cast_elem_type.cpp:34-38) — the raw bf16 bits traveled under the
+   F16 type. Same fix in the canonicalizer's `stamp_folded_cast_
+   storage` (the decompression folds ride `fold_const_declare`).
+2. `create_or_fold_convert` RE-STAMPED on every fold — the f32→f16
+   fold over the now-BF16-stamped const OVERWROTE the stamp with F32,
+   the expand fold's MILE-18 anti-stale validation then correctly
+   DROPPED the inconsistent stamp (numel×4 ≠ bytes). THE DEEPEST
+   STORAGE WINS (Content::_storageElemType never changes under
+   moveBuffer chains, content.cpp:60-66): the fold PROPAGATES the
+   source const's stamp before stamping its own elem type (the
+   ZEOLITE_DEBUG_CSTFOLD census pinned it: the `Add.reorder_in_1`
+   folds entered with `storage_def Some(F32)` — the smoking gun).
+3. `adjust_input_shape`'s const-input arm (:565-592) PERMUTED the
+   window bytes ("logical-index-preserving reshape over the two
+   orders") — the reference's `SubViewAttr::transform` is a
+   memory-order WINDOW COPY (subview.cpp:388-420, no reorder) and
+   `ReshapeAttr::transform` is `Content::moveBuffer` (reshape.cpp:
+   87-89 — the TYPE reshapes, the bytes stay). REWRITTEN
+   metadata-only (the qwen-only path: no corpus Add carries a const
+   input), element-count conservation kept LOUD.
+After the three roots: ALL 84 `Add.expand_act_channels.const_in_0`
+consts FULL-CONTENT byte-identical in the golden (84/84 located) —
+the blob emits them through the (BF16,F16) materialize arm = the
+golden's flat converted f16 bytes.
+
+**THE SWIZZLING WEIGHTS ARM — the register LANDED.** The "5-D
+weights-type fidelity gap" was REAL but mislocated: the reference's
+qk/output `new_group_mul` weights ARE rank-5 — `memref<2x1152x128x
+1x1xf16>`/`memref<2x128x1152x1x1xf16>`, 28+28 tasks — pinned in the
+reference's OWN Swizzling-input IR (ORDER=BEFORE q2-probe.sh
+Swizzling, q12-swz-evidence.txt; the 2.2-GB dump distilled+deleted).
+The 5-D form survives to the Swizzling gate because **Swizzling runs
+BEFORE BatchMatMulToMatMul** (pipelines.cpp :113-115 vs :166 —
+swizzling.cpp:289-296's own comment: "individual buffers … appear
+after BatchMatMulToMatMul"), so the rank-5 rejection (:287-297) fires
+on the PRE-unroll group weights. Round 11's serialization-time
+eligibility RE-DERIVATION could only see the 4-D per-group slices —
+the gap was in WHERE we evaluated the gates, not in the shrink/
+conversion transcription. THE FIX (task_sections.rs): `wt_swizzle_
+key` READS THE PASS-TIME STAMPS — the weights buffer's DeclareBuffer
+`swizzlingKey` (nce_operand_addr's swizzled flag) or the resolved
+const's, exactly the state the reference's buffer types give
+`dpu_variant_rewriter`'s weightsSwizzlingKey — the round-11 gate-off
+(`let key = 0`) LIFTED. VERIFIED: `task.dpu.variant` residual **73 →
+45 records, the 56-record wt_swizzle class GONE** (the remaining 45
+are all word+188 `weight_start` — see the remainder).
+
+**THE REMAINDER (machine-verified, r12c/r12e, the shader of the
+round-13 entry):**
+- `buffer.Constant` — EVERY section size-equal again; the placement
+  map: 973 consts +0x1800 / 107 in-place / 83+1 +0x800 (the whole
+  q/k/v bias band) / ONE at −0x1b400 (the rotary `.affine_reshape`
+  const, ours INSIDE the band at golden 0x1bdb4780 = the band FRONT —
+  the +0x800 on every band member is EXACTLY its 2048 B+pad) /
+  one +0x400. THE ORDER ROOT: the reference's OperationFolder hoists
+  that fold product past the (pattern-created, never-folded) bias
+  band. The naive fix — only fold-created consts register
+  (fold_product stamp) — was landed and REFUTED the same round (qwen
+  placed 1165→3 scrambled; the mnist/gqa byte gates broke — the
+  golden's marshalled consts ALSO ride the folder). REVERTED; the
+  round-13 entry = the per-createOrFold call-form inventory
+  (GPRD.cpp:845-855, FoldUtils.cpp:158-165).
+- `task.dpu.invariant` 2,351 records {52:391, 112:391, 188:1960} —
+  the CMX address classes: the per-layer scale-table DEDUP (ours ONE
+  shared `0x1d800` where the golden carries per-layer 1-KiB
+  swizzle-aligned tables at 0x400 stride) + a +0x200 packing delta
+  family (28 records, 512 B) — the swizzle-allocator classes.
+- `task.dpu.variant` 45 records (all +188 weight_start: the 28×
+  +0x200 family at stride-190 + the 17-record layer-0 table band).
+- `rela.task.dma.0.0` 6,947 differing = **392** addend-0-where-
+  golden-window (the 0x2c00-class SubView windows) **+ 6,555**
+  placement ripples (the const remap's own content).
+- `task.dma.0.0` rec 157 `width_dst` 0xc00 vs 0x800; `task.dma.0.1`
+  rec 7 the 2-D cfg bit (0xaffff000 vs 0xaffff001) + word@96 0 vs
+  0xb; `perf.metrics` the per-executor cycle totals ~+0.3% ours
+  (6 executors; the pinned-ticks honest boundary) + the f64 word
+  @0x138 (3.35323e-16 vs 3.4450e-16).
+
+**THE RANKED ROUND-13 ENTRY**: (1) the const ORDER pillar — the
+fold-registration inventory (the rotary-hoist evidence is complete;
+the naive model is refuted with the boundary known); (2) the CMX
+allocator composition — the per-layer scale tables (the golden's 28
+distinct swizzle-aligned copies vs ours deduped) + the swizzle-
+allocation eligibility of the reference's 168-op set (the first_split
+avgpools + the shape_in adds OUR pass-time gates decline); (3) the
+392 addend-window relas (the SubView resolution riding the const
+remap); (4) the three one-record tails + the perf totals.
+
+## (u) Reproduce (round 12)
+
+```
+# THE CONTENT PILLAR + THE REGISTER (the fixed walk):
+ZEOLITE_DEBUG_CMX=1 scripts/qg-walk.sh qwen-ours-r12g   # blob 1,530,556,736
+zeolite vpux-diff …/qwen-ours-r12g.blob …/genai/qwen-genai.blob
+    # 7 DIFF / 150 OK, every section SIZE-EQUAL
+# the content convergence (84/84 located, full-content):
+bash scripts/heavy-run.sh 4G python3 <the absence probe> \
+    …/qwen-ours-r12g.blob …/qwen-genai.blob …/qwen-ours-r12g.log
+# the register convergence:
+python3 scripts/q11-section-record-diff.py <ours> <gold> task.dpu.variant.0.0 224
+    # 45 records (was 73) — all weight_start, the wt_swizzle class GONE
+# the placement map (the order root):
+python3 scripts/q11-const-placement-map.py <ours> <gold> <r12g-log>
+    # +0x1800:973 / in-place:107 / +0x800:84 (the bias band) / -0x1b400:1
+# THE SWIZZLE ARM EVIDENCE (the reference's own eligibility surface):
+ORDER=BEFORE bash scripts/q2-probe.sh Swizzling q12-swz-before
+    # distilled as refdump/qwen/q12-swz-evidence.txt (the 2.2-GB dump
+    # deleted): the rank-5 2x1152x128x1x1 qk/output weights (28+28),
+    # the scaleshift [48,16,1,1] Copy-of-const chains, 338 swizzled
+    # DeclareBuffers
+# the fold-census instrument (the content chain):
+ZEOLITE_DEBUG_CSTFOLD=1 scripts/qg-walk.sh <stem>  # the cstfold/cstin
+    # traces: per-fold in/out elem + storage state, per-const-in window
+# kept under refdump/qwen/: qwen-ours-r12c (the register-landed state),
+# qwen-ours-r12e/r12g blob+log (the content-converged + final round
+# states), q12-swz-evidence.txt, q12-mmc-after.ir (the ConvertMatMul
+# band, 6.8 MB)
+```
+
+Gates round 12: `cargo test --release` (the count recorded with the
+close commit; the five corpus byte gates green at every intermediate
+commit — the one BROKEN state (the fold_product-only hoist) was
+caught BY the mnist/gqa gates, refuted and reverted the same round),
+fmt clean, `zeolite blob` sha256 `795525b2…c96` EXACT (fresh paths).
