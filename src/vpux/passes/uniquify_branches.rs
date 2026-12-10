@@ -22,6 +22,20 @@
 //! MoveAffineReshapeBeforeSlice, MoveMemPermuteBeforeSlice,
 //! MoveQuantizeCastBeforeSlice, MoveReorderBeforeSplit,
 //! MoveReorderBeforeEltwiseOp, FuseChainedConvertsThroughSlices.
+//!
+//! QWEN ROUND-16 (the UPSTREAM SLICE-ORDER ROOT, f.19): the reference's
+//! IE-exit down_proj band is [slices DESC][convs ASC] — pinned to THIS
+//! pass (member 210) by the q16-tree + r3-tree band bisects (ASC
+//! entering 210, DESC entering the 213 canonicalizer; 211/212 are
+//! Reorder-only rewriters that cannot move slices). The mechanism:
+//! MoveLayerBeforeSlice re-creates the whole slice band at the
+//! ADVANCING builder point over getUsers() (the use list, newest user
+//! first) — a band last-created ASC (unroll) re-creates DESC above the
+//! untouched convs. Our translation re-anchored every re-slice at a
+//! FIXED After(new_layer) — reversing the accumulation to ASC = the
+//! staging-mirror root. The same advancing-anchor class is fixed in
+//! the re-slice loop and FuseChainedConvertsThroughSlices (the eltwise
+//! clone loop had it from its own round).
 
 use crate::vpux::dialect::ie;
 use crate::vpux::dialect::layout_info::{ie_op_layout_model, infer_layout_info, LayerLayoutInfo};
@@ -783,12 +797,24 @@ impl MoveLayerBeforeSlice {
             return Ok(false);
         }
 
-        // :157-184 — hoist one layer over the root, re-slice per branch
+        // :157-184 — hoist one layer over the root, re-slice per branch.
+        // ROUND-16 ROOT FIX (the upstream slice-order divergence, f.18
+        // entry 1 / f.19): the cpp pins the rewriter's insertion point
+        // ONCE (setInsertionPointAfterValue, :191-192) and the MLIR
+        // OpBuilder point ADVANCES past every IE::SliceOp::create — the
+        // re-created band accumulates in getUsers() iteration order =
+        // the use list, most-recently-added user first (mod.rs keeps
+        // the same newest-first order) — the band last-created ASC
+        // (unroll) iterates DESC and lands DESC, ABOVE the untouched
+        // convs: the golden's [slices DESC][convs ASC] layout. A FIXED
+        // After(new_layer_op) anchor every branch REVERSES the
+        // accumulation (band ASC) — the staging-mirror root.
         let new_layer_op = self.create_new_layer_op(rw, op, maybe_slice_op)?;
         let new_sizes = self.get_new_sizes(rw.ctx, maybe_slice_op, op)?;
         let slice_axes = get_slice_axes(rw.ctx, maybe_slice_op);
         let new_layer_out = rw.ctx.op(new_layer_op).results[0];
         let out_ty = rw.ctx.value(new_layer_out).ty.clone();
+        let mut insert_after = new_layer_op;
         for &user in &root_users {
             if rw.ctx.op(user).name != slice(rw.ctx) {
                 continue;
@@ -808,8 +834,9 @@ impl MoveLayerBeforeSlice {
                 vec![new_layer_out],
                 vec![new_slice_ty],
                 Some(loc),
-                InsertPos::After(new_layer_op),
+                InsertPos::After(insert_after),
             );
+            insert_after = new_slice;
             rw.ctx.set_attr(
                 new_slice,
                 "static_offsets",
@@ -1205,6 +1232,12 @@ impl RewritePattern for FuseChainedConvertsThroughSlices {
             common_dst_type.clone().unwrap(),
         );
         let new_out = rw.ctx.op(new_convert).results[0];
+        // ROUND-16 ROOT class (same fix as the re-slice loop): the cpp
+        // creates the branch slices at the pattern driver's ADVANCING
+        // insertion point (ilist insert-before-iterator — consecutive
+        // creates accumulate in iteration order); a fixed
+        // After(new_convert) anchor reverses their block order.
+        let mut insert_after = new_convert;
         for (params, convert) in branch_params {
             match params {
                 None => rw.replace_op(convert, &[new_out]),
@@ -1222,8 +1255,9 @@ impl RewritePattern for FuseChainedConvertsThroughSlices {
                         vec![new_out],
                         vec![slice_ty],
                         Some(sloc),
-                        InsertPos::After(new_convert),
+                        InsertPos::After(insert_after),
                     );
+                    insert_after = new_slice;
                     rw.ctx
                         .set_attr(new_slice, "static_offsets", Attribute::IntArray(offsets));
                     rw.ctx
@@ -1406,6 +1440,102 @@ mod tests {
         // the OLD ARs are detached
         assert!(ctx.users(ctx.op(ara).results[0]).is_empty());
         assert!(ctx.users(ctx.op(arb).results[0]).is_empty());
+    }
+
+    /// ROUND-16 ROOT PIN (the upstream slice-order root, f.19): the
+    /// re-created slice band accumulates at the ADVANCING builder point
+    /// over the getUsers() iteration order (the use list, newest user
+    /// FIRST — mod.rs pushes uses at the front, MLIR's Value the same).
+    /// A band created ASC (slice_0 first … slice_2 last) therefore
+    /// re-creates DESC: [2, 1, 0] in BLOCK order, above the hoisted
+    /// layer — the golden's [slices DESC][convs ASC] band layout
+    /// (uniquify_branches.cpp:157-184 + setInsertionPointAfterValue
+    /// :191-192; the fixed After(new_layer) anchor reversed it — the
+    /// staging-mirror root).
+    #[test]
+    fn reslice_band_accumulates_desc_use_list_order() {
+        let mut ctx = IrContext::default();
+        let root = ctx.root_op;
+        let region = ctx.op(root).regions[0];
+        let blk = ctx.region(region).blocks[0];
+        let input = ctx.add_block_arg(blk, f16(vec![1, 384], DimsOrder::from_num_dims(2)));
+        let mut slices = Vec::new();
+        for i in 0..3i64 {
+            slices.push(make_slice(
+                &mut ctx,
+                blk,
+                input,
+                vec![1, 128],
+                vec![0, i * 128],
+                &format!("slice_{i}"),
+            ));
+        }
+        // an identical trivial Reorder above every slice (dst_order ==
+        // src order: is_beneficial 0 <= 0 fires)
+        let mk_reorder = |ctx: &mut IrContext, slice_out: ValueId| {
+            let out_ty = ctx.value(slice_out).ty.clone();
+            let ro = create_op_at(
+                ctx,
+                OpName::new("IE", "Reorder"),
+                vec![slice_out],
+                vec![out_ty],
+                Some("reorder".into()),
+                InsertPos::BlockEnd(blk),
+            );
+            ctx.set_attr(ro, "dst_order", Attribute::Opaque("[0, 1]".into()));
+            ro
+        };
+        let mut reorders = Vec::new();
+        for &s in &slices {
+            let s_out = ctx.op(s).results[0];
+            reorders.push(mk_reorder(&mut ctx, s_out));
+        }
+        let mut rw = PatternRewriter::new(&mut ctx);
+        let pattern = MoveLayerBeforeSlice {
+            kind: LayerKind::Reorder,
+        };
+        assert!(pattern.match_and_rewrite(reorders[0], &mut rw).unwrap());
+        // the hoisted reorder reads the root; its users are the three
+        // NEW slices — in BLOCK order they accumulate in getUsers()
+        // order (newest-first): slice_2, slice_1, slice_0
+        let hoisted = ctx
+            .users(input)
+            .into_iter()
+            .find(|o| ctx.op(*o).name == OpName::new("IE", "Reorder"))
+            .expect("the hoisted reorder reads the root");
+        let band: Vec<OpId> = ctx
+            .block(blk)
+            .ops
+            .iter()
+            .copied()
+            .filter(|&o| {
+                ctx.op(o).name == slice(&ctx) && ctx.op(o).operands[0] == ctx.op(hoisted).results[0]
+            })
+            .collect();
+        assert_eq!(band.len(), 3);
+        let offsets: Vec<i64> = band
+            .iter()
+            .map(|&s| int_array(&ctx, s, "static_offsets").unwrap()[1])
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![256, 128, 0],
+            "the new band lands DESC (the golden layout); a fixed anchor reverses it to ASC"
+        );
+        // the hoisted layer sits above the whole band
+        let hoisted_pos = ctx
+            .block(blk)
+            .ops
+            .iter()
+            .position(|&o| o == hoisted)
+            .unwrap();
+        let first_band = ctx
+            .block(blk)
+            .ops
+            .iter()
+            .position(|&o| o == band[0])
+            .unwrap();
+        assert!(hoisted_pos < first_band);
     }
 
     /// A branch with a DIFFERENT slice size blocks the hoist.
