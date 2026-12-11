@@ -1671,6 +1671,247 @@ mod tests {
         );
     }
 
+    /// THE ROUND-18 PIN — the uniquify-210 USE-LIST PARITY mechanism.
+    /// The shipped reference VCL (npu_compiler_vcl 8.4.0, commit f45de31 —
+    /// the prebuilt that produced the qwen golden; NOT the public
+    /// checkout 0ce4ad625) moves the use block ORDER-PRESERVING at
+    /// replaceAllUsesWith. Measured by the q18 capture
+    /// (scripts/q18-ref-usr-tree.sh + the IE_NPU_LOG_FILTER=uniquify-
+    /// branches TRACE log): the o_proj/KV 12-band re-created DESC at
+    /// uniquify site 1 (member 200: 84/84 sites create 1408->0; the new
+    /// 12-slice band's use list reads [s0..s11] newest-first), then the
+    /// member-201 canonicalizer's FuseAffineReshapes compose replaced the
+    /// hoisted AR(AR) root (the 25_canonicalize two-hop frame -> the 25_5
+    /// one-hop composed frame), and uniquify site 2 (member 210) still
+    /// iterated [s0..s11] (84/84 sites create 0->1408 -> the ASC 29_14
+    /// product). With ONLY the compose between the sites and no churn in
+    /// members 202..209 (the per-frame tree: AR 542 constant, band DESC,
+    /// chain one-hop composed at every entry), the compose's RAUW MUST
+    /// have preserved the relative use order — while the public
+    /// checkout's vendored MLIR (UseDefLists.h:211-214, head-insert)
+    /// REVERSES. This test reproduces the capture chain: site-1 DESC
+    /// re-creation -> FuseAffineReshapes compose -> the use list still
+    /// [s0..s11] -> site-2 Reorder hoist -> the ASC product. A reversing
+    /// RAUW (the pre-round-18 translation) flips the list at the compose
+    /// and the final band lands DESC.
+    #[test]
+    fn compose_preserves_use_list_order() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+        let (_f, blk) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        // the SDPA matmul-output stand-in [1, 2, 6, 128] (the capture
+        // chain shapes — 24_4/25_5; the capture's o_proj AR1 dm
+        // [[0],[1],[1],[1]], per-slice AR dm [[0],[1,2,3]])
+        let x = ctx.add_block_arg(blk, f16(vec![1, 2, 6, 128], DimsOrder::NCHW));
+        // AR1 (the aten.reshape): [1, 2, 6, 128] -> [1, 1536]
+        let ar1 = create_op_at(
+            &mut ctx,
+            OpName::new("IE", "AffineReshape"),
+            vec![x],
+            vec![f16(vec![1, 1536], DimsOrder::from_num_dims(2))],
+            Some("inner_reshape".into()),
+            InsertPos::BlockEnd(blk),
+        );
+        ctx.set_attr(
+            ar1,
+            "dim_mapping",
+            ie::ar_dim_mapping_attr(&[vec![0], vec![1], vec![1], vec![1]]),
+        );
+        ctx.set_attr(ar1, "shape_value", Attribute::IntArray(vec![1, 1536]));
+        let ar1_out = ctx.op(ar1).results[0];
+        // the 2D ASC band: slice_0, slice_1, slice_2 of AR1
+        let mut slices = Vec::new();
+        for i in 0..3i64 {
+            slices.push(make_slice(
+                &mut ctx,
+                blk,
+                ar1_out,
+                vec![1, 128],
+                vec![0, i * 128],
+                &format!("slice_{i}"),
+            ));
+        }
+        // identical AR_i per slice: [1, 128] -> [1, 128, 1, 1]
+        let mk_ar = |ctx: &mut IrContext, slice_out: ValueId| {
+            let ar = create_op_at(
+                ctx,
+                OpName::new("IE", "AffineReshape"),
+                vec![slice_out],
+                vec![f16(vec![1, 128, 1, 1], DimsOrder::NCHW)],
+                Some("ar".into()),
+                InsertPos::BlockEnd(blk),
+            );
+            ctx.set_attr(
+                ar,
+                "dim_mapping",
+                ie::ar_dim_mapping_attr(&[vec![0], vec![1, 2, 3]]),
+            );
+            ctx.set_attr(ar, "shape_value", Attribute::IntArray(vec![1, 128, 1, 1]));
+            ar
+        };
+        let mut ars = Vec::new();
+        let mut ar_outs = Vec::new();
+        for &s in &slices {
+            let out = ctx.op(s).results[0];
+            let ar = mk_ar(&mut ctx, out);
+            ar_outs.push(ctx.op(ar).results[0]);
+            ars.push(ar);
+        }
+        // the band consumers (the capture's convs): a terminator keeps
+        // the chain alive through the canonicalizer's runLocalDCE
+        let _ret = create_op_at(
+            &mut ctx,
+            OpName::new("func", "return"),
+            ar_outs,
+            vec![],
+            None,
+            InsertPos::BlockEnd(blk),
+        );
+        // SITE 1 (member 200): the MoveAffineReshapeBeforeSlice hoist
+        let mut rw = PatternRewriter::new(&mut ctx);
+        let ar_pattern = MoveLayerBeforeSlice {
+            kind: LayerKind::AffineReshape,
+        };
+        assert!(ar_pattern.match_and_rewrite(ars[0], &mut rw).unwrap());
+        let band_offs = |ctx: &IrContext, root_v: ValueId| -> Vec<i64> {
+            ctx.block(blk)
+                .ops
+                .iter()
+                .copied()
+                .filter(|&o| ctx.op(o).name == slice(ctx) && ctx.op(o).operands[0] == root_v)
+                .map(|s| int_array(ctx, s, "static_offsets").unwrap()[1])
+                .collect()
+        };
+        let hoisted_ar = ctx
+            .users(ar1_out)
+            .into_iter()
+            .find(|o| ctx.op(*o).name == OpName::new("IE", "AffineReshape"))
+            .expect("the hoisted AR reads AR1's output");
+        let hoisted_out = ctx.op(hoisted_ar).results[0];
+        assert_eq!(
+            band_offs(&ctx, hoisted_out),
+            vec![256, 128, 0],
+            "site 1: the 2D ASC band re-creates DESC (the capture's 84/84 DESC sites)"
+        );
+        // the site-1 product's use list reads [s0, s1, s2] (newest-first
+        // = the reverse of the DESC creation order) — the capture's
+        // enter-member-201 list
+        let list_offs: Vec<i64> = ctx
+            .users(hoisted_out)
+            .into_iter()
+            .map(|o| int_array(&ctx, o, "static_offsets").unwrap()[1])
+            .collect();
+        assert_eq!(
+            list_offs,
+            vec![0, 128, 256],
+            "the site-1 re-created band's use list reads [s0..s11] newest-first"
+        );
+        // MEMBER 201 (the canonicalizer): the FuseAffineReshapes compose
+        // AR_hoisted(AR1) -> AR_new(x)
+        crate::vpux::passes::canonicalizer::CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let composed = ctx
+            .users(x)
+            .into_iter()
+            .find(|o| {
+                ctx.op(*o).name == OpName::new("IE", "AffineReshape")
+                    && ctx.value(ctx.op(*o).results[0]).ty.shape.raw() == [1, 1536, 1, 1]
+            })
+            .expect("the composed AR_new reads x directly (the 25_5 one-hop frame)");
+        assert_eq!(
+            ctx.get_attr(composed, "dim_mapping").cloned(),
+            Some(Attribute::StrArray(vec![
+                "0".into(),
+                "1".into(),
+                "1".into(),
+                "1,2,3".into()
+            ])),
+            "the composed mapping [[0],[1],[1],[1,2,3]] (the capture's 25_5 frame)"
+        );
+        let composed_out = ctx.op(composed).results[0];
+        assert_eq!(
+            band_offs(&ctx, composed_out),
+            vec![256, 128, 0],
+            "the compose moves the whole DESC band onto AR_new (block order unmoved)"
+        );
+        // THE ROUND-18 ASSERT — the compose's RAUW PRESERVED the use
+        // order: the list still reads [s0, s1, s2] where a reversing
+        // RAUW yields [s2, s1, s0]
+        let list_offs: Vec<i64> = ctx
+            .users(composed_out)
+            .into_iter()
+            .map(|o| int_array(&ctx, o, "static_offsets").unwrap()[1])
+            .collect();
+        assert_eq!(
+            list_offs,
+            vec![0, 128, 256],
+            "the compose preserves the relative use order (the f45de31 VCL RAUW; \
+             the public-checkout head-insert model flips it to [s2, s1, s0])"
+        );
+        // members 203/204: the per-slice Reorders (created AFTER the
+        // compose, on the composed band)
+        let mk_reorder = |ctx: &mut IrContext, in_v: ValueId| {
+            let out_ty = ctx.value(in_v).ty.clone();
+            let ro = create_op_at(
+                ctx,
+                OpName::new("IE", "Reorder"),
+                vec![in_v],
+                vec![out_ty],
+                Some("reorder".into()),
+                InsertPos::BlockEnd(blk),
+            );
+            ctx.set_attr(ro, "dst_order", Attribute::Opaque("[0, 1, 2, 3]".into()));
+            ro
+        };
+        let band: Vec<OpId> = ctx
+            .block(blk)
+            .ops
+            .iter()
+            .copied()
+            .filter(|&o| ctx.op(o).name == slice(&ctx) && ctx.op(o).operands[0] == composed_out)
+            .collect();
+        let mut reorders = Vec::new();
+        for &s in band.iter() {
+            let out = ctx.op(s).results[0];
+            reorders.push(mk_reorder(&mut ctx, out));
+        }
+        // re-point the terminator past the Reorders (the capture's
+        // member-210 entry: each band slice feeds exactly ONE Reorder;
+        // the convs consume the Reorder outputs)
+        ctx.erase_op(_ret);
+        let ret_ops: Vec<ValueId> = reorders.iter().map(|&r| ctx.op(r).results[0]).collect();
+        let _ret = create_op_at(
+            &mut ctx,
+            OpName::new("func", "return"),
+            ret_ops,
+            vec![],
+            None,
+            InsertPos::BlockEnd(blk),
+        );
+        let _ = _ret;
+        // SITE 2 (member 210): the MoveReorderBeforeSlice hoist
+        let mut rw = PatternRewriter::new(&mut ctx);
+        let ro_pattern = MoveLayerBeforeSlice {
+            kind: LayerKind::Reorder,
+        };
+        assert!(ro_pattern.match_and_rewrite(reorders[0], &mut rw).unwrap());
+        let hoisted_ro = ctx
+            .users(composed_out)
+            .into_iter()
+            .find(|o| ctx.op(*o).name == OpName::new("IE", "Reorder"))
+            .expect("the hoisted reorder reads AR_new's output");
+        let offs = band_offs(&ctx, ctx.op(hoisted_ro).results[0]);
+        assert_eq!(offs.len(), 3);
+        assert_eq!(
+            offs,
+            vec![0, 128, 256],
+            "site 2 re-creates ASC over the hoisted Reorder (the capture's 84/84 \
+             ASC sites — the reference's 29_14 two-ASC-12-groups product)"
+        );
+    }
+
     /// A branch with a DIFFERENT slice size blocks the hoist.
     #[test]
     fn keeps_mismatched_slice_branches() {

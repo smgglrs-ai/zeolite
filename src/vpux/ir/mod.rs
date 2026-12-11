@@ -707,16 +707,29 @@ impl IrContext {
         for u in &old_uses {
             self.ops[u.op.0 as usize].operands[u.operand] = to;
         }
-        // mlir::Value::replaceAllUsesWith walks the old use list HEAD-FIRST
-        // and each OpOperand::set re-registers on the new value's list HEAD
-        // (IRObjectWithUseList::addUse) — the moved block lands on the new
-        // list REVERSED, ahead of the target's existing uses. The MILE-38
-        // pin: the rotary Sin/Cos clone order in MoveReorderBeforeEltwiseOp
-        // (uniquify_branches.cpp:880 — `for (auto eltwiseUser :
-        // parentOp->getUsers())`) is the use-list order; ours kept the block
-        // order and cloned [Cos, Sin] where the reference clones [Sin, Cos].
+        // THE ROUND-18 RE-ROOT (q18-ref-usr-tree.sh): the shipped reference
+        // VCL (npu_compiler_vcl 8.4.0, commit f45de31 — the prebuilt the
+        // golden blob came from; the staged .so is f45de31, NOT the public
+        // checkout) moves the use block ORDER-PRESERVING: the o_proj/KV
+        // 12-band entered the member-201 canonicalizer's FuseAffineReshapes
+        // compose with list [s0..s11] (the site-1 DESC re-creation product —
+        // the capture log's 84/84 DESC site-1 creates) and entered the
+        // member-210 Reorder hoist reading [s0..s11] (84/84 ASC site-2
+        // creates) — ONE compose in between, no other mover in members
+        // 202..209 (the per-frame tree shows no churn: AR 542, band DESC,
+        // chain one-hop composed at every entry) — so the VCL's RAUW left
+        // the relative order intact. The PUBLIC checkout's vendored MLIR
+        // (0ce4ad625 thirdparty/llvm-project UseDefLists.h:211-214 +
+        // IROperandBase::insertInto = head-insert) REVERSES — our old
+        // translation modeled that and is the f.20 use-list parity root
+        // (ours flipped at member-201 and re-created DESC at 210 where the
+        // reference nets ASC). The even-flip arithmetic keeps every
+        // converged even-count path (the five corpus byte gates) invariant
+        // to this change; the odd-flip classes were exactly the [4]
+        // o_proj/KV residue. The moved block still lands AHEAD of the
+        // target's existing uses (the MILE-38 rotary Sin/Cos placement
+        // contract preserved; only the block's internal order changes).
         let mut new_uses: Vec<Use> = old_uses;
-        new_uses.reverse();
         new_uses.extend(self.values[to.0 as usize].uses.iter().copied());
         self.values[to.0 as usize].uses = new_uses;
     }
@@ -1876,13 +1889,21 @@ mod tests {
         assert!(ctx.value(ra).uses.is_empty());
         assert_eq!(ctx.op(u1).operands, vec![rc]);
         assert_eq!(ctx.op(u2).operands, vec![rc]);
-        // the moved uses are at the FRONT of rc's list, REVERSED: MLIR's
-        // replaceAllUsesWith walks the old list head-first and every
-        // OpOperand::set re-registers on the new head (addUse), so the
-        // last-walked use lands first. The pre-walk order here is
-        // [u2, u1] (head insertion), so the moved block is [u1, u2].
+        // THE ROUND-18 RE-ROOT: the moved uses land at the FRONT of
+        // rc's list ORDER-PRESERVING. The public MLIR checkout's
+        // replaceAllUsesWith (UseDefLists.h:211-214 head-insert) moves
+        // the block REVERSED — the pre-round-18 translation modeled
+        // that and is the qwen uniquify-210 parity root (f.20/f.21):
+        // the q18 capture (scripts/q18-ref-usr-tree.sh — the reference
+        // VCL f45de31's own "Create new Slice" TRACE at both uniquify
+        // sites) measured the shipped prebuilt creating the 12-band
+        // DESC at site 1 (84/84) and re-reading it [s0..s11] at site 2
+        // (84/84 ASC creates) across ONE compose RAUW — order-
+        // preserving. The pre-walk order here is [u2, u1] (head
+        // insertion), so the moved block stays [u2, u1], ahead of the
+        // target's existing uses.
         let uses: Vec<OpId> = ctx.value(rc).uses.iter().map(|u| u.op).collect();
-        assert_eq!(uses, vec![u1, u2]);
+        assert_eq!(uses, vec![u2, u1]);
     }
 
     #[test]
