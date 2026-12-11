@@ -2839,3 +2839,60 @@ zeolite blob ~/.cache/zeolite/blobgate/r18/run1.blob
 zeolite blob ~/.cache/zeolite/blobgate/r18/run2.blob
     # 795525b2…c96 EXACT twice
 ```
+
+### (f.21a) THE ROUND-18 TAIL MINING — the residue classes isolated on
+the r18 state (post-[4]-collapse, the entanglement gone): [11] is ONE
+391-record family with both divergent fields DECODED to reference
+citations; [12] splits into its two exact sub-classes.
+
+**[11] task.dpu.invariant — 782 words = 391 records x exactly TWO
+words (record-diff: recs 5267.. of 5677, the section TAIL; word-offset
+histogram {52: 391, 112: 391}):**
+
+- **+52 `tensor_mode`**: ours 0x02b10800 vs golden 0x02b10802 — the
+  low `wmode:4` field. The reference writes it in
+  `lowerToRegCommonIDUWeightsOp` (NPU40XX lower_to_registers.hpp:249+
+  :274-275): `wmode = getTensorMode(IDUWeightsOp.getWmode())` — the
+  VpuInputTensorDType enum of the weights operand
+  (vpu_nce_hw_37xx.h:470-481: FP16=0, U8=1, **I8=2**, I4=3, ...).
+  The golden's 0x2 on this family = **I8-typed IDUWeights**; our qwen
+  invariant gens never write wmode (0 = FP16). The family carries
+  same-ours/golden te_dim_y=0 and te_dim1 (x) — a single missing
+  field on ONE task class.
+- **+112 `te_dim0`**: ours 0x0031e000 (te_dim_y=0, te_dim_z=399) vs
+  golden 0x03e7e000 (te_dim_z=7999) — CONSTANT across all 391. The
+  reference's te dims are ATTR-stamped and lowered as
+  `Dim{X,Y,Z} - 1` (lower_to_registers.hpp:635-637); the stamper is
+  `configureTEDims` (expand_dpu_config_invariant_odu.cpp:20-70: the
+  OUTPUT tensor's byte-STRIDE ratios per the ODU permute mode — e.g.
+  PERMUTE_XYZ/NCHW: dimZ = strideB/strideZ = H*W-class extents, NOT
+  the per-task piece). Ours writes `(align16(N)-1)<<13` from the
+  per-task N (workload_dpu_mm.rs:319 — the ORACLE-valid rule for the
+  f16 eltwise/matmul class; this family diverges: 400 vs 8000 = the
+  per-task piece vs a 20x larger extent, ours' family split == the
+  391-task tail band).
+- BOTH fields' values are CONSTANT per family — the round-19 probe is
+  a record-to-task mapping instrument (one DEBUG walk printing the
+  DPU invariant emission index + op loc) to name the family, then the
+  two field translations land with the citations above. NO SPECULATIVE
+  FIX: most records match today; wmode is per-family (FP16=0 is right
+  for the f16 eltwise class) and writing a constant would corrupt the
+  matching majority.
+
+**[12] task.dpu.variant — 45 records, all +188 `weight_start`, TWO
+sub-classes (the full record list):**
+
+- **17 records (recs 23..39)**: ours ALL 0x0001d800 (one shared
+  scale-table address) vs the golden's **0x400-stride band**
+  0x1dc00..0x21c00 — the recorded per-layer scale-table DEDUP.
+- **28 records (rec 19 + the stride-190 series recs 227..4977 + rec
+  5169)**: ours 0x20000/0x58000/0x38000-class vs golden exactly
+  **+0x200 higher** (0x20200/0x58200/0x38200) — a CMX staging-slot
+  PACKING delta (the golden's slot sits 512 B higher; per-layer, same
+  position in each 190-task layer group).
+- Both are the CMX staging-address allocation for the weights-table
+  operands (nce_operand_addr's resolution side); the [151] 392
+  addend-only relas are the DMA-window mirror of the same allocation.
+
+The round-19 ranking in (f.21) stands; entry (1) [12] now carries the
+two sub-classes + the entry-(3) [11] carries the decoded citations.
