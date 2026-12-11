@@ -3364,8 +3364,7 @@ fn emit_dpu_tasks(
                     .and_then(|a| a.as_int())
                     .unwrap_or(0);
                 let window = (((tile.out_z as i64 - off) % out_c) << 4) as u32;
-                var.registers.weight_start =
-                    (plan.kg_table_addr & 0x1F_FFFF) as u32 + window;
+                var.registers.weight_start = (plan.kg_table_addr & 0x1F_FFFF) as u32 + window;
             }
 
             // QWEN R19 (f.21a, the [11] 391-record tail family) — THE
@@ -3431,8 +3430,8 @@ fn emit_dpu_tasks(
                     };
                     if let Some((dim_y, dim_x, dim_z)) = dims {
                         if dim_x > 0 && dim_y > 0 && dim_z > 0 {
-                            inv.registers.te_dim0 =
-                                ((dim_y as u32 - 1) & 0x1FFF) | (((dim_z as u32 - 1) & 0x1FFF) << 13);
+                            inv.registers.te_dim0 = ((dim_y as u32 - 1) & 0x1FFF)
+                                | (((dim_z as u32 - 1) & 0x1FFF) << 13);
                             inv.registers.te_dim1 = (dim_x as u32 - 1) & 0x1FFF;
                         }
                     }
@@ -3440,15 +3439,16 @@ fn emit_dpu_tasks(
                 // getBaseType (the quant storage base; the quantile's
                 // contained type comes back as the f16 class for the
                 // int4 LUT families → FP16)
-                let base_elem = |ty: &crate::vpux::ir::types::NdType| -> crate::vpux::ir::types::ElemType {
-                    match &ty.quant {
-                        Some(q) => match q.storage() {
-                            QuantStorage::Quantile(qt) => qt.quantile,
-                            QuantStorage::Elem(e) => *e,
-                        },
-                        None => ty.elem_type,
-                    }
-                };
+                let base_elem =
+                    |ty: &crate::vpux::ir::types::NdType| -> crate::vpux::ir::types::ElemType {
+                        match &ty.quant {
+                            Some(q) => match q.storage() {
+                                QuantStorage::Quantile(qt) => qt.quantile,
+                                QuantStorage::Elem(e) => *e,
+                            },
+                            None => ty.elem_type,
+                        }
+                    };
                 use crate::vpux::ir::types::ElemType;
                 // MAXPOOL(2)/AVEPOOL(3): the input activation's base
                 // type; every other task: the weights operand's
