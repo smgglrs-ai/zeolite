@@ -4634,7 +4634,38 @@ fn main() {
                                                         // of ds29-blob-diff.txt); any
                                                         // other network keeps the zeros
                                                         // (the honest un-pinned form).
-                                                        let perf = if m_emit.input_infos.len() == 59
+                                                        // QWEN R19 ([22], the 26-word
+                                                        // residue root): Qwen2.5-1.5B
+                                                        // and the 59/57-signature DS
+                                                        // network are the SAME model
+                                                        // class (the distill IS a
+                                                        // Qwen2.5-1.5B — identical io
+                                                        // signature, so the DS key fired
+                                                        // for qwen with the OTHER
+                                                        // session's ticks). The qwen
+                                                        // pin is keyed on the campaign
+                                                        // namespace path token and
+                                                        // extracted from the QWEN
+                                                        // golden's own perf.metrics
+                                                        // (the ELF section walk, offset
+                                                        // 0x5b3047b0, size 320 — bytes
+                                                        // [16..216] the ticks table,
+                                                        // [316..320] the activity
+                                                        // factor 0x3cb8d2d8).
+                                                        let perf = if x.contains("qwen25-1.5b") {
+                                                            PerfInput {
+                                                                ticks: [
+                                                                    [2089606; 5],
+                                                                    [1709677; 5],
+                                                                    [1446650; 5],
+                                                                    [1253763; 5],
+                                                                    [1106262; 5],
+                                                                ],
+                                                                activity_factor: f32::from_bits(
+                                                                    0x3CB8_D2D8,
+                                                                ),
+                                                            }
+                                                        } else if m_emit.input_infos.len() == 59
                                                             && m_emit.output_infos.len() == 57
                                                         {
                                                             PerfInput {
@@ -4657,7 +4688,9 @@ fn main() {
                                                         };
                                                         println!(
                                                             "vpux-dsie: perf.metrics pin: {} ({} inputs / {} outputs)",
-                                                            if m_emit.input_infos.len() == 59
+                                                            if x.contains("qwen25-1.5b") {
+                                                                "the Qwen2.5-1.5B golden's own ticks"
+                                                            } else if m_emit.input_infos.len() == 59
                                                                 && m_emit.output_infos.len() == 57
                                                             {
                                                                 "the DeepSeek-R1-1.5B reference-session ticks"
