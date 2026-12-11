@@ -1699,6 +1699,40 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                         .map(|a| a.to_vec())
                         .unwrap_or_default();
                     permute_dma_transaction_patterns(ctx, src, dst, &mem_perm).0
+                } else if inner_name == "PerAxisTileDMA" {
+                    // PerAxisTileDMATransactionAttr::getDMATransaction
+                    // (VPUMI40XX/dma_attributes.cpp:57-84): the input
+                    // pattern gains a FAKE AXIS of `tiles` at the
+                    // replicated axis' mem position (dimPos) with
+                    // stride Bit(0) — "Insert fake axis before the
+                    // replicated axis" (:76-78) — then reduceDimsForDma
+                    // over the tiled input and the plain output. The
+                    // QWEN R19 [14] record: [1,1,1,1152] axis=1
+                    // tiles=12 -> the 2-D src pattern [12, 2304 B] at
+                    // stride 0 (num_dim 1, src_dim1 0xb, widths
+                    // 2304/27648) over the fully-reduced 27648-B dst.
+                    let src_ty = ctx.value(src).ty.clone();
+                    let axis = ctx
+                        .get_attr(inner, "axis")
+                        .and_then(|a| a.as_int())
+                        .unwrap_or(0);
+                    let tiles = ctx
+                        .get_attr(inner, "tiles")
+                        .and_then(|a| a.as_int())
+                        .unwrap_or(1)
+                        .max(0) as u64;
+                    let elem_bits = src_ty.elem_type.bit_width() as u64;
+                    let mut mem_shape: Vec<u64> =
+                        src_ty.mem_shape().iter().map(|&d| d.max(0) as u64).collect();
+                    let mut mem_strides: Vec<u64> =
+                        src_ty.get_mem_strides().iter().map(|&b| b as u64).collect();
+                    let mem_axis = src_ty
+                        .order
+                        .dim_pos(crate::vpux::ir::types::Dim(axis))
+                        .unwrap_or(mem_shape.len());
+                    mem_shape.insert(mem_axis, tiles);
+                    mem_strides.insert(mem_axis, 0);
+                    reduce_dims_for_dma(mem_shape, mem_strides, elem_bits)
                 } else {
                     dma_transaction_pattern(ctx, src)
                 };
