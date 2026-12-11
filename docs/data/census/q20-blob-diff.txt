@@ -1,0 +1,4 @@
+# the round-20 LEDGER — zeolite vpux-diff qwen-ours-r20.blob qwen-genai.blob (the fixed walk;
+# the committed gate test emits the same verdict, pinned to the golden's sha256)
+
+IDENTICAL (1530556736 bytes)

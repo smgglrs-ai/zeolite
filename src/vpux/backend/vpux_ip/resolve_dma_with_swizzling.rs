@@ -235,7 +235,7 @@ fn type_is_flat_aligned(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> bool {
 mod tests {
     use super::*;
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
-    use crate::vpux::ir::{Attribute, InsertPos, OpBuilder, OpName};
+    use crate::vpux::ir::{Attribute, OpBuilder, OpName};
 
     fn f16_flat(elems: i64, kind: MemoryKind) -> NdType {
         NdType::new(Shape(vec![elems]), DimsOrder::C, ElemType::F16, kind)
