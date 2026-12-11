@@ -5,7 +5,7 @@
 //! wave-3 control-edge framework translated the _basic form; this is
 //! the aliases-resolving form the allocation driver calls).
 //!
-//! THE DRIVER the wave-3 session recorded as its gap: walk the
+//! THE DRIVER recorded as the wave-3 gap: walk the
 //! async.execute ops in cycle order, feed the linear scan
 //! (getBuffersToAllocate / allocNewBuffers / freeDeadBuffers over the
 //! MemLiveRangeInfo user counts), and collect the

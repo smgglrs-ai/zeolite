@@ -1542,7 +1542,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
         .collect();
     let ooo = out_of_order_flags(ctx, &dma_tasks);
 
-    // THE CONSTANT SECTION MODEL (the stage29-mnist4 session): every
+    // THE CONSTANT SECTION MODEL (stage29-mnist4): every
     // const.Declare a DMA reads (its src chain) gets a slot in
     // buffer.Constant — DMA-task order, 64-B-aligned starts (the
     // golden mnist's own layout: [zero-pad 23552][conv1 fused 1792]
@@ -2078,7 +2078,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     }
 
     // THE WORK ITEMS — the enqueue-op model (elf_out/work_items.rs,
-    // the zdec11 session): the composed AddEnqueueOps +
+    // zdec11): the composed AddEnqueueOps +
     // AddBootstrapWorkItems + LinkEnqueueTargets + UnrollEnqueueOps
     // census over the tasks' enqueueBarrier attrs — one work item per
     // DMA/DPU enqueue-run head, the first min(2, len) tasks of each
@@ -3102,8 +3102,8 @@ fn emit_dpu_tasks(
                 next_variant_addr: cfg.next_variant_addr,
                 ..cfg
             };
-            // THE ELTWISE ARM (NCETaskType::ELTWISE = 4 — the gqa-4
-            // session): the register model is the hardware-proven
+            // THE ELTWISE ARM (NCETaskType::ELTWISE = 4 —
+            // gqa-4): the register model is the hardware-proven
             // K-split-combine eltwise (workload_dpu_mm's
             // gen_eltwise_add_* — docs/dpu-field-derivation.md "The
             // eltwise add"), generalized from the dense z-line 1x1-spatial

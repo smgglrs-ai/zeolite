@@ -52,7 +52,7 @@
 //! outputs (16 z-slots: 8 scores + 8 ZERO tail) placed contiguously so
 //! ONE eltwise task covers both heads (z=32).
 //!
-//! NUMERICS CONTRACT (bit-exact by construction, the session standard):
+//! NUMERICS CONTRACT (bit-exact by construction):
 //! integer x in [-4,4) x dyadic weights ([-2,2) x 2^-8) x cos/sin in
 //! {-1,-1/2,0,1/2,1} — every projection is an exact dyadic sum; the
 //! RoPE outputs are half-integers (|.| <= 8); the QK^T dots are exact

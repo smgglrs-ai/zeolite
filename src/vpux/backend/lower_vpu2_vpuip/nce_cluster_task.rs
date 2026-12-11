@@ -28,7 +28,7 @@
 //!   attr set (`PpeIntAttr::set_on`, dialect/vpu/nce.rs:96-160), so
 //!   the ppe region stays EMPTY and the attrs ride on the task (the
 //!   serialization reads the same fields either way; the region-form
-//!   divergence is recorded for the DPU-task serialization session).
+//!   divergence is recorded for the DPU-task serialization work).
 //! - `addDPUTasks` (:36-124): one DPUTaskOp per DPUWorkloadOp in the
 //!   op's `workloads` region, with the W/H/C out-start/end mapping
 //!   (:99-117 — "as soon as we need workload_x, workload_y,
@@ -37,7 +37,7 @@
 //!   WorkloadsForNCEOps — is untranslated), so ZERO DPU tasks are
 //!   created on the corpus today. The golden m4 carries exactly 1 DPU
 //!   task (task.dpu.variant 224 B); the re-entry is that pipeline
-//!   member (the parallel session's DPU composition feeds the task
+//!   member (the parallel DPU-composition work feeds the task
 //!   body). The WtOffsetBuilder (:42, weight_table_offset_utils) is
 //!   part of the same gap.
 //!
@@ -398,7 +398,7 @@ fn ppe_attrs_of(ctx: &IrContext, op: OpId) -> Vec<(String, Attribute)> {
 /// isSuperdenseOp (:333-351) — VPU::NCESparsity::isSuperdenseRequired
 /// over the output order/shape/elem type. The distributed-type branch
 /// is unreachable (no distributed types on the substrate).
-/// MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) —
+/// MNIST2 RECONCILE: TRANSLATED (stage28-mnist2) —
 /// nce_sparsity.cpp:443-455: superdense is required iff the
 /// inner-most MEMORY dim of the output is not aligned to
 /// VPU::NCEInvariant::getAlignment(elemType) (nce_invariant.cpp:135-138

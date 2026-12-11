@@ -1,6 +1,5 @@
 //! VPU.MoveConvertAroundViewLikeOps — dialect/VPU/transforms/passes/
-//! move_convert_around_viewlike_ops.cpp, translated (the stage28-mnist2
-//! session).
+//! move_convert_around_viewlike_ops.cpp, translated (stage28-mnist2).
 //!
 //! The three patterns (:30-338):
 //! - **MoveConvertAfterOperation<PermuteCast/ShapeCast>** (:30-74,

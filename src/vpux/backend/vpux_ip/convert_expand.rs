@@ -1,5 +1,5 @@
 //! VPUIP.ConvertExpand — dialect/VPUIP/transforms/passes/
-//! convert_expand.cpp, translated 1:1 (the stage28-mnist2 session).
+//! convert_expand.cpp, translated 1:1 (stage28-mnist2).
 //!
 //! safeRunOnFunc (:373-436): every supported VPUIP.Expand is decomposed
 //! into a SubView+Copy chain over a single SHARED 1-D zero constant per

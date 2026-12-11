@@ -1,6 +1,6 @@
-//! zdec8 session harness (the zdec5 twin, private /tmp names) — THE zdec2 emission probe + the full-blob
+//! zdec8 harness (the zdec5 twin, private /tmp names) — THE zdec2 emission probe + the full-blob
 //! diff report (the mission's named gate `the_zdec2_full_blob_diff`).
-//! Runs the gate session's pinned full chain (tests/
+//! Runs the gate's pinned full chain (tests/
 //! vpux_gate_check.rs's `run_chain_with_module` composition, the single
 //! source of the pipeline) over the zdec2 corpus entry and emits the
 //! blob end-to-end; the structure-aware differ's report IS the
@@ -75,7 +75,7 @@ fn corpus_dir() -> PathBuf {
     ))
 }
 
-/// The gate session's pinned full chain (tests/vpux_gate_check.rs —
+/// The gate's pinned full chain (tests/vpux_gate_check.rs —
 /// the single source of the pipeline composition), duplicated here per
 /// the test-file convention.
 fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {

@@ -1,7 +1,7 @@
 //! VPU.SplitNCEOpsOntoWorkloads + VPU.ComputeNCEInputWorkloads —
 //! dialect/VPU/transforms/passes/split_nce_ops_onto_workloads.cpp
 //! (:182-227) + compute_nce_ops_input_workload.cpp, 1:1
-//! (corpus-scoped), the stage28-mnist session.
+//! (corpus-scoped), stage28-mnist.
 //!
 //! THE CORPUS DERIVATION (the golden NPU4000 config, dump-pinned):
 //! the workload split's ONLY degree of freedom is the DpuTiler split
@@ -133,8 +133,8 @@ struct KernelGeometry {
 
 fn kernel_geometry(ctx: &IrContext, op: OpId) -> Result<KernelGeometry, PassError> {
     let name = ctx.op(op).name.op.as_str();
-    // GQA/MNIST RECONCILE: the NCE.Eltwise arm landed with the zdec2
-    // session (stage28-zdec3) — the interface-model constants
+    // GQA/MNIST RECONCILE: the NCE.Eltwise arm landed with zdec2
+    // (stage28-zdec3) — the interface-model constants
     // (nce_op_interfaces.hpp:71-88 NCEEltwiseOpModel: kernel {1,1},
     // strides {1,1}, zero pads — NEVER an attr; zdec2's 4
     // res_attn NCEEltwises trip the old attr demand)

@@ -914,7 +914,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     v.push(VpuEntry::Pass(Box::new(
         ConvertOpToDMAForPerformantExecutionPass,
     )));
-    // MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) — the
+    // MNIST2 RECONCILE: TRANSLATED (stage28-mnist2) — the
     // UseUserPrecision head Convert(f32->f16) under the input
     // PermuteCast makes MoveConvertAfterOperation<PermuteCast> FIRE on
     // mnist (the old dump-proven no-op held only for the pass-created
@@ -1113,8 +1113,8 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/flash_sdpa_tiling.cpp (1222 l) — VPU.SDPA ops",
         NoOpCondition::AbsentOp("VPU", "SDPA"),
     ));
-    // :176-179 — TilingStrategyAssignment (TRANSLATED, the
-    // stage28-mnist session: the DUMP-PROVEN corpus no-op — IR
+    // :176-179 — TilingStrategyAssignment (TRANSLATED,
+    // stage28-mnist: the DUMP-PROVEN corpus no-op — IR
     // byte-identical across the whole tiling family on all five
     // entries; the derivational decline: the builtin table is empty on
     // 40XX, full-search/dynamic-align off, minNumTiles all-1s, and
@@ -1196,7 +1196,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         NoOpCondition::ConfigGuard,
     ));
     // (workloadManagementMode = PWLM_V0_1_PAGES ⇒ the v1 rewriter)
-    // TRANSLATED (the stage36-gqa15 session) — the move in its net form
+    // TRANSLATED (stage36-gqa15) — the move in its net form
     // (the wrap+unroll cancellation, dump-proven on the gqa full-pass
     // refdump segments 366-373: see the module doc): the full v1
     // MoveViewOpsRewriter predicate chain; on gqa it relocates the rope
@@ -1246,8 +1246,8 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     v.push(canon()); // :319
                      // :206-216 — !scf && enableOutputPipelining = true &&
                      // !enableTilingFullSearchSpace
-                     // :207-208 — OutputPipelineTiling (TRANSLATED, the stage28-mnist
-                     // session: acts only on NCE ops already carrying a tilingStrategy
+                     // :207-208 — OutputPipelineTiling (TRANSLATED, stage28-mnist:
+                     // acts only on NCE ops already carrying a tilingStrategy
                      // attr — none exist while TSA declines; dump-proven no-op)
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::tiling_strategy_assignment::OutputPipelineTilingPass,
@@ -1257,7 +1257,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/pipelines.cpp:213-216 — the outputPipelining-context variant, flags all false",
         NoOpCondition::ConfigGuard,
     ));
-    // :219 — ApplyTiling (TRANSLATED, the stage28-mnist session:
+    // :219 — ApplyTiling (TRANSLATED, stage28-mnist:
     // applies tilingStrategy attrs — none exist while TSA declines;
     // dump-proven no-op)
     v.push(VpuEntry::Pass(Box::new(
@@ -1323,22 +1323,22 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         ),
     ));
     // ---- buildNCEWorkloadsPipeline (NPU40XX :80-93, scf off) ----
-    // :82 — SplitNCEOpsOntoWorkloads (TRANSLATED, the stage28-mnist
-    // session: the 1-DPU/1-cluster single-full-extent workload — the
+    // :82 — SplitNCEOpsOntoWorkloads (TRANSLATED,
+    // stage28-mnist: the 1-DPU/1-cluster single-full-extent workload — the
     // corpus derivation, the golden's own DPUTask extents pinned by
     // lib test)
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::SplitNCEOpsOntoWorkloadsPass,
     )));
-    // :84 — CorrectNCEWorkloads (TRANSLATED, the GQA14 session: the
+    // :84 — CorrectNCEWorkloads (TRANSLATED, GQA14: the
     // DEPTHWISE arm — the mask_add expand NCE.MaxPool's C=128 workload
     // splits into 2x64, the dpu.variant 1344-vs-1568 owner; the
     // sparse-activation/NCE.Permute arms decline on the corpus)
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::CorrectNCEWorkloadsPass,
     )));
-    // :86-88 — ComputeNCEInputWorkloads (TRANSLATED, the
-    // stage28-mnist session: backInferWorkload's receptive fields +
+    // :86-88 — ComputeNCEInputWorkloads (TRANSLATED,
+    // stage28-mnist: backInferWorkload's receptive fields +
     // the per-op channel rules)
     v.push(VpuEntry::Pass(Box::new(
         crate::vpux::dialect::vpu::transforms::split_nce_ops_onto_workloads::ComputeNCEInputWorkloadsPass,
@@ -1367,7 +1367,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/Shave/transforms/passes/external_kernel_mem_space_adjustment.cpp — external kernels only",
         NoOpCondition::AbsentOp("Shave", "ExternalKernel"),
     ));
-    // NCE-BUFFERIZATION SESSION: the ConfigGuard no-op was WRONG —
+    // NCE-BUFFERIZATION: the ConfigGuard no-op was WRONG —
     // SoftwareLayerOpInterface is attached to the VPU-dialect layer ops
     // (dialect/VPUIP/IR/ops.cpp:817-1000, the 198-op attach list:
     // MatMul :817, MemPermute :860, RoPE :983, ...), so the pass FIRES
@@ -1742,7 +1742,7 @@ mod tests {
         assert_eq!(gaps, 0);
         assert!(passes >= 8);
         // the wave-7 pinned flatten: 80 members — the tiling-family
-        // session converted ALL THREE former gaps (TilingStrategyAssignment
+        // conversion covered ALL THREE former gaps (TilingStrategyAssignment
         // — the decision skeleton; OutputPipelineTiling + ApplyTiling —
         // the tilingStrategy-attr-absence no-ops) — ZERO loud gaps
         // remain, the translated members (AdjustMemorySpace +

@@ -1,5 +1,5 @@
-//! zdec11 session harness — private /tmp/opencode/zdec11_* names (the
-//! parallel-session clobber rule). The WLM page-split state dump at
+//! zdec11 harness — private /tmp/opencode/zdec11_* names (so parallel
+//! runs cannot clobber one another). The WLM page-split state dump at
 //! zdec2's 23-task scale: the barrier table (vidx/pid/pages/counts),
 //! the task table (queue/page/enqueue barrier), and the pass-stage
 //! census — the oracle is the tree-r6 221_789/791/8_23 reference

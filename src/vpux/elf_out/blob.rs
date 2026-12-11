@@ -41,7 +41,7 @@ use crate::vpux::ir::{IrContext, OpId};
 use crate::vpux::shave_codegen::shave_params::emit_shave_params;
 
 /// The perf-metrics inputs (the VPUNN honest boundary — pinned per
-/// entry; the cost-model derivation is the performance session's).
+/// entry; the cost-model derivation is the performance model's).
 pub struct PerfInput {
     /// VpuPerformanceMetrics::ticks[5][5] — row-major, the per-network
     /// values (rope: the [175,143,121,105,92] rows).
@@ -72,7 +72,7 @@ fn shv_task(ctx: &IrContext) -> Option<OpId> {
 }
 
 /// The NCEClusterTask task of the chain (the DPU-form compute op — the
-/// m4-DPU session's form: the golden m4 blob carries task.dpu.* and NO
+/// m4-DPU form: the golden m4 blob carries task.dpu.* and NO
 /// shave sections).
 fn nce_task(ctx: &IrContext) -> Option<OpId> {
     ctx.walk_block(ctx.module_block()).into_iter().find(|&o| {

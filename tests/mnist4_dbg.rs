@@ -1,4 +1,4 @@
-//! mnist4 session debug harness — the four named remainder owners (the
+//! mnist4 debug harness — the four named remainder owners (the
 //! zero-pad const section, the swizzled DPU addresses, the shave.params
 //! count, the barrier counts) + THE GATE probe. NOT a gate: the
 //! deliverable is the printed/dumped state (word-level section dumps at

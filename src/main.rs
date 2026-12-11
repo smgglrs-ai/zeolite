@@ -483,6 +483,46 @@ fn run_token_gate(
     matches!(result, Ok(true))
 }
 
+fn print_usage() {
+    println!(
+        "zeolite — an Intel NPU stack in Rust
+
+USAGE:
+    zeolite <mode> [args...]
+
+MODES (grouped):
+  driver/device : info | copy | copy2 | copy3 | ctx-dump | cmdbuf-dump | run
+  blob writers  : blob <out> [--force] | blob-dpu <out> | blob-shave <out>
+                  | blob-dpu-gen <name> ...
+  execution     : exec | exec-dpu | exec-dpu-gen | exec-dpu-zgroup | exec-dpu-mm
+                  | exec-shave | exec-shave-act | exec-softmax | exec-attn
+                  | exec-rope
+  model/ONNX    : inspect-model | compile | model | model-real
+  LLM layers    : decode | layer | layer-full | layer-prefill | token
+                  | token-real | prompt-real | head-real | layer-real
+  vpux compiler : vpux-diff | vpux-emit | vpux-ngraph | vpux-foldgate
+                  | vpux-walk | vpux-golden | vpux-census | vpux-pipeline
+  misc          : dump | bench | decode
+
+NOTE: <out> arguments are OUTPUT paths — the blob writers will refuse a
+path that looks like a flag (e.g. `zeolite blob --help` will not write a
+file named `--help`)."
+    );
+}
+
+/// Refuse output paths that look like flags: the blob writers take their
+/// output path as a bare positional argument, so e.g. `zeolite blob
+/// --help` would otherwise write the blob to a file named `--help`.
+fn require_output_path(path: &str) {
+    if path.starts_with('-') {
+        eprintln!(
+            "REFUSING: {path:?} looks like a flag, not an output path \
+             (run `zeolite --help` for usage)"
+        );
+        std::process::exit(2);
+    }
+}
+
 fn main() {
     // L0 Driver::initializeLogging (level_zero_driver/source/driver.cpp:
     // 61-74): ZE_INTEL_NPU_LOGLEVEL + ZE_INTEL_NPU_LOGMASK feed
@@ -496,6 +536,12 @@ fn main() {
     zeolite::l0::driver::initialize_logging();
 
     let args: Vec<String> = std::env::args().collect();
+    // Handle `--help`/`-h` before any mode can mistake it for a file path
+    // (see require_output_path).
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        std::process::exit(0);
+    }
     let mode = args.get(1).map(|s| s.as_str()).unwrap_or("all");
     match mode {
         "info" => {
@@ -560,11 +606,10 @@ fn main() {
                 .get(2)
                 .cloned()
                 .unwrap_or_else(|| "one-dma.blob".into());
-            // THE TWICE-PAID LESSON (mile-4 + mile-6): `blob <path>` is an
-            // OUTPUT path, and two sessions overwrote source files (a
-            // model XML) with the one-dma blob. Refuse to overwrite an
-            // existing file unless --force — the regression-sha
-            // invocation always writes fresh paths anyway.
+            require_output_path(&path);
+            // `blob <path>` is an OUTPUT path: without the refusal below,
+            // a mistyped target gets silently overwritten with the one-dma
+            // blob. `--force` opts out.
             let force = args.get(3).map(|a| a == "--force").unwrap_or(false);
             if !force && std::path::Path::new(&path).exists() {
                 eprintln!(
@@ -587,6 +632,7 @@ fn main() {
                 .get(2)
                 .cloned()
                 .unwrap_or_else(|| "dpu-conv.blob".into());
+            require_output_path(&path);
             let blob = zeolite::workload_dpu::build_dpu_blob(&zeolite::workload_dpu::DpuConfig {
                 input_name: "result.1",
                 output_name: "Conv_0",
@@ -599,6 +645,7 @@ fn main() {
                 .get(2)
                 .cloned()
                 .unwrap_or_else(|| "shave-convert.blob".into());
+            require_output_path(&path);
             let blob =
                 zeolite::workload_shave::build_shave_blob(&zeolite::workload_shave::ShaveConfig {
                     input_name: "result.1",
@@ -959,7 +1006,7 @@ fn main() {
             // CPU reference switches to the dequantized-code model, so
             // the run verifies the i4 class end-to-end: THE FIRST
             // HARDWARE GATE of the int4 format (recorded follow-up —
-            // this session has no device).
+            // no device available).
             // ZEOLITE_MM_BIAS=<f32> (stage22-qkv) writes a uniform bias
             // into every KG table word 3; ZEOLITE_MM_SCALE=<f32>
             // overrides the f16 class's word 2. Together they are the
@@ -4614,8 +4661,9 @@ fn main() {
                                                         );
                                                     } else {
                                                         // the VPUNN honest boundary:
-                                                        // the LLM's per-network ticks are
-                                                        // the cost-model session's
+                                                        // the LLM's per-network
+                                                        // ticks are the
+                                                        // cost-model's
                                                         // (libvpu_cost_model, the closed
                                                         // prebuilt). MILE-30: PINNED from
                                                         // the reference probe — the
@@ -4641,8 +4689,8 @@ fn main() {
                                                         // class (the distill IS a
                                                         // Qwen2.5-1.5B — identical io
                                                         // signature, so the DS key fired
-                                                        // for qwen with the OTHER
-                                                        // session's ticks). The qwen
+                                                        // for qwen with the DS
+                                                        // network's ticks). The qwen
                                                         // pin is keyed on the campaign
                                                         // namespace path token and
                                                         // extracted from the QWEN
@@ -11194,7 +11242,7 @@ fn run_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u
     use zeolite::vpu::command_queue::{self, Priority};
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // User IO buffers first (the DMA_MEM lesson, see the doc comment).
+        // User IO buffers first (the DMA_MEM ordering constraint, see the doc comment).
         let input_ptr = ctx.create_mem_alloc(
             COPY_SIZE,
             zeolite::vpu::buffer_object::BoType::CACHED_DMA,
@@ -11338,7 +11386,7 @@ fn run_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u
         }
 
         // Synchronize FIRST — queue teardown with an in-flight job makes the
-        // KMD abort it (the destroy-before-wait lesson; the C++ destroys
+        // KMD abort it (the C++ destroys
         // queues only at L0 context teardown, cmdqueue.cpp:75).
         let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
         assert!(
@@ -11660,7 +11708,7 @@ fn run_copy3(dump_ctx: bool) -> bool {
     }
 
     // Synchronize FIRST — queue teardown with an in-flight job makes the
-    // KMD abort it (the destroy-before-wait lesson; the C++ destroys queues
+    // KMD abort it (the C++ destroys queues
     // only at L0 context teardown, cmdqueue.cpp:75).
     let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
     assert!(

@@ -12,7 +12,7 @@
 //! KMD-call ordering is preserved exactly (plan rule 4): the managed
 //! destructor destroys the background queue BEFORE the default queue
 //! (cpp:167-172), and teardown only happens after the caller synchronized
-//! (the destroy-before-wait abort lesson).
+//! (destroying a queue before the wait aborts in-flight jobs).
 
 #![allow(dead_code)]
 

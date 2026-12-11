@@ -1,4 +1,4 @@
-//! mnist io-flags probe (gqa7 session): which NetworkInputs does our
+//! mnist io-flags probe (gqa7): which NetworkInputs does our
 //! final graph's DMA set actually access — the UpdateELFSectionFlags
 //! accessor set (the gqa7 flags change regressed mnist: its input-0
 //! DMA's src chain must resolve to io.NetworkInput.0).

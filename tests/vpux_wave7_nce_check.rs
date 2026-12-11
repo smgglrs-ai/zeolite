@@ -290,13 +290,13 @@ fn the_golden_blobs_carry_reference_dpu_tasks() {
 /// 3. THE PROOF-FLIP MECHANISM: a VPU.NCE.Eltwise on a corpus-shaped
 /// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
 /// crosses 26 members today) breaks the no-op proofs at the FIRST
-/// NCE-facing member. FOUR FLIPS LANDED: the ConvertOpToDMA +
-/// EnsureNCEOpsSizeRequirements session crossed the legality member;
-/// the SparsifyWeights session translated the weights-sparsity member;
-/// the DetectInPlaceEltwise session translated the in-place member (the
+/// NCE-facing member. FOUR FLIPS: ConvertOpToDMA +
+/// EnsureNCEOpsSizeRequirements carry the chain across the legality
+/// member; SparsifyWeights translates the weights-sparsity member;
+/// DetectInPlaceEltwise translates the in-place member (the
 /// probe's own NCE.Eltwise DECLINES — fitIntoCMX); the tiling-family
-/// session translated TilingStrategyAssignment's decision skeleton and
-/// derived the tilingStrategy-attr-absence no-ops — the probe's chain
+/// pass translates TilingStrategyAssignment's decision skeleton and
+/// derives the tilingStrategy-attr-absence no-ops — the probe's chain
 /// now advances to the workloads split: **VPU.SplitNCEOpsOntoWorkloads**
 /// (the genuinely-firing member whose VPU.DPU.Workload regions +
 /// minimumHardwareExecutionCost attrs the zdec2 reference dump pins).
@@ -417,8 +417,8 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     );
 }
 
-/// 5. THE CHAIN-CROSSING GATE (the DetectInPlaceEltwise + tiling-family
-/// session): with SparsifyWeights + RecomputeSparsityPtrs +
+/// 5. THE CHAIN-CROSSING GATE (DetectInPlaceEltwise + the tiling-family
+/// work): with SparsifyWeights + RecomputeSparsityPtrs +
 /// DetectInPlaceEltwise + TilingStrategyAssignment + the
 /// tilingStrategy-attr-absence members (OutputPipelineTiling /
 /// ApplyTiling / ConvolutionSplitOverInputChannel) TRANSLATED or
@@ -429,7 +429,7 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
 ///   threshold; the reference's own mnist dump shows the sparsified
 ///   SparseTensor weights), RecomputeSparsityPtrs patches the KG
 //   tables, and the chain crossed **VPU.TilingStrategyAssignment**
-///   (the stage28-mnist session: the whole tiling family TRANSLATED as
+///   (stage28-mnist: the whole tiling family TRANSLATED as
 ///   dump-proven corpus no-ops — IR byte-identical across TSA/
 ///   OutputPipelineTiling/ApplyTiling on all five entries; the
 ///   derivational decline: the builtin strategy table is empty on
@@ -454,7 +454,7 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let (_idx, res) =
             run_until_first_loud_member(&mut entries, &mut ctx, &PassContext::default());
         // ZDEC13 FLIP: VPU.EfficientIROrder's reorder arms are now
-        // TRANSLATED (the zdec13 session — the reference's own
+        // TRANSLATED (zdec13 — the reference's own
         // EfficientIROrder dumps pin the qk-conv move on zdec2; the
         // stage28 positional-identity proof held for mnist, so the
         // moves are no-ops there) — mnist-12 crosses the ENTIRE
@@ -986,7 +986,7 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
 }
 
 /// 6. THE ZDEC2 FULL-CONVERSION CROSSING (the Concat-rename unlock,
-/// the tiling-family session): with the IE.Concat -> VPU.Concat DRR
+/// the tiling-family work): with the IE.Concat -> VPU.Concat DRR
 /// rename (convert_layers_to_VPU.td:124-137) in the pattern set,
 /// zdec2's stage-2a chain COMPLETES ConvertLayers2VPU — the
 /// previously-recorded stage-25 blocker (the last unrenamed IE op

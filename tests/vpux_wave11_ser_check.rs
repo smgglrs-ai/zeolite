@@ -1,4 +1,4 @@
-//! The wave-11 SERIALIZATION session gate
+//! The wave-11 SERIALIZATION gate
 //! (docs/vpux-wave11-ser-report.md): the AddStartBarrier wiring (the
 //! golden-byte-proven synthesize arm), the Pure-declaration DCE, and
 //! the WLM-enqueue remainder (FindWlmEnqueueBarrierWithPages).
@@ -234,7 +234,7 @@ fn the_wlm_enqueue_attrs_match_the_golden_form() {
     // the start SyncDMA, the cos/sin + input NNDMAs, the SW.Kernel,
     // the FUSED result DMA) — the golden's 6-descriptor DMA form with
     // the fetch placeholder expanding into the 2 fetch descriptors at
-    // serialization (the FIN session's fetched form)
+    // serialization (the FIN fetched form)
     assert_eq!(tasks.len(), 7);
     let mut sw_enq = 0;
     for &t in &tasks {
@@ -310,7 +310,7 @@ fn the_rope_barrier_config_matches_the_golden_table() {
             ours.push((id, producers, consumers));
         }
     }
-    // FIN SESSION (the FuseLastCopy landing): ours IS the golden's
+    // FIN (the FuseLastCopy pass): ours IS the golden's
     // 4-entry table — the pre-fusion +1 barrier (the unfused
     // output-DDR copy's (4,1,1) entry) is folded away before the
     // barrier machinery runs
@@ -331,8 +331,8 @@ fn the_rope_barrier_config_matches_the_golden_table() {
         let real = e[8] as i64;
         golden.push((real, prod, cons));
     }
-    // THE PRE-FUSION FORM IS GONE (the FIN session's FuseLastCopy
-    // landing): ours IS the golden's FULL table — entry for entry
+    // THE PRE-FUSION FORM IS GONE (the FIN FuseLastCopy
+    // pass): ours IS the golden's FULL table — entry for entry
     assert_eq!(
         ours, golden,
         "ours == the golden's FULL 4-barrier table (the fused form)"
@@ -358,9 +358,9 @@ fn the_wlm_sections_are_byte_identical_to_the_golden() {
         let blob = std::fs::read(corpus_dir().join(format!("{entry}.blob"))).expect("golden");
         let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");
 
-        // FIN SESSION (the FuseLastCopy landing): the managedBarrier
+        // FIN (the FuseLastCopy pass): the managedBarrier
         // table is BACK TO BYTE-IDENTITY — the pre-fusion +1 barrier
-        // (the ncebuf session's honest regression) is folded away
+        // (the ncebuf regression) is folded away
         // before the WLM split, restoring the wave-11 gate in full
         let ours = zeolite::vpux::elf_out::wlm_sections::emit_managed_barrier_section(&ctx);
         let golden = &elf.find("program.managedBarrier").unwrap().data;

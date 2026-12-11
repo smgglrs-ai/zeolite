@@ -638,7 +638,7 @@ fn shave_exit_census_gate() {
         stdout3.contains("a=1530471000 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
-    // MILE-30: perf.metrics FLIPPED to OK (the pinned reference-session
+    // MILE-30: perf.metrics FLIPPED to OK (the pinned reference
     // ticks + activity factor) — 22 -> 21 diverging sections
     assert!(
         stdout3

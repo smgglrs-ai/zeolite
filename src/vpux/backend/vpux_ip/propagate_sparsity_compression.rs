@@ -16,7 +16,7 @@
 //!
 //! Substrate judgment (recorded): this substrate carries the
 //! SparsityCompressionAttr as the `sparsity_compression_*` ATTR set on
-//! the GroupSparseBuffer op (the sparsify session's convention) rather
+//! the GroupSparseBuffer op (the sparsify pass's convention) rather
 //! than a memref type field — the pass's retype maps to stamping the
 //! attr set on the const op and on every op of the downward chain
 //! (the value-level type change is not observable on this substrate:

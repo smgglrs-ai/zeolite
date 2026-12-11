@@ -1,4 +1,4 @@
-//! gqa8 session harness — closing the three interlocked roots
+//! gqa8 harness — closing the three interlocked roots
 //! (task order/count, allocation liveness reuse, constant band).
 
 use std::path::PathBuf;

@@ -9,7 +9,7 @@
 //! CMX subview feeding the conv directly, the child Copy(subview ->
 //! CMX) dies, and the parent Copy (CMX -> DDR) optimizes out when its
 //! only users are the subviews. THE LLM ARBITER (the reference's own
-//! member-boundary dumps, this session): entering the member
+//! member-boundary dumps): entering the member
 //! (ds31-opc-after.ir — AFTER OptimizeParallelCopies) Copy 16384 /
 //! SubView-in-DDR 5672 / SubView-in-CMX 4234 / memref.alloc 17314;
 //! AFTER (ds31-osc-after.ir) Copy 16020 (**-364 = 336 child copies +

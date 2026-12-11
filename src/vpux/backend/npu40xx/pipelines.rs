@@ -22,7 +22,7 @@
 //! - enableCompressWeightsBTC = false (NPU40XX VPUIP passes.hpp:44-45)
 //! - linearizeSchedule = false (VPUIP passes.hpp, DefaultHWOptionsDialectBase)
 //! - enableSEPtrsOperations / weights/activation sparsity — THE
-//!   CORRECTED RESOLUTION (stage27-sparse + this session): weights
+//!   CORRECTED RESOLUTION (stage27-sparse): weights
 //!   sparsity TRUE (public_options.hpp:66-67 cl::init(true)), SE ptrs
 //!   TRUE (arch >= NPU40XX), activation sparsity "auto" = enabled
 //!   (sparsity_utils.cpp:50-54) — the sparsity/SE members RUN (the
@@ -170,7 +170,7 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPU/transforms/passes/cost_model_analysis.cpp",
     ));
     // :66 — TileActShaveKernelTask (TRANSLATED — safeRunOnFunc
-    // :3353-3356 runs SwKernelRewriter; the zdec8/zdec9 session's
+    // :3353-3356 runs SwKernelRewriter; zdec8/zdec9's
     // tile_act_shave_kernel_task.rs is the superset translation: it
     // carries the RoPE cos/sin H-dim-sharing back-inference arm
     // (backInferSwKernelInputTile) that zdec2's rope tiling needs —
@@ -181,8 +181,8 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         crate::vpux::backend::vpux_ip::tile_act_shave_kernel_task::TileActShaveKernelTaskPass,
     )));
     // :71
-    // :71 — MovePureViewOpBeforeCopy (TRANSLATED, the stage27-m4fin
-    // session: the result-chain view hoist — the SubView/cast chain
+    // :71 — MovePureViewOpBeforeCopy (TRANSLATED, stage27-m4fin —
+    // the result-chain view hoist — the SubView/cast chain
     // moves before the copy-back onto the CMX source, the golden's
     // single strided result DMA's owner together with OptimizeCopies)
     v.push(BackendEntry::Pass(Box::new(
@@ -199,7 +199,7 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.OptimizeExpandSubview",
         "dialect/VPUIP/transforms/passes/optimize_expand_subview.cpp",
     ));
-    // MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) — the
+    // MNIST2 RECONCILE: TRANSLATED (stage28-mnist2) — the
     // Expand -> shared-zero-const ConcatView decomposition (member 420;
     // deferExpandToExpandDMA = false for the device compile — the
     // refdump ground truth: the mnist Expand becomes the ConcatView
@@ -231,8 +231,8 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPUIP/transforms/passes/convert_se_tables_to_constants.cpp — enableSEPtrsOperations=true; corpus no-op (no SE tables)",
     ));
     // :79-81 — PropagateSparsityCompression (enableWeightsSparsity =
-    // true, the corrected resolution — TRANSLATED, the stage27-m4fin
-    // session: the compression scheme stamped onto the sparsified
+    // true, the corrected resolution — TRANSLATED, stage27-m4fin:
+    // the compression scheme stamped onto the sparsified
     // const + the down chains)
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::propagate_sparsity_compression::PropagateSparsityCompressionPass,
@@ -246,7 +246,7 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         crate::vpux::backend::vpux_ip::ungroup_sparse_buffers::UngroupSparseBuffersPass,
     )));
     // :97-100 — OptimizeDMACopies + the optimize-copies sub-pipeline.
-    // TRANSLATED (the stage46-ds33 session): the edge-collector /
+    // TRANSLATED (stage46-ds33): the edge-collector /
     // copy-reuse-planner / edit-plan machinery, 1:1. THE LLM ARBITER
     // (the reference's own member dumps ds33-odc-{before,after}.ir):
     // the member is a NO-OP on the DeepSeek graph — the census rows
@@ -269,7 +269,7 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.InsertCopyForEltwiseInPlaceInput",
         "dialect/VPUIP/transforms/passes/insert_copy_for_eltwise_in_place_input.cpp",
     ));
-    // MNIST2 RECONCILE: TRANSLATED (the stage28-mnist2 session) —
+    // MNIST2 RECONCILE: TRANSLATED (stage28-mnist2) —
     // ConvertDMAViewLikeCopy fuses the Copy into the ConvertDMA (the
     // input chain's last owner: the head ConvertDMA writes the conv's
     // CMX SubView directly)
@@ -308,14 +308,14 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "VPUIP.ComputeSESizes",
         "dialect/VPUIP/transforms/passes/compute_se_sizes.cpp (onlyInputsConcatOverC=true) — act sparsity auto=enabled; corpus no-op (no SE forms)",
     ));
-    // :111 — FuseConstants (TRANSLATED, the stage27-m4fin session:
+    // :111 — FuseConstants (TRANSLATED, stage27-m4fin:
     // the golden's single-DMA packed weight constant — the fused
     // [KG table][compressed weights][sparsity map] const + ONE Copy +
     // the SubView/View chain replacing the per-piece Copies)
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::fuse_constants::FuseConstantsPass,
     )));
-    // :113-115 — Swizzling (TRANSLATED, the stage29-mnist4 session —
+    // :113-115 — Swizzling (TRANSLATED, stage29-mnist4 —
     // THE CONFIG CORRECTION: enableActivationSwizzling DEFAULTS TRUE
     // on NPU40XX (passes.hpp:47-48); the golden mnist's DeclareBuffers
     // carry swizzlingKey=5. The weights arm declines on the corpus
@@ -361,8 +361,8 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         crate::vpux::backend::vpux_ip::optimize_async_deps::OptimizeAsyncDepsPass,
     )));
     // :173-175 — PatchPopulateWeightTableWithShave (off)
-    // :150 — PatchWeightsTable (TRANSLATED, the stage27-m4fin
-    // session: the fused constant's KG-table word-0/word-1 pointer
+    // :150 — PatchWeightsTable (TRANSLATED, stage27-m4fin:
+    // the fused constant's KG-table word-0/word-1 pointer
     // patch — the relocateWeightsTablePointers semantics, the decoded
     // golden's CMX-relative addresses)
     v.push(BackendEntry::Pass(Box::new(
@@ -382,7 +382,7 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     )));
     // :158 — UnrollSwKernel (TRANSLATED; the per-run task split of the
     // tiled multi-run SW.Kernels + the listIndex stamping — the
-    // fifo-per-shave flag is ON for NPU40XX; the gqa6 session's module
+    // fifo-per-shave flag is ON for NPU40XX; the gqa6 module
     // is the same pass, kept under the master path)
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::unroll_sw_kernel::UnrollSwKernelPass,
@@ -416,8 +416,8 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         "dialect/VPUIP/transforms/passes/compute_halo_region_for_dpu_task_op.cpp",
     ));
     // :173-175 — FlattenSparseWeightsTypes (enableWeightsSparsity =
-    // true, the corrected resolution — TRANSLATED, the stage27-m4fin
-    // session: the sparse-typed weight-path values flatten to the u8
+    // true, the corrected resolution — TRANSLATED, stage27-m4fin:
+    // the sparse-typed weight-path values flatten to the u8
     // byte form)
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::flatten_sparse_weights_types::FlattenSparseWeightsTypesPass,
@@ -522,8 +522,8 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
         crate::vpux::backend::vpurt::insert_barrier_marking_end_of_descriptor_groups::InsertBarrierToMarkTheEndOfDescriptorGroupPass,
     )));
     // :300-305 — placeholder fetch DMAs (page modes only... PWLM_V0_1
-    // branch: AddPlaceholderFetchDMAsPWLM) — TRANSLATED (the fin
-    // session): the compute task-section descriptor-group fetches
+    // branch: AddPlaceholderFetchDMAsPWLM) — TRANSLATED (fin):
+    // the compute task-section descriptor-group fetches
     // (the wave-12 named residual; the first-2-groups arm — the corpus
     // queues pack into one execution group; the ≥3-groups
     // barrier-wiring arms are loud)
@@ -549,7 +549,7 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpurt::wlm_split_graph_to_pages::WlmSplitGraphToPagesPass,
     )));
-    // WlmLegalizeSplitGraphToPages — TRANSLATED (the gqa-4 session):
+    // WlmLegalizeSplitGraphToPages — TRANSLATED (gqa-4):
     // the page-split legalization owner, the missing piece behind the
     // gqa-3 AssignPhysicalBarriers deadlock (a task on PageN updating
     // a PageN+2 barrier cannot be programmed by the WLM pid-reuse
@@ -585,8 +585,8 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     )));
     // :337-339 — InsertShaveSubmitSkipDMAs/FindWlmEnqueueDmasBarrier
     // (FWLM_V1 only)
-    // :325-329 — UpdateSwKernelParams (TRANSLATED, the zdec8
-    // session, corpus-scoped: the SoftMax family's run-attrs rewrite —
+    // :325-329 — UpdateSwKernelParams (TRANSLATED, zdec8,
+    // corpus-scoped: the SoftMax family's run-attrs rewrite —
     // the packed dims/strides form; the dynamic-shape and the
     // exp_stabilized_precalc_max arms are loud gaps)
     v.push(BackendEntry::Pass(Box::new(

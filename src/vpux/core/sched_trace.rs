@@ -1,4 +1,4 @@
-//! ZDEC13 probe (session-private): an env-gated scheduler trace that
+//! ZDEC13 probe (dev-only): an env-gated scheduler trace that
 //! mirrors the reference compiler's LOG_TRACE output
 //! (`feasible-memory-scheduler-allocator` + `prefetch-data-ops` loggers)
 //! line-for-line, so our FeasibleAllocation rounds can be diffed

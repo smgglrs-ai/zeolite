@@ -26,7 +26,7 @@
 //!   NN_CMX=2 — getSwParamsLocationFromMemKind, sw_kernel_rewriter
 //!   :95-102: DDR->DDR, CMX_NN->NN_CMX)
 //!
-//! The two fin-session residuals are CLOSED (this session):
+//! The two fin residuals are CLOSED:
 //! 1. **dataAddr** — the CMX workspace address: the SW buffers are
 //!    FeasibleAllocation's VPURT.DeclareBuffer results; the address =
 //!    the buffer's byte_offset + the CMX base 0x40200000 (the golden

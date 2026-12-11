@@ -24,7 +24,7 @@
 //!   SparseBufferType; ours is the plain F16 filter shape).
 //! - compressConstWeightsType: the substrate's const carries the
 //!   compressed byte window directly (`content_bytes` — the sparsify
-//!   session's materialized form); the transform-flag flip changes
+//!   pass's materialized form); the transform-flag flip changes
 //!   only the const's inferred type, which no substrate reader
 //!   consumes post-fusion (the fused constant is a separate op).
 //! - flattenShapes: translated for real — the values whose defining

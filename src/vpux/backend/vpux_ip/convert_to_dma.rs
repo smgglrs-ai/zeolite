@@ -11,7 +11,7 @@
 //! `VPUIP.PermuteDMA` ops (zdec2-ConvertAsyncOpsToTasks-AFTER.ir
 //! :205/:479, port 0).
 //!
-//! THE CORRECTED ATTRIBUTION (this session): the zdec6 ledger's "the
+//! THE CORRECTED ATTRIBUTION: the zdec6 ledger's "the
 //! SW gap is isLegalAndBeneficialConvertToDMA's cost model / 8
 //! MemPermutes the reference runs as SW" was INVERTED — the golden
 //! runs ZERO MemPermute SW kernels; the 21-vs-13 SW task delta is

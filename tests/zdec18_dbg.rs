@@ -1,4 +1,4 @@
-//! zdec18 session harness — the five remaining zdec2 sections.
+//! zdec18 harness — the five remaining zdec2 sections.
 //! Private /tmp/opencode/zdec18_* probe names.
 
 mod common {

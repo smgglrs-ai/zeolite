@@ -1,7 +1,7 @@
 //! VPU.EfficientIROrder — dialect/VPU/transforms/passes/
 //! efficient_ir_order.cpp (518 l), 1:1 (corpus-scoped).
 //!
-//! THE SESSION RESULT (stage28-mnist): mnist-12 crosses the tiling
+//! THE RESULT (stage28-mnist): mnist-12 crosses the tiling
 //! family (dump-proven no-ops, tiling_strategy_assignment.rs) and
 //! stops HERE — five NCE compute ops trip the old no-op-or-gap form.
 //! The pass is now translated as the POSITIONAL-EFFECT check: every

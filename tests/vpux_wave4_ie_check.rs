@@ -296,7 +296,7 @@ fn zdec2_translated_stage_deltas() {
                 "zdec2 variadic-split stage delta (no-op + local DCE)"
             );
         } else if s.name.contains("PostImport: mlir.canonicalizer") {
-            // The full hook surface (session 4) + THE DUMP-DERIVED ROUND 2
+            // The full hook surface + THE DUMP-DERIVED ROUND 2
             // (2026-11-30): the MatMul canonicalization (TransposeInputs +
             // UseFullyConnected, matmul.cpp:282-287) fires here — the 13
             // 2D matmuls (every corpus MatMul except the 4D qk/pv quartet
@@ -383,7 +383,7 @@ fn zdec2_translated_stage_deltas() {
             .name
             .contains("ConvertToEfficientOps: convert-shape-to-4d")
         {
-            // The universal 4D-ification (the session-2 derivation, on
+            // The universal 4D-ification (the derivation, on
             // the post-canonicalizer const count): 13 2D matmuls x
             // (reshape_lhs + reshape_rhs + reshape_out + 1 folded rhs
             // const) = 39 R + 13 C; 4 Adds + 2 Multiplies x (1 target
@@ -443,12 +443,11 @@ fn zdec2_translated_stage_deltas() {
             // the q/kv reshape_out_0 collapses; the AR-fusion composition
             // fix — the fused AR carries its derived dim_mapping) and the
             // RoPE Multiply-target ARs folding into the re-fused chains.
-            // RE-PINNED (m4-DPU session): the stage26-gate merge's
+            // RE-PINNED (m4-DPU): the stage26-gate merge's
             // combined fold surface (round 7's IE.AffineReshape identity
             // fold in the greedy driver) eliminates 4 more wrap ARs at
             // this position than the pre-merge pin recorded — net
-            // 51->35 (was 51->39; the failure pre-existed this session,
-            // verified on the clean tree; the reference's own live exit
+            // 51->35 (was 51->39; the reference's own live exit
             // remains AR 43 at the executor, the middle-chain baseline
             // unchanged). STAGE29-ZDEC5: FuseAffineReshapes/FuseWithReshape
             // compose the as_fc output_reshape pairs earlier in the chain
@@ -500,11 +499,11 @@ fn zdec2_translated_stage_deltas() {
             // pass reaches the reference's ShapeCast 11 count HERE and
             // the Reorder/AR absorption runs deeper: Reorder 56->24,
             // AR 39->24, ShapeCast 0->11 (the ref's pre-conversion SC 11
-            // form — see the round-7 report). RE-PINNED (m4-DPU session,
+            // form — see the round-7 report). RE-PINNED (m4-DPU,
             // same pre-existing drift as the PAR pin above): the merged
             // fold surface nets AR 35->24 entering this pass (the −4
             // wrap-AR elimination at the PAR position carries through).
-            // RE-PINNED (zdec4 session, the AR layout model): with
+            // RE-PINNED (zdec4, the AR layout model): with
             // AffineReshapeDimsOrderOpModelForSW translated, the pv
             // filter_reshape ARs propagate the pre-Reorder order
             // (ReorderWithLayer, the 2026-12-01 pv-chain unlock) — the
@@ -541,7 +540,7 @@ fn zdec2_translated_stage_deltas() {
             // matmuls are 2D x 2D — a fixpoint of every converter.
             assert_eq!(d, "IE.Reshape: 0->12", "zdec2 batch-op-processing delta");
         } else if s.name.contains("propagate-transpose") {
-            // PROVEN no-op at pattern granularity (the session-4 reach
+            // PROVEN no-op at pattern granularity (the reach
             // analysis, now gate-enforced): the 8 Transposes feed
             // Reshape/MatMul chains — MoveThroughSoftmax needs the
             // SoftMax's input to BE the Transpose (it is the qk matmul's
@@ -846,7 +845,7 @@ fn zattn_and_mnist_translated_stage_deltas() {
             // STAGE28-GQA: the decomposed+decomposed-attention graph's
             // 4D-ification sweep (the RoPE rank-2 gathers, the mask
             // [4,4] Select, the eltwise chains — the TransposeConverter
-            // and SelectConverter landed this session carry the >4D
+            // and SelectConverter carry the >4D
             // arms); the old pin was the AttentionDMA path's product
             "IE.Reshape: 6->29, const.Declare: 7->13",
         ),
@@ -1356,7 +1355,7 @@ fn imported_inventories_match_the_frontend_gate() {
     let _ = OpId(0);
 }
 
-/// The ConvertToAffineReshape landing (session 4) FLIPPED the
+/// The ConvertToAffineReshape pass FLIPPED the
 /// propagate-affine-reshape INPUT inventory: the per-entry
 /// AffineReshape counts at the pass's pinned position (TRANSLATED in
 /// wave 6 — this pins what it CONSUMES; the wave-6 report derives what

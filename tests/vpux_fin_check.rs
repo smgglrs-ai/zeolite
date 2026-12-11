@@ -1,4 +1,4 @@
-//! The BACKEND-FINALIZATION session gate (docs/vpux-fin-report.md):
+//! The BACKEND-FINALIZATION gate (docs/vpux-fin-report.md):
 //! FuseLastCopy (the +1-barrier regression), the FetchDMA
 //! placeholders (the descriptor-group fetches), and ShaveCodeGen
 //! (corpus-scoped — the shave.params emitter + the honest boundary).
@@ -175,7 +175,7 @@ fn the_rope_shave_params_match_the_golden_headers() {
         // dataAddr (+0): FeasibleAllocation's CMX workspace — THE
         // GOLDEN'S EXACT WORDS (input 0x40218000, cos 0x40218400, sin
         // 0x40218500, the output 0x40218200 — the sortUsedBuffers
-        // packing). The fin-session residual is CLOSED.
+        // packing). The FIN residual is CLOSED.
         let golden_addrs = [0x4021_8000u64, 0x4021_8400, 0x4021_8500, 0x4021_8200];
         assert_eq!(
             u64at(o, 0),
@@ -262,7 +262,7 @@ fn the_rope_shave_params_match_the_golden_headers() {
 fn the_rope_fused_and_fetched_geometry() {
     let ctx = run_chain("zattn-rope");
     // the barrier count: 4 — THE GOLDEN'S (FuseLastCopy resolved the
-    // ncebuf session's +1 regression)
+    // ncebuf +1 regression)
     let n_barriers = ctx
         .walk_block(ctx.module_block())
         .into_iter()
@@ -300,7 +300,7 @@ fn the_rope_fused_and_fetched_geometry() {
     );
 
     // the managedBarrier table: BYTE-IDENTICAL (the wave-11 gate,
-    // restored — checked here as the fin session's summary)
+    // restored — checked here as the FIN summary)
     let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("reader");
     assert_eq!(

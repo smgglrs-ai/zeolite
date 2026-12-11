@@ -362,7 +362,7 @@ fn move_view_ops_into_async_regions(ctx: &mut IrContext, func_block: BlockId) {
         // getOuterViewLikeDeps: producers of body-op operands that live
         // OUTSIDE the body block and are pure view ops; dedup
         // (SmallPtrSet) + sorted by isBeforeInBlock (program order).
-        // CHAIN FIXPOINT (the stage27-m4fin session): the reference's
+        // CHAIN FIXPOINT (stage27-m4fin): the reference's
         // applyPatternsGreedily converges over the view CHAINS — a
         // cloned view's own operands (the SubView under a ViewOp) are
         // outer deps of the CLONE, so the scan repeats until no outer

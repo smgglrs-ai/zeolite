@@ -1,7 +1,7 @@
 //! FuseLastCopy — translated 1:1, corpus-scoped
 //! (dialect/VPUIP/transforms/passes/fuse_last_copy.cpp, 343 l).
 //!
-//! THE +1-BARRIER OWNER (the ncebuf session's honest regression): the
+//! THE +1-BARRIER OWNER (the ncebuf regression): the
 //! bufferized output chain [SHV copy-back Copy(CMX→DDR scratch),
 //! Copy(scratch → the net-result block arg)] collapses to the single
 //! fused result DMA the golden blobs carry — the copy-back's

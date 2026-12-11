@@ -1,4 +1,4 @@
-//! stage38-opt session harness — THE COMPLETE COMPILE-COST PROFILE
+//! stage38-opt harness — THE COMPLETE COMPILE-COST PROFILE
 //! (the optimization map): per-pass wall time over the zdec2 chain at
 //! NO threshold (every pass + read_model/import + emit_blob timed),
 //! plus the per-PHASE rollup. Private /tmp/opencode/opt38_* names.

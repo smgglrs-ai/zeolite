@@ -1,4 +1,4 @@
-//! stage28-zdec3 checks — the zdec2 closure-session pins (the Concat
+//! stage28-zdec3 checks — the zdec2 closure pins (the Concat
 //! bufferize unlock + the workloads-split net-equivalence verification).
 //!
 //! THE METHOD (the mission's item 2 verification): the reference's

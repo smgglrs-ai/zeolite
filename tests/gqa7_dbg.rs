@@ -1,4 +1,4 @@
-//! gqa7 session harness — the FINAL closing session for gqa-rot.
+//! gqa7 harness — the FINAL closing work for gqa-rot.
 //! Probes live here; the byte gate lands in tests/vpux_gate_check.rs
 //! (`the_gqa_full_blob_diff`) once the remaining owners close.
 
@@ -224,7 +224,7 @@ fn the_gqa_state_pin() {
     let report = zeolite::vpux::diff::diff_blobs(&blob, &golden);
     let out = zeolite::vpux::diff::render_report(&report);
     println!("{out}");
-    // the byte-identical set (the session's closures must hold)
+    // the byte-identical set (the closures must hold)
     for name in [
         "shave.text",
         "shave.data",

@@ -1,4 +1,4 @@
-//! gqa3 session debug harness — the members-165-240 transpose/AR fold
+//! gqa3 debug harness — the members-165-240 transpose/AR fold
 //! family bisect: dumps OUR gqa-rot chain's IR after EVERY IE-tail
 //! stage (result types + operand identities included) so the forms can
 //! be diffed against the reference dumps

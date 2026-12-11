@@ -1,4 +1,4 @@
-//! gqa6 session harness — the zdec7 CASCADE on gqa-rot: re-emit gqa's
+//! gqa6 harness — the zdec7 CASCADE on gqa-rot: re-emit gqa's
 //! blob under the merged master (ConvertToDMA now on it — the 2
 //! MemPermute SW kernels should convert to PermuteDMA like zdec2's)
 //! and measure the kernel-set delta close. The emitted blob is written

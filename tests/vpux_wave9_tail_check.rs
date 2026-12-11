@@ -166,7 +166,7 @@ Box::new(SwishFusionPass),
 /// blob's own task classes (task.dpu + task.dma, NO shave) prove the
 /// reference never had the SW.Kernel form — the round-2 chain is the
 /// faithful side of that comparison.
-/// NCE-BUFFERIZATION SESSION (2026-11-30): the MemPermute/Convolution
+/// NCE-BUFFERIZATION: the MemPermute/Convolution
 /// SW-model members landed — m4 crosses bufferization AND the tail in
 /// the SW form (the golden's DPU form remains the round-3 composition
 /// dependency: the reference NCE-converted the conv, our chain's
@@ -273,7 +273,7 @@ fn run_chain_prefix(name: &str) -> Option<(IrContext, &'static str, Vec<&'static
 /// carries isFinalBarrier.
 #[test]
 fn zattn_m4_final_barrier_is_marked() {
-    // NCE-BUFFERIZATION SESSION: m4 crosses the tail in the SW form —
+    // NCE-BUFFERIZATION: m4 crosses the tail in the SW form —
     // the final-barrier marking is back: the queue-last DMA update
     // (the net-result NNDMA) carries isFinalBarrier (barrier real id
     // 0, the reversed partial-WLM geometry the golden's table pins).
@@ -303,7 +303,7 @@ fn zattn_m4_final_barrier_is_marked() {
 /// BarrierMap layout is workload.rs:194-203).
 #[test]
 fn the_m4_barrier_config_matches_the_golden_table() {
-    // NCE-BUFFERIZATION SESSION: m4 crosses in the SW form — ours-side
+    // NCE-BUFFERIZATION: m4 crosses in the SW form — ours-side
     // table: 4 ConfigureBarriers with real ids 3-2-1-0 (the golden's
     // 4-entry geometry; bar[0] = the start barrier). The prod/cons
     // COUNTS and the WLM-enqueue content (wi=2/enq=1) are the DPU-form
@@ -325,7 +325,7 @@ fn the_m4_barrier_config_matches_the_golden_table() {
     // also removes this fixture's two equal-type CMX2CMX copies — the
     // same end state the full chain's later members reach (the m4
     // BLOB GATE stays IDENTICAL); 6 barriers on the fixture now.
-    // ZDEC7 RE-PIN: ConvertToDMA (translated this session — was a
+    // ZDEC7 RE-PIN: ConvertToDMA (now translated — was a
     // wave-6 gap) converts the fixture's 2 MemPermute SwKernels into
     // PermuteDMAs (the reference's own 40XX arm, convert_to_dma.cpp:
     // 546-551) — 6 -> 4 barriers, SW.Kernel 3 -> 1
@@ -379,7 +379,7 @@ fn task_segments(
 /// 3 layer ops: 1 SW.Kernel + 2 NNDMA → 3 VPURT tasks.
 #[test]
 fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
-    // NCE-BUFFERIZATION SESSION: m4 crosses the tail in the SW form:
+    // NCE-BUFFERIZATION: m4 crosses the tail in the SW form:
     // AddCopyBetweenSWKernelsAndNetworkIO inserts the input-side copy,
     // ConvertTransferOpsToDMAs turns both copies into NNDMA — the task
     // sequence [SyncDMA, input NNDMA, SW.Kernel, result NNDMA] (4
@@ -387,11 +387,11 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // item — the FetchDMA placeholders + the stage-2a composition).
     let (ctx, _stop, _skipped, _report) = m4_tail_state();
     let inv = inventory(&ctx);
-    // the FIN session's form: the placeholder FetchDMA task + the
+    // the FIN form: the placeholder FetchDMA task + the
     // fused result (one fewer NNDMA — FuseLastCopy collapsed the
     // output chain)
     // STAGE27-M4FIN RE-PIN: the result-chain copies fold — the
-    // OptimizeCopies CopyOpSequence (translated this session) collapses
+    // OptimizeCopies CopyOpSequence (now translated) collapses
     // the scratch-copy ladder the io copies formed on this SW-form
     // fixture: 12 -> 10 tasks, 7 -> 5 NNDMA, 10 -> 8 barriers, the
     // StaticAlloc scratch windows die with their copies (0 now).
@@ -415,7 +415,7 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     assert_eq!(inv.get("VPUIP.PermuteDMA"), None);
     // MILE-43 RE-PIN: the two marshalling PermuteCasts reach the tail
     // as before, but ConvertViewOpsToDeclarations (BT54, translated
-    // this session) converts them to VPURT.DeclareBuffer declarations
+    // now) converts them to VPURT.DeclareBuffer declarations
     // — the view→declaration world (the reference's own post-BT54
     // census: PermuteCast 2246→0). The m4 BLOB GATE stays IDENTICAL.
     assert_eq!(inv.get("VPUIP.PermuteCast"), None);
@@ -434,7 +434,7 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
         heads,
         vec![
             // the placeholder FetchDMA rides the queue head (the FIN
-            // session's fetched form — the golden's queue order); the
+            // fetched form — the golden's queue order); the
             // stage27-m4fin form: the input io-copy + the folded
             // result chain (2 NNDMA before the first SW.Kernel)
             // MNIST2 RE-PIN: CMXToCMXCopy's simple arm removed the two
@@ -459,7 +459,7 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
 /// proven dead, what owns divergence.
 #[test]
 fn the_m4_fire_analysis_report() {
-    // NCE-BUFFERIZATION SESSION: the fire-analysis classification over
+    // NCE-BUFFERIZATION: the fire-analysis classification over
     // the crossing SW-form m4 chain — the async family +
     // ConvertAsyncOpsToTasks ran (the report's ran list), the loud-gap
     // set unchanged (the DPU-form members stay loud).
@@ -469,7 +469,7 @@ fn the_m4_fire_analysis_report() {
         .iter()
         .any(|m| *m == "VPUIP.ConvertAsyncOpsToTasks"));
     assert!(report.ran.iter().any(|m| *m == "VPUIP.AddStartBarrier"));
-    // FeasibleAllocation is TRANSLATED now (the stage-26-gate session:
+    // FeasibleAllocation is TRANSLATED now (stage-26-gate:
     // the corpus-scoped CMX workspace allocation); it must RUN, not gap
     assert!(report.ran.iter().any(|m| *m == "VPUIP.FeasibleAllocation"));
 }
@@ -510,7 +510,7 @@ fn rope_and_gqa_rot_cross_the_tail() {
     // ZDEC7 RE-PIN: ConvertToDMA (was a wave-6 gap) converts this
     // fixture chain's MemPermute SwKernels into PermuteDMAs — the
     // queue mix shift re-fires AddStartBarrier's SyncDMA arm (the
-    // fixture chain is SHORTER than the gate session's XML chain,
+    // fixture chain is SHORTER than the gate's XML chain,
     // which eliminates the MemPermutes at the IE stage — the rope
     // FULL-BLOB BYTE GATE stays IDENTICAL on the real chain)
     assert_eq!(inv.get("VPUIP.SyncDMA"), Some(&1));

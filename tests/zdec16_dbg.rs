@@ -1,4 +1,4 @@
-//! zdec16 session harness — private /tmp/opencode/zdec16_* names. THE
+//! zdec16 harness — private /tmp/opencode/zdec16_* names. THE
 //! TABLE-BAND ORDER PROBE: the four si32 weights-table consts
 //! (loc root `.as_fc.as_convolution.expand_act_channels.aligned`)
 //! across OUR PatchWeightsTable — the pre-patch const set (post the

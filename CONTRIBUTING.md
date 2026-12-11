@@ -8,6 +8,22 @@ reordering, gates at every boundary, green at every commit). The code is
 a 1:1 translation of Intel's C++ UMD; style divergences from idiomatic
 Rust are usually deliberate fidelity, not sloppiness.
 
+## Comments
+
+Comments describe the code as it is, for a reviewer meeting it cold:
+what it does, why, and the invariants that pin it. C++ source citations
+(`driver.cpp:61-74`) are part of the translation discipline — keep them.
+
+Development process history does not belong in code comments: no
+session narrative, war stories ("this bit us twice"), lessons paid,
+past mistakes, or commit hashes. Code states the behavior and the
+constraint, not how we got there — e.g. `blob`'s overwrite guard says
+"the positional argument is an output path", not the story of the files
+that got clobbered. Process notes go in:
+- **the commit message** — git history is the record of what happened;
+- **`devlog.md`** — a gitignored local journal for working notes that
+  don't belong in either (see the stub in the repo root).
+
 ## Toolchain
 
 No `rust-toolchain.toml` is pinned, deliberately (same reasoning as

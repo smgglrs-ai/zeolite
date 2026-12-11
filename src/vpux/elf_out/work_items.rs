@@ -1,6 +1,6 @@
 //! The WLM work-item list — the enqueue-op model, 1:1 over the
 //! reference's VPUMI40XX enqueue chain as it behaves on the PWLM_V0_1
-//! corpora (the zdec11/round-11 sessions; the wave-11 model was the
+//! corpora (zdec11/round-11; the wave-11 model was the
 //! degenerate per-HW-queue form):
 //!
 //! - `AddEnqueueOps` (add_enqueue_ops.cpp): `addPredefinedEnqusFor

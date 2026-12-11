@@ -1,4 +1,4 @@
-//! gqa10 session harness — the cos-gather barrier-graph root.
+//! gqa10 harness — the cos-gather barrier-graph root.
 //! Probes: our wiring at the BarrierOptimization ENTRY vs the
 //! reference's gqa-split-entry.ir (the golden-build pre-BO dump).
 

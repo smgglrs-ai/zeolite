@@ -1,4 +1,4 @@
-//! gqa5 session harness — re-emit gqa-rot's blob under the NEW scheduler
+//! gqa5 harness — re-emit gqa-rot's blob under the NEW scheduler
 //! machinery (the stage30-mnist5 allocation rounds + task order +
 //! PrefetchDataOps that landed on master) and measure the cascade: how
 //! many of the gqa4 first-diff deltas moved. The emitted blob is written

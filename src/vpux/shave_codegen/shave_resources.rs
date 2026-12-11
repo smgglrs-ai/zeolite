@@ -2,7 +2,7 @@
 //! ELF/utils/utils.cpp `getKernelELF`/`getDataAndSizeOfElfSection`,
 //! the PRECOMPILED-KERNEL DELIVERY PATH 1:1.
 //!
-//! THE CHARACTERIZATION (unchanged from the fin session): the
+//! THE CHARACTERIZATION (unchanged from fin): the
 //! reference's ShaveCodeGen has two surfaces — the on-the-fly
 //! compilation pipeline (option-gated OFF in the golden config) and
 //! the precompiled-kernel delivery the goldens actually carry:
@@ -14,8 +14,8 @@
 //! `getDataAndSizeOfElfSection` extracts the named sections
 //! (".text", ".data"/".arg.data") from the ELF32 kernel image.
 //!
-//! THIS MODULE closes what the fin session named "the honest
-//! boundary": the bytes ARE derivable — the checked-out prebuild
+//! THIS MODULE closes the "honest boundary": the bytes ARE derivable —
+//! the checked-out prebuild
 //! files ARE the resource the reference build embeds, and the golden
 //! rope's shave.text/.data/.runtime are BYTE-IDENTICAL to their
 //! extraction:
@@ -257,7 +257,7 @@ mod tests {
     use super::*;
 
     /// THE DELIVERY GATE: the golden rope's shave payload words are the
-    /// prebuild extraction (the fin session's "honest boundary" closed).
+    /// prebuild extraction (the "honest boundary" closed).
     #[test]
     fn the_prebuild_extractions_match_the_golden_rope_sections() {
         // shave.text: rope_ilv .text (0x1130) + 128 pad = 0x11b0

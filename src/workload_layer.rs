@@ -394,7 +394,7 @@ impl QwenLayerSpec {
 
 // --- the weights (shared by the blob builder and the CPU reference) ------------------
 
-/// A small deterministic mixer (the session's LCG shape).
+/// A small deterministic LCG mixer.
 fn mix3(a: u32, b: u32, c: u32) -> u32 {
     let mut state =
         a.wrapping_mul(0x27D4_EB2F) ^ b.wrapping_mul(0x9E37_79B9) ^ c.wrapping_mul(0x85EB_CA6B);

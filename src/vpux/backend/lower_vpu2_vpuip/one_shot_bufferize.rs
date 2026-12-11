@@ -466,8 +466,8 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // BF16/F16 only) routes the f32->f16 Convert onto the DMA form;
         // every other Convert (the si32->i64 index casts, the f16->f32
         // sink) takes the SW-layer arm.
-        // MNIST2 RECONCILE: the DMA form is TRANSLATED (the stage28-mnist2
-        // session — bufferize_vpu_ops_interface.cpp:152-170):
+        // MNIST2 RECONCILE: the DMA form is TRANSLATED (stage28-mnist2
+        // — bufferize_vpu_ops_interface.cpp:152-170):
         // allocateBuffers(individualBuffers=false) + ConvertDMAOp::create
         // + copyLoopAttributes (none on the corpus — no tiling loop
         // attrs exist on a plain Convert)

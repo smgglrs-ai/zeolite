@@ -3,13 +3,13 @@
 //! cleanup set via collectOpsAndApplyPatterns (:2464-2469), then the
 //! ReorderOp canonicalization greedily (:2471-2475).
 //!
-//! This session lands the DRIVER + the two patterns the corpus exercises
+//! This pass lands the DRIVER + the two patterns the corpus exercises
 //! first — [`FuseReorders`] (the ReorderOp tablegen canonicalization,
 //! rewriters/reorder.td:19-25) and [`ReorderWithLayer`] (:1574-1686, the
 //! LayoutInfoOp interface pattern that absorbs a Reorder into the
 //! consumer layer) — plus loud matcher gates for the rest
 //! ([`OPTIMIZE_REORDERS_GAPS`]). The remaining rewrites are the honest
-//! remainder with their fire analysis in the session report.
+//! remainder with their fire analysis.
 
 use crate::vpux::dialect::ie;
 use crate::vpux::dialect::layout_info::{
@@ -23,7 +23,7 @@ use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 /// The wave-4 loud-gate list — ALL THIRTEEN members (plus the cleanup
-/// trio) were translated 2026-11-29 (wave-6 session); the list stays as
+/// trio) were translated 2026-11-29 (wave-6); the list stays as
 /// the historical record of the wave-4 remainder:
 // ---------------------------------------------------------------------------
 // IE::ReorderOp::getCanonicalizationPatterns — rewriters/reorder.td:19-25

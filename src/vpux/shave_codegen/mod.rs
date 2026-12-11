@@ -60,7 +60,7 @@
 //! - the params blob: [`shave_params`] (the sw_kernel_rewriter.cpp
 //!   MemRefData serialization, gated against the golden rope);
 //! - the range/invocation descriptors: elf_out/task_sections.rs
-//!   (wave 12 + the fin session — the masks now EXACT);
+//!   (wave 12 + fin — the masks now EXACT);
 //! - code_size: remains 0 on our chain with the boundary named (the
 //!   golden's 0x1130 is the compiled text's size —
 //!   `getBinarySize` = getKernelELF(...).size(),

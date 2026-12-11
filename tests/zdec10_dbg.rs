@@ -1,5 +1,5 @@
-//! zdec10 session harness — private /tmp/opencode/zdec10_* names (the
-//! parallel-session clobber rule). The graph dump at the
+//! zdec10 harness — private /tmp/opencode/zdec10_* names (so parallel
+//! runs cannot clobber one another). The graph dump at the
 //! OptimizeParallelCopies position (the 8-vs-2 cos/sin copy root).
 
 use std::path::PathBuf;
@@ -341,7 +341,7 @@ fn crate_vpux_const_bytes(
 }
 
 /// The gqa-rot graph at the OptimizeParallelCopies position — the
-/// copies BEFORE/AFTER the pass (the parallel-session regression
+/// copies BEFORE/AFTER the pass (the regression
 /// probe: the pass must not drop SHV tasks on gqa).
 #[test]
 fn zdec10_gqa_copies_at_parallel_position() {
@@ -426,7 +426,7 @@ fn zdec10_gqa_copies_at_parallel_position() {
 
 /// THE FULL-BLOB DIFF (the mission gate, probe form): the emission +
 /// the structure-aware report vs the golden (the zdec7/zdec9 form,
-/// at this session's HEAD).
+/// at the current HEAD).
 #[test]
 fn zdec10_the_full_blob_diff() {
     let dir = corpus_dir().join("corpus");

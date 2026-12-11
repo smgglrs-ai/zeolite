@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- zeolite crystal cluster — pale blue/white prismatic crystals -->
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="z-light" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#EAF6FB"/>
+      <stop offset="1" stop-color="#9CC8DC"/>
+    </linearGradient>
+    <linearGradient id="z-mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#B9DCEA"/>
+      <stop offset="1" stop-color="#6FA6BF"/>
+    </linearGradient>
+    <linearGradient id="z-deep" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8FBED3"/>
+      <stop offset="1" stop-color="#3E7A99"/>
+    </linearGradient>
+  </defs>
+  <!-- back crystal (tall, right) -->
+  <polygon points="620,120 760,180 800,430 700,560" fill="url(#z-mid)" stroke="#3E7A99" stroke-width="6" stroke-linejoin="round"/>
+  <polygon points="620,120 760,180 690,300" fill="#EAF6FB" opacity="0.7"/>
+  <!-- left crystal -->
+  <polygon points="380,200 520,150 560,420 470,520" fill="url(#z-light)" stroke="#3E7A99" stroke-width="6" stroke-linejoin="round"/>
+  <polygon points="380,200 520,150 460,290" fill="#FFFFFF" opacity="0.8"/>
+  <!-- center crystal (front, largest) -->
+  <polygon points="250,420 470,350 640,430 610,760 420,900 280,780" fill="url(#z-deep)" stroke="#2C6480" stroke-width="8" stroke-linejoin="round"/>
+  <polygon points="250,420 470,350 470,560 330,600" fill="url(#z-light)" opacity="0.85"/>
+  <!-- facet seams -->
+  <polyline points="470,350 470,560 610,760" fill="none" stroke="#2C6480" stroke-width="5" opacity="0.6"/>
+  <polyline points="470,560 330,600 280,780" fill="none" stroke="#2C6480" stroke-width="5" opacity="0.6"/>
+  <!-- small foreground chip -->
+  <polygon points="560,700 680,660 740,800 640,880" fill="url(#z-light)" stroke="#3E7A99" stroke-width="5" stroke-linejoin="round"/>
+</svg>

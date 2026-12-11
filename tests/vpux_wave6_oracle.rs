@@ -725,7 +725,7 @@ fn build_characterization() -> String {
             ];
             for (sname, mut s) in async_stages {
                 // the same BLOCKED discipline the 27-29 tail uses. NOTE
-                // (m4-DPU session): this section is the ORACLE's
+                // (m4-DPU): this section is the ORACLE's
                 // short-cut tail (the async pipeline + ConvertAsyncOpsTo
                 // Tasks DIRECTLY after 29) — the real DefaultHW tail
                 // runs AddCopyBetweenSWKernelsAndNetworkIO +

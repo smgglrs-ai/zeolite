@@ -1,4 +1,4 @@
-//! gqa9 session harness — the scheduler order walk, the band
+//! gqa9 harness — the scheduler order walk, the band
 //! declare-order, and the LinearScan liveness reuse (the three final
 //! roots to the 311384-B byte gate).
 

@@ -1,5 +1,5 @@
 //! Swizzling — dialect/VPUIP/transforms/passes/swizzling.cpp (942 l),
-//! CORPUS-SCOPED 1:1 (the stage29-mnist4 session — the named owner of
+//! CORPUS-SCOPED 1:1 (stage29-mnist4 — the named owner of
 //! the swizzled DPU addresses).
 //!
 //! THE CONFIG CORRECTION (the wave-6 resolution was wrong):

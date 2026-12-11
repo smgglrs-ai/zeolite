@@ -1,4 +1,4 @@
-//! mnist6 session debug harness — the barrier real-id permutation hunt.
+//! mnist6 debug harness — the barrier real-id permutation hunt.
 //!
 //! Runs the full mnist-12 chain and dumps the post-tail barrier state
 //! (ConfigureBarrier ids/pages/locs, the task order with wait/post id

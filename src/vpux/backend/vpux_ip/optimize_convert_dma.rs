@@ -1,5 +1,5 @@
 //! VPUIP.OptimizeConvertDMAOp — dialect/VPUIP/transforms/passes/
-//! optimize_convert_dma.cpp, translated (the stage28-mnist2 session).
+//! optimize_convert_dma.cpp, translated (stage28-mnist2).
 //!
 //! `ConvertDMAViewLikeCopy` (:76-166): a single-use ConvertDMA whose
 //! user chain is pure view ops (each single-use, one operand) ending

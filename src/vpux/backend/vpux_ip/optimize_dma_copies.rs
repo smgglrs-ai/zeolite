@@ -26,7 +26,7 @@
 //! DDR→CMX_NN, feeds a zero-offset NCEClusterTask WEIGHT TABLE
 //! (getIsZeroOffsetWeightsTable + the operand IS the weight_table
 //! slot), and its input view chain roots at a Const::DeclareOp.
-//! THE LLM ARBITER (the reference's own member dumps, this session):
+//! THE LLM ARBITER (the reference's own member dumps):
 //! the DeepSeek graph entering BT13 carries 113 weight_table operands
 //! but ZERO is_zero_offset_weights_table unit props (the AVEPOOL/CONV
 //! NCEClusterTasks of the LLM never stamp it) — the approval gate

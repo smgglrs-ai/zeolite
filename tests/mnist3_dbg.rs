@@ -1,4 +1,4 @@
-//! mnist3 session debug harness — the owner-closure probes (the five
+//! mnist3 debug harness — the owner-closure probes (the five
 //! named remainder owners). NOT a gate: loose assertions, the
 //! deliverable is the printed/dumped state.
 

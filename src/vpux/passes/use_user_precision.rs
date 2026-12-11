@@ -15,7 +15,7 @@
 //!   = the output DataInfo's location — UnknownLoc when the net info
 //!   is absent).
 //!
-//! THE MNIST-12 FORM (the stage28-mnist2 session's owner): the network
+//! THE MNIST-12 FORM (stage28-mnist2): the network
 //! input is f32 (DataInfo "Input3" : tensor<1x1x28x28xf32>) while
 //! ConvertPrecisionToFP has re-typed the body to f16 — this pass
 //! restores the f32 ARG and materializes the head IE.Convert(f32->f16)

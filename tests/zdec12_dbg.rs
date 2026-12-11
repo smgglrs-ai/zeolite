@@ -1,5 +1,5 @@
-//! zdec12 session harness — private /tmp/opencode/zdec12_* names (the
-//! parallel-session clobber rule). The FFN-tail root bisect: dumps OUR
+//! zdec12 harness — private /tmp/opencode/zdec12_* names (so parallel
+//! runs cannot clobber one another). The FFN-tail root bisect: dumps OUR
 //! post-BarrierOptimization graph in the SAME format as the tree-r6
 //! 221_777 oracle (/tmp/opencode/ref_777_graph.txt) — per-barrier
 //! producer/consumer censuses with task labels — plus the pre-BO

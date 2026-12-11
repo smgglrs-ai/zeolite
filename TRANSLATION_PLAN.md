@@ -16,15 +16,15 @@ Reference checkouts (read-only):
 |---|---|---|
 | uapi | `DRIVER/umd/.../linux/include/uapi/drm/ivpu_accel.h` | `uapi.rs` — translated, needs audit vs constants |
 | fw cmds | `DRIVER/umd/.../firmware/include/api/vpu_jsm_job_cmd_api.h` | `fw.rs` — translated, audit |
-| driver api/os/device/BO | `DRIVER/umd/vpu_driver/source/{os_interface,device,memory}` | **MISSING** — `device.rs`/`bo.rs` are hand-written approximations |
+| driver api/os/device/BO | `DRIVER/umd/vpu_driver/source/{os_interface,device,memory}` | **TRANSLATED** (Stage 1): `src/vpu/{driver_api,os_interface,null_interface,device_factory,device,hw_info,buffer_object,log}.rs` + `hw/{vpu37xx,vpu40xx}.rs`; `device.rs`/`bo.rs` keep public compat shims only (Stage 4 deleted their hand-written internals) |
 | commands + cmdbuf + job | `DRIVER/umd/vpu_driver/source/command/*` (non-trace) | `src/vpu/command/**` — translated 1:1 (Stage 2), wired into the exec path (Stage 4); `cmd.rs` remains only for the legacy kmd-test `copy` path |
 | context + queues | `DRIVER/umd/vpu_driver/source/device/{vpu_device_context,vpu_command_queue}.cpp` | `src/vpu/{device_context,command_queue}.rs` — translated 1:1 (Stage 3), THE context/queue of the exec path |
-| tracing | `command_buffer_trace`, `vpu_driver_ioctl_trace`, `trace_perfetto` (~860 l) | **MISSING** |
+| tracing | `command_buffer_trace`, `vpu_driver_ioctl_trace`, `trace_perfetto` (~860 l) | **TRANSLATED** (Stage 6): `src/vpu/trace/{command_buffer_trace,ioctl_trace,perfetto}.rs`; perfetto is behind the `tracing` cargo feature (compile-time no-ops without it) |
 | elf reader/writer | `ELF/core/{src,include}` (3,129 l) | `src/elf/{types,utils,writer,reader,accessor}.rs` — translated 1:1 (Stage 5); the blob flows through `elf::writer::Writer`; Reader/AccessManager moved from vpux_loader.rs (re-exported) |
 | elf_parser | `DRIVER/umd/level_zero_driver/source/ext/elf_parser.cpp` | `elf_parser.rs` — translated 1:1; DriverBufferManager/DriverAccessManager implemented over the Stage-3 context (Stage 4) |
 | vpux_hpi | `ELF/hpi_component/*` | `vpux_hpi.rs` — translated 1:1, drives vpux_loader through the elf::BufferManager/AccessManager (Stage 4 stand-in deletion) |
 | vpux_loader | `ELF/loader/src/vpux_loader.cpp` | `vpux_loader.rs` — translated 1:1, THE loader of the exec path (Stage 4) |
-| L0 api+source | `DRIVER/umd/level_zero_driver/{api,source}` (18,440 l non-trace) | **MISSING** |
+| L0 api+source | `DRIVER/umd/level_zero_driver/{api,source}` (18,440 l non-trace) | **TRANSLATED** (Stage 7, STATUS: MET 2026-11-26): `src/l0/**` — the DDI tables, driver/context/device/queue objects, graphs, metrics/profiling (`zet`/`zes`/`zex`), disk cache; the drop-in `libze_intel_npu.so.1` surface (145 exported symbols) |
 | npu_compiler leaf crates | `npu_compiler/src/{npu_bytecode_utils, vpux_utils(core), vpux_driver_compiler}` @ 0ce4ad625 | **npuc stage19-vpux-leaf (2026-11-29)**: `src/npu_vm/` (all 14 bytecode files), `src/vpux_utils/` (core; ov/ + profiling/ deferred), `src/vcl/` + `tools/zeolite-vcl` (the vcl C ABI shell cdylib, soname libopenvino_intel_npu_compiler.so; compile deferred to the frontend wave). Gate: `cargo test --test vpux_leaf_check`. Report: docs/vpux-leaf-report.md. NOTE: the DPU field encodings are NOT in npu_bytecode_utils (that's the 'NPUByte\0' VM container) — they live in vpux_compiler/**, a future wave |
 
 ## Hard rules (each one is a bug we already paid for)
@@ -4971,15 +4971,15 @@ Reference checkouts (read-only):
 |---|---|---|
 | uapi | `DRIVER/umd/.../linux/include/uapi/drm/ivpu_accel.h` | `uapi.rs` — translated, needs audit vs constants |
 | fw cmds | `DRIVER/umd/.../firmware/include/api/vpu_jsm_job_cmd_api.h` | `fw.rs` — translated, audit |
-| driver api/os/device/BO | `DRIVER/umd/vpu_driver/source/{os_interface,device,memory}` | **MISSING** — `device.rs`/`bo.rs` are hand-written approximations |
+| driver api/os/device/BO | `DRIVER/umd/vpu_driver/source/{os_interface,device,memory}` | **TRANSLATED** (Stage 1): `src/vpu/{driver_api,os_interface,null_interface,device_factory,device,hw_info,buffer_object,log}.rs` + `hw/{vpu37xx,vpu40xx}.rs`; `device.rs`/`bo.rs` keep public compat shims only (Stage 4 deleted their hand-written internals) |
 | commands + cmdbuf + job | `DRIVER/umd/vpu_driver/source/command/*` (non-trace) | `src/vpu/command/**` — translated 1:1 (Stage 2), wired into the exec path (Stage 4); `cmd.rs` remains only for the legacy kmd-test `copy` path |
 | context + queues | `DRIVER/umd/vpu_driver/source/device/{vpu_device_context,vpu_command_queue}.cpp` | `src/vpu/{device_context,command_queue}.rs` — translated 1:1 (Stage 3), THE context/queue of the exec path |
-| tracing | `command_buffer_trace`, `vpu_driver_ioctl_trace`, `trace_perfetto` (~860 l) | **MISSING** |
+| tracing | `command_buffer_trace`, `vpu_driver_ioctl_trace`, `trace_perfetto` (~860 l) | **TRANSLATED** (Stage 6): `src/vpu/trace/{command_buffer_trace,ioctl_trace,perfetto}.rs`; perfetto is behind the `tracing` cargo feature (compile-time no-ops without it) |
 | elf reader/writer | `ELF/core/{src,include}` (3,129 l) | `src/elf/{types,utils,writer,reader,accessor}.rs` — translated 1:1 (Stage 5); the blob flows through `elf::writer::Writer`; Reader/AccessManager moved from vpux_loader.rs (re-exported) |
 | elf_parser | `DRIVER/umd/level_zero_driver/source/ext/elf_parser.cpp` | `elf_parser.rs` — translated 1:1; DriverBufferManager/DriverAccessManager implemented over the Stage-3 context (Stage 4) |
 | vpux_hpi | `ELF/hpi_component/*` | `vpux_hpi.rs` — translated 1:1, drives vpux_loader through the elf::BufferManager/AccessManager (Stage 4 stand-in deletion) |
 | vpux_loader | `ELF/loader/src/vpux_loader.cpp` | `vpux_loader.rs` — translated 1:1, THE loader of the exec path (Stage 4) |
-| L0 api+source | `DRIVER/umd/level_zero_driver/{api,source}` (18,440 l non-trace) | **MISSING** |
+| L0 api+source | `DRIVER/umd/level_zero_driver/{api,source}` (18,440 l non-trace) | **TRANSLATED** (Stage 7, STATUS: MET 2026-11-26): `src/l0/**` — the DDI tables, driver/context/device/queue objects, graphs, metrics/profiling (`zet`/`zes`/`zex`), disk cache; the drop-in `libze_intel_npu.so.1` surface (145 exported symbols) |
 | npu_compiler leaf crates | `npu_compiler/src/{npu_bytecode_utils, vpux_utils(core), vpux_driver_compiler}` @ 0ce4ad625 | **npuc stage19-vpux-leaf (2026-11-29)**: `src/npu_vm/` (all 14 bytecode files), `src/vpux_utils/` (core; ov/ + profiling/ deferred), `src/vcl/` + `tools/zeolite-vcl` (the vcl C ABI shell cdylib, soname libopenvino_intel_npu_compiler.so; compile deferred to the frontend wave). Gate: `cargo test --test vpux_leaf_check`. Report: docs/vpux-leaf-report.md. NOTE: the DPU field encodings are NOT in npu_bytecode_utils (that's the 'NPUByte\0' VM container) — they live in vpux_compiler/**, a future wave |
 
 ## Hard rules (each one is a bug we already paid for)

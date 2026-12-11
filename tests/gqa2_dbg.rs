@@ -1,4 +1,4 @@
-//! gqa2 session debug harness — dumps OUR gqa-rot chain's IR at the
+//! gqa2 debug harness — dumps OUR gqa-rot chain's IR at the
 //! pinned boundaries so the forms can be diffed against the reference
 //! dumps (~/.cache/zeolite/refdump/zattn-gqa-rot.BEFORE.ir). NOT a
 //! gate: the deliverable is the printed IR. Modeled on mnist2_dbg.rs.

@@ -198,7 +198,7 @@ fn vpu_default_hw_pipeline_is_pinned_with_the_corrected_options() {
 }
 
 /// 2. THE FIRE ANALYSIS MADE EXECUTABLE — NOW THE COMPLETION GATE (the
-/// tiling-family session): with TilingStrategyAssignment translated
+/// tiling-family work): with TilingStrategyAssignment translated
 /// (the decision skeleton — the dump-proven no-op) and
 /// OutputPipelineTiling/ApplyTiling/ConvolutionSplitOverInputChannel
 /// derived no-ops (the tilingStrategy-attr absence), the DefaultHW
@@ -209,7 +209,7 @@ fn vpu_default_hw_pipeline_is_pinned_with_the_corrected_options() {
 #[test]
 fn corpus_entries_stop_at_their_named_binding_member() {
     // (entry, expected stop member, expected stop reason) — the
-    // stage28-mnist session flipped the board: the whole tiling family
+    // stage28-mnist: the whole tiling family
     // (TilingStrategyAssignment + OutputPipelineTiling + ApplyTiling)
     // is TRANSLATED as dump-proven corpus no-ops (IR byte-identical
     // across the family on all five entries — scripts/vpux-refdump.sh
@@ -296,9 +296,9 @@ fn corpus_entries_stop_at_their_named_binding_member() {
         } else {
             // m4/rope: the stage's only IR changes are the TRANSLATED
             // AdjustMemorySpace firing (the post-tiling member —
-            // before this session the chain stopped at TSA so the
+            // before AdjustMemorySpace the chain stopped at TSA so the
             // copies never appeared here; the member is the
-            // dump-proven DDR→CMX move the stage27 sessions pinned)
+            // dump-proven DDR→CMX move pinned in stage27)
             // and the MILE-21 canonicalizer-slot MP fold: the DHW
             // canonicalizer carries the VPU.MemPermute→PermuteCast
             // pattern (the reference's own default-canonicalizer

@@ -1,4 +1,4 @@
-//! zdec15 session harness — private /tmp/opencode/zdec15_* names. THE
+//! zdec15 harness — private /tmp/opencode/zdec15_* names. THE
 //! CONSTANT-BAND ORDER PROBE: dump the const.Declare band walk (the
 //! collect_constant_slots order: loc, byte size, the DMA tasks that
 //! read each const) + the DMA task order with locs, to pinpoint where

@@ -1,4 +1,4 @@
-//! THE BYTE-GATE SESSION (stage26-gate) — the full-blob emission +
+//! THE BYTE-GATE (stage26-gate) — the full-blob emission +
 //! `zeolite vpux-diff` per corpus entry: the final divergence ledger
 //! at byte granularity (docs/vpux-gate-report.md).
 
@@ -41,11 +41,10 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     // THE FULL PINNED IE CHAIN (the wave-6 oracle's stage list — the
-    // single source of the pipeline composition; the m4-DPU session's
-    // bisect: the gate session's condensed list omitted the members
-    // 13e-23r, so m4's conv entered ConvertIEToVPUNCE in the raw NCHW
+    // single source of the pipeline composition): without the members
+    // 13e-23r m4's conv enters ConvertIEToVPUNCE in the raw NCHW
     // OC-8 form (no ConvertBatchedLayerTo1N batch wrap, no
-    // ExpandActivationChannels OC pad) and failed the NCE legality
+    // ExpandActivationChannels OC pad) and fails the NCE legality
     // checks — the SW-vs-DPU divergence's owner. The reference's own
     // m4 trace pins the two: the [4,128,1,1]->[1,128,4,1] transpose
     // wrap is ConvertBatchedLayerTo1N's product (the live dump after
@@ -349,7 +348,7 @@ fn the_m4_full_blob_diff() {
     let perf = PerfInput {
         ticks: [[148; 5], [121; 5], [102; 5], [89; 5], [78; 5]],
         // the golden's exact activity word (0x3a2673dd = 0.00063496624
-        // — the round 0.000635 the gate session pinned misses the
+        // — the round 0.000635 misses the
         // f32 bits; the value is a pinned VPUNN-boundary input)
         activity_factor: 0.0006349662435241044,
     };
@@ -360,7 +359,7 @@ fn the_m4_full_blob_diff() {
     let rendered = zeolite::vpux::diff::render_report(&report);
     std::fs::write("/tmp/opencode/m4_diff.txt", &rendered).unwrap();
     println!("{rendered}");
-    // THE M4 BYTE GATE (the stage27-m4fin session): the full-chain
+    // THE M4 BYTE GATE (stage27-m4fin): the full-chain
     // emission is IDENTICAL to the golden — every section, every byte
     // (rope's own gate is the same form)
     assert!(
@@ -411,7 +410,7 @@ fn the_m4_compile_perf() {
     .unwrap();
 }
 
-/// THE MNIST FULL-BLOB GATE (the stage30-mnist6 session): the full-chain
+/// THE MNIST FULL-BLOB GATE (stage30-mnist6): the full-chain
 /// emission is IDENTICAL to the golden — every section, every byte of
 /// the 86000-B blob. The six content diffs the stage30-mnist5 report
 /// tabled are closed: (1) the barrier-word family — the
@@ -427,7 +426,7 @@ fn the_m4_compile_perf() {
 /// MEMORY-ordered buffer, the reorder at the storage granularity);
 /// (3) the MetadataSection's mOVResults tensor_names — the Result
 /// layer's output_names xml attr.
-// MNIST6 RECONCILE: additive — the gqa5/zdec7 sessions' entries follow
+// MNIST6 RECONCILE: additive — the gqa5/zdec7 entries follow
 // their own gates below.
 #[test]
 fn the_mnist_full_blob_diff() {
@@ -551,8 +550,8 @@ fn the_mnist_compile_perf() {
 }
 
 /// THE MNIST-12 ENTRY (stage28-mnist): the chain crosses the whole
-/// VPU DefaultHW stage (the tiling family + EfficientIROrder landed
-/// this session), bufferizes into the 5-NCEClusterTask VPURT graph
+/// VPU DefaultHW stage (the tiling family + EfficientIROrder),
+/// bufferizes into the 5-NCEClusterTask VPURT graph
 /// (3 CONV + 2 MAXPOOL = the golden's task count, the fused-weight
 /// constants + the sparsity maps), and the tail runs to
 /// VPUIP.StaticAllocationDDR — where the INPUT-CHAIN divergence
@@ -657,7 +656,7 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
         .run(&mut ctx, &pc)
         .unwrap();
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
-    // THE TAIL NOW RUNS TO COMPLETION (the stage28-mnist2 session:
+    // THE TAIL NOW RUNS TO COMPLETION (stage28-mnist2:
     // ConvertExpand decomposed the EAC Expand into the shared-zero-
     // const ConcatView chain — no DDR staging Expand outbuff exists,
     // StaticAllocationDDR passes)

@@ -40,7 +40,7 @@
 //! express. The KV history is DMA'd in every step (the DDR round-trip
 //! read) but not yet consumed by compute — rung 4's QK^T/PV reads it.
 //!
-//! NUMERICS CONTRACT (bit-exact by construction, the session standard):
+//! NUMERICS CONTRACT (bit-exact by construction):
 //! integer token inputs in [-4,4) x dyadic GEMM weights in [-8,8) x 2^-8
 //! — every product and f32 partial sum is exact (numerators < 2^24), so
 //! the projections are order-independent with a single PPE f32->f16

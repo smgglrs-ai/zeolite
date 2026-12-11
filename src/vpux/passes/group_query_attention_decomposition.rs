@@ -22,8 +22,8 @@
 //! `zattn-gqa-rot` BEFORE ConvertVariadicSplitToStridedSlice — the
 //! 55-op raw-import form; the golden blob's task.dpu + shave.text
 //! sections are its product). The wave-4 "convert-gqa-to-attention-dma
-//! fires on zattn-gqa-rot" pin recorded OUR chain's behavior, not the
-//! reference's — corrected this session.
+//! fires on zattn-gqa-rot" pin records OUR chain's behavior, not the
+//! reference's.
 //!
 //! Our substrate imports the XML directly (no ov pass manager), so the
 //! decomposition runs at the head of the IE chain — positionally the

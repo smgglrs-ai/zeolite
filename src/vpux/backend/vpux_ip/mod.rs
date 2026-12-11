@@ -40,7 +40,7 @@ pub mod convert_copy_to_dma;
 pub mod convert_func_args_to_declarations;
 pub mod convert_view_ops_to_declarations;
 // MNIST/GQA RECONCILE: the MemPermute SwKernel -> PermuteDMA
-// conversion (the zdec7 session — the 40XX arm + the
+// conversion (zdec7 — the 40XX arm + the
 // isLegalAndBeneficialConvertToDMA gate, corpus-scoped)
 pub mod convert_to_dma;
 // MNIST2 RECONCILE: the Expand -> ConcatView decomposition (member 420)
@@ -53,12 +53,12 @@ pub mod move_pure_view_op_before_copy;
 pub mod ops;
 pub mod optimize_async_deps;
 // GQA6 RECONCILE: TileActShaveKernelTask (the run tiling — the gqa
-// task-set owner, the stage31-gqa6 session) + UnrollSwKernel (the
+// task-set owner, stage31-gqa6) + UnrollSwKernel (the
 // per-run task split, NPU40XX :158)
 pub mod optimize_convert_dma;
 pub mod optimize_copies;
 // ZDEC10 RECONCILE: NEW module (the parallel-copy sibling fusion —
-// the zdec2 8-vs-2 cos/sin copy owner, this session)
+// the zdec2 8-vs-2 cos/sin copy owner)
 pub mod optimize_dma_copies;
 pub mod optimize_parallel_copies;
 // MILE-31 (b): the DDR2DDR-copy-into-concat fusion (the (j.36)
@@ -81,10 +81,10 @@ pub mod swizzling;
 pub mod tile_act_shave_kernel;
 pub mod ungroup_sparse_buffers;
 pub mod unroll_sw_kernel;
-// ZDEC8 RECONCILE: NEW module (the run-tiling pass — this session)
+// ZDEC8 RECONCILE: NEW module (the run-tiling pass)
 pub mod tile_act_shave_kernel_task;
-// ZDEC8 RECONCILE: NEW module (the per-run task unroll — this session)
-// ZDEC8 RECONCILE: NEW module (the softmax run-attrs rewrite — this session)
+// ZDEC8 RECONCILE: NEW module (the per-run task unroll)
+// ZDEC8 RECONCILE: NEW module (the softmax run-attrs rewrite)
 pub mod update_sw_kernel_params;
 pub use add_copy_between_swkernels_and_network_io::AddCopyBetweenSWKernelsAndNetworkIOPass;
 pub use convert_copy_to_dma::ConvertTransferOpsToDMAsPass;

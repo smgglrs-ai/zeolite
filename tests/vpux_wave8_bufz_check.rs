@@ -218,7 +218,7 @@ fn run_chain_until_bufferize(name: &str) -> Option<(IrContext, &'static str, Vec
 ///   VPURT.Task per exec: 2 tasks, 2 barriers.
 #[test]
 fn zattn_m4_crosses_bufferization_into_a_vpurt_task_graph() {
-    // NCE-BUFFERIZATION SESSION (2026-11-30): the MemPermute/Convolution
+    // NCE-BUFFERIZATION: the MemPermute/Convolution
     // SW-model members landed (bufferize_sw_ops_interface.cpp:518/:415)
     // — m4 now CROSSES the bufferization boundary in the SW form. THE
     // GOLDEN DIVERGENCE, named: the golden m4 blob carries task.dpu +
@@ -296,7 +296,7 @@ fn rope_and_gqa_rot_cross_the_boundary() {
 /// are recorded, not papered over.
 #[test]
 fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
-    // NCE-BUFFERIZATION SESSION (2026-11-30): m4 crosses in the SW form
+    // NCE-BUFFERIZATION: m4 crosses in the SW form
     // (see the crossing test) — the comparison is now task-class vs
     // task-class with the DPU divergence named.
     let (ctx, _stop, _skipped) = run_chain("zattn-m4");

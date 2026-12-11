@@ -27,7 +27,7 @@
 //!   5x5 scalability LUT (0, .2, .4, .6, .8 per row), activity 0.0] —
 //!   SAME on both goldens; the 25-u64 TICKS table is PER-BLOB
 //!   (rope 0xaf, m4 0x94 — uniform per blob) and stays the named
-//!   residual (its derivation is the performance-model session's).
+//!   residual (its derivation is the performance model's).
 
 /// note.MappedInferenceVersion — the 11.4.10 MI version pin.
 pub fn emit_note_mi_version() -> Vec<u8> {
@@ -94,7 +94,7 @@ pub fn emit_compiler_hash() -> Vec<u8> {
 /// VPU::getBWTicks(module) strategy + the tile-executor activityFactor
 /// attr: rope [175,143,121,105,92]/0.0, m4 [148,121,102,89,78]/
 /// 0.000635, zdec2 [2254,...]/0.0378 — the cost-model derivation is
-/// the performance-model session's queue; the rows are uniform across
+/// the performance model's; the rows are uniform across
 /// the BW axis on the corpus).
 pub fn emit_performance_metrics(ticks: &[[u64; 5]; 5], activity_factor: f32) -> Vec<u8> {
     let mut b = Vec::with_capacity(320);

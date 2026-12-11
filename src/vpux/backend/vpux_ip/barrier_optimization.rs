@@ -2,7 +2,7 @@
 //! npu_compiler `src/vpux_compiler/src/dialect/VPUIP/transforms/passes/
 //! barrier_optimization.cpp` (239 l).
 //!
-//! THE ROPE BARRIER-MERGE OWNER (the wave-11 serialization session):
+//! THE ROPE BARRIER-MERGE OWNER (wave-11 serialization):
 //! the golden zattn-rope blob's managedBarrier table has ONE
 //! input-region barrier (produced by the LAST of the 3 io-copy DMAs)
 //! while the chain form has one barrier PER copy — `mergeBarriers`

@@ -10,7 +10,7 @@
 //!   The other three Transpose patterns (FuseTransposes :155-203,
 //!   ConvertTrivialTransposeToReshape :290-330, CollapseMutualTransposes
 //!   :331-386) are RECORDED GAPS — see HOOK_GAPS.
-//! - the `fold` hooks session 2 transcribed for the createOrFold
+//! - the `fold` hooks transcribed for the createOrFold
 //!   surface: `IE::ReshapeOp::fold` (reshape.cpp:123-137 — identity
 //!   reshapes vanish, const inputs fold into reshaped const.Declares)
 //!   and `IE::ConvertOp::fold` (convert.cpp:59-68 — const inputs fold
@@ -1710,7 +1710,7 @@ pub(crate) fn materialized_window(
 /// const.Declare whose content window rides along; the folded const
 /// carries the same window with the new result type (materializeConstant
 /// at the fold loc + ".reshape"/".converted_to_..."/".reorder" — the
-/// loc suffix spellings follow the createOrFold forms session 2 pinned).
+/// loc suffix spellings follow the pinned createOrFold forms).
 /// For the REORDER kind the reference materializes the PERMUTED content
 /// (reorder.cpp:60-64, `reorder_content_bytes` above) — the other kinds
 /// are metadata transforms on the window.

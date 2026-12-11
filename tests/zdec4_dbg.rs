@@ -1,4 +1,4 @@
-//! zdec4 session debug harness — dumps OUR zdec2 chain's IR after every
+//! zdec4 debug harness — dumps OUR zdec2 chain's IR after every
 //! IE-tail stage so the pv MemPermute chain can be bisected against the
 //! reference's per-pass file tree
 //! (~/.cache/zeolite/refdump/tree-r6/builtin_module_Model0/func_func_main,
@@ -50,7 +50,7 @@ fn corpus_dir() -> PathBuf {
     ))
 }
 
-/// The zdec3 session's pinned stage list (tests/vpux_zdec3_check.rs) —
+/// The zdec3 pinned stage list (tests/vpux_zdec3_check.rs) —
 /// the shared scaffolding, duplicated here per the test-file convention.
 fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
     vec![

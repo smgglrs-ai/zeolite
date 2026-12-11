@@ -13,7 +13,7 @@
 //! substrate's PatternSet applies patterns in insertion order (first
 //! match wins), so the set is built in that order.
 //!
-//! The wave-5-blocked surface this session had to translate locally:
+//! The wave-5-blocked surface translated locally:
 //! `VPU::MatMulOp::isSupported` — see [`vpu_matmul_is_supported`].
 
 use crate::vpux::dialect::ie;

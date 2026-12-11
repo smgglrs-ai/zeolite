@@ -1,97 +1,189 @@
-# zeolite
+# zeolite — an Intel NPU stack written in Rust
 
 [![CI](https://github.com/smgglrs-ai/zeolite/actions/workflows/ci.yml/badge.svg)](https://github.com/smgglrs-ai/zeolite/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange)](Cargo.toml)
 
-Rust-native Intel NPU stack. Named for Level Zero's `ze` API prefix and the
-mineral family next to rust's iron oxide — the Intel-silicon counterpart of
-cuda-oxide.
+**zeolite is an open-source software stack for Intel NPUs — the AI
+accelerator built into Intel Core Ultra laptops (Lunar Lake, Meteor
+Lake). It replaces Intel's proprietary NPU toolchain with Rust code you
+can read, audit and build on, and it proves the replacement correct by
+matching Intel's own tools byte for byte.**
 
-**Phase B+C COMPLETE**: the NPU executes workload blobs authored entirely in
-Rust — no Intel compiler, no Level Zero, no driver UMD. Pure zeolite over
-`/dev/accel` (the `intel_vpu` kernel driver):
+The name: Level Zero's `ze` API prefix + the mineral family next to
+rust's iron oxide.
+
+## What zeolite gives you
+
+1. **An NPU compiler, written from scratch in Rust.** It takes OpenVINO
+   IR or ONNX models and emits the ELF workload blobs the NPU actually
+   executes — the full nGraph → IE → VPU → VPUIP → WLM → ELF pipeline.
+   Its output is **byte-identical** to the blobs produced by Intel's own
+   NPU compiler, a claim verified by deterministic tests that run on
+   every commit.
+2. **A drop-in Level Zero driver.** zeolite ships
+   `libze_intel_npu.so.1` (145 exported symbols), a 1:1, line-cited
+   Rust translation of Intel's user-mode driver (UMD). A differential
+   harness (`l0diff`) runs identical workloads through Intel's driver
+   and ours and compares every return code, struct byte and DMA
+   payload.
+
+No Intel compiler, no Level Zero runtime, no driver UMD is needed in the
+serving path: pure zeolite over `/dev/accel` (the `intel_vpu` kernel
+driver).
+
+## The headline result: a real LLM, zero differing bytes
+
+Compiling **Qwen2.5-1.5B-Instruct** (int4 OpenVINO export):
 
 ```
-$ cargo run --release
-opened /dev/accel/accel0 (driver intel_vpu, version 1.0)
-  device_id      0x643e (Lunar Lake NPU 4000)
-  ...
-copy+fence: 4096 B, 12.6ms end-to-end, fence=0x1
-legacy submit (DRM_IOCTL_IVPU_SUBMIT): PASS
-managed cmdq submit (CMDQ_SUBMIT):     PASS
-  blob: loaded via translated stack, HPI at 0x...
-  inference: 4096 B DMA via own blob, 17.0ms end-to-end, status 0, copied=true
-own-emitted blob (INFERENCE_EXECUTE): PASS
-
-SPIKE PASS: NPU DMA copy + fence + own-blob inference, zero C beyond libc.
+$ zeolite vpux-diff zeolite.blob intel-golden.blob
+IDENTICAL (1530556736 bytes)
 ```
 
-## What is proven
+A 1.5 GB blob — 158 ELF sections, 382,447,808 machine words — with
+**zero differing bytes**: sha256-equal to the frozen golden blob
+produced by Intel's own release-wheel NPU compiler. This is not a
+cherry-picked demo: it is the
+[landed, deterministic test](tests/vpux_qwen_full_blob_gate.rs) that
+guards every commit, plus five smaller corpus models (attention-only
+RoPE, M-GEMM, an MNIST CNN, GQA, a 12-layer decoder) gated the same
+way.
 
-1. **Phase A** — pure-Rust submission: ioctls, firmware commands, both the
-   legacy and managed command-queue paths.
-2. **Phase B** — the one-DMA WLM workload blob, emitted from Rust: ELF64 with
-   the VPU extensions, NetworkMetadata, version notes, VpuMappedInference +
-   VpuManagedMappedInference (workload management), work items, barrier
-   configs, and the JIT relocations for user IO.
-3. **Phase C** — end-to-end execution: our translated loader stack
-   (HostParsedInference gates + load + relocations), our command buffer
-   (CommandHeader layout, api_version, trailing command), our
-   VPU_CMD_INFERENCE_EXECUTE submission, BO_WAIT completion.
-4. **Differential validation** — the same blob is independently accepted and
-   executed by the REAL Level Zero stack (libze_loader 1.36 +
-   libze_intel_npu 1.39.1): zeGraphCreate SUCCESS, copy VERIFIED.
+And it fits in real memory — better than Intel's compiler itself:
 
-## Hard-won firmware contracts (all discovered on hardware)
+| | zeolite | Intel NPU compiler |
+|---|---|---|
+| Peak RSS, full 1.5B compile | **5.5 GB** | 7.09 GB |
+| Compile wall time | **82 s** | 4× slower |
 
-- 1D DMA length lives in `width`; the `dim_size_1` slot aliases `list_size`
-  (nonzero = gather list = firmware abort)
-- `task_storage_counts` are storage CLASSES (64/16/64/128/64/64), not counts
-- `nn_slice_length` = available CMX − reserved (~1.34 MB on NPU4000)
-- The KMD's `TILE_CONFIG` is a fuse-off mask: `~param & 0x3F` = enabled tiles
-- Modern firmware requires the WLM structure (managed inference, work items,
-  barrier maps with a terminal `cons=0` barrier, initial barriers, nnrt config)
-- User IO buffers must be `CachedDma` (the DMA_MEM range)
-- Destroy a command queue only AFTER BO_WAIT — the KMD aborts in-flight jobs
-- MI note 11.4.10 / ABI note 1.4.0 / batch-header api_version (4<<16)|17
+That is 16 GB Meteor Lake territory, not just server boards.
 
-## Translation provenance (the ggml playbook)
+## Why byte-identity matters
 
-Every module cites its C/C++ source. Reference checkouts:
-`~/Code/github.com/{intel/linux-npu-driver,openvinotoolkit/npu_compiler,openvinotoolkit/npu_compiler_elf}`
+A compiler translation that is merely "numerically close" can hide
+semantic divergence well below noise: a wrongly-tiled bit-mask that only
+flips at scale, a scheduler tie-break that reorders barriers, a use-list
+move that scrambles a weights table. Byte-identity is the strongest
+possible statement about a translation — either you reproduce the
+reference artifact exactly, or you can name the exact byte where you
+don't. zeolite's development made every bug a *nameable byte*: a
+twenty-round equivalence campaign took the Qwen blob from 23 differing
+ELF sections to 0, using the reference compiler's own traces as the
+arbiter — and the
+[campaign ledger](docs/vpux-qwen-golden.md) keeps every round,
+reproduction and refuted theory (including a case where Intel's shipped
+binary `replaceAllUsesWith` ordering differs from its own public
+source).
 
-| Rust | C/C++ reference | ~lines |
+## Quickstart
+
+```sh
+git clone https://github.com/smgglrs-ai/zeolite
+cd zeolite
+cargo build --release
+cargo test --release          # 1373 tests, incl. the byte-identity gates
+./target/release/zeolite      # opens /dev/accel/accel0 (intel_vpu driver)
+```
+
+**Hardware:** validated on Intel Lunar Lake (NPU 4000); Meteor
+Lake-class hardware in reach. The compiler chain runs on any host and is
+hardware-independent up to the ELF you would submit; the driver path
+needs the `intel_vpu` kernel device.
+
+Compile, inspect and byte-diff NPU blobs:
+
+```sh
+# compile an OpenVINO model to an NPU blob
+zeolite blob model.xml model.bin --out model.blob
+# walk the IE pipeline with per-pass census (the instrumented chain)
+zeolite vpux-ie-walk model.xml model.bin
+# byte-diff two blobs (ours vs a reference golden)
+zeolite vpux-diff ours.blob golden.blob
+```
+
+## Architecture
+
+```
+OpenVINO IR / ONNX
+        │
+   zeolite compiler (Rust, from scratch)
+   nGraph passes → IE dialect → VPU dialect → VPUIP lowering
+   → WLM work-item/enqueue model → ELF blob
+        │                              │
+        │         byte-diff gate ──────┘  (IDENTICAL vs Intel's compiler)
+        ▼
+   NPU device (/dev/accel, intel_vpu)
+        ▲
+   zeolite driver: libze_intel_npu.so.1  (drop-in, l0diff-validated
+   against Intel's UMD — every call, struct and payload)
+```
+
+- **Compiler:** 236 of the reference's 533 passes translated (the ones
+  real models demand; the rest are in-progress), 972 dialect ops, all
+  42 serializer forms covered.
+- **Verification-first:** every claim above is a gate in the test suite —
+  six byte-identity blobs, layout `static_assert` pins for every C
+  struct, boundary censuses exact at every pipeline stage.
+- **Honest negatives:** the ledgers keep every refuted theory. The gates
+  have caught the project's own wrong fixes mid-round more than once —
+  that is the point.
+
+## Line-cited provenance
+
+Every module cites the C/C++ source it was translated from. Reference
+checkouts of Intel's own open components:
+
+- [`intel/linux-npu-driver`](https://github.com/intel/linux-npu-driver) — kernel driver
+- [`openvinotoolkit/npu_compiler`](https://github.com/openvinotoolkit/npu_compiler) — the NPU compiler front/mid-end
+- [`openvinotoolkit/npu_compiler_elf`](https://github.com/openvinotoolkit/npu_compiler_elf) — the ELF writer/reader and VPU extensions
+
+| Rust module | C/C++ reference | ~lines |
 |---|---|---|
 | `src/uapi.rs` | `linux/include/uapi/drm/ivpu_accel.h` | 260 |
 | `src/fw.rs` | `firmware/include/api/vpu_jsm_job_cmd_api.h` | 170 |
-| `src/elf.rs` | `npu_compiler_elf/core` (ELF writer/reader + VPU ext) | 400 |
-| `src/workload.rs` | 40xx firmware headers + golden blob field archaeology | 1000 |
+| `src/elf` | `npu_compiler_elf/core` (ELF writer/reader + VPU ext) | 400 |
+| `src/workload*.rs` | 40xx firmware headers + golden blob field archaeology | 1000 |
 | `src/elf_parser.rs` | `elf_parser.cpp` (driver blob ingestion) | 1450 |
 | `src/vpux_hpi.rs` | `vpux_hpi.cpp` + `hpi_4000.cpp` (gates, HPI synthesis) | 2400 |
 | `src/vpux_loader.rs` | `vpux_loader.cpp` (sections, relocations, entry) | 3700 |
 | `src/device.rs`, `src/bo.rs`, `src/cmd.rs` | `drm_helpers`, `kmd_test`, `command_buffer.cpp` | 700 |
 
-## Roadmap
+## Documentation
 
-- **DONE (stage 10): the ONNX model compiler** — `zeolite compile model.onnx -o blob
-  [--exec]`: zero-dependency protobuf/ONNX parser -> model IR -> shape inference ->
-  OIYX-to-NCE weight swizzle + KG descriptors (byte-exact vs the golden blob) ->
-  parameterized DPU codegen (all 60 NCE register fields derived from the
-  open-source compiler's own computation code, cited) -> WLM blob -> NPU execution,
-  bit-exact vs a CPU reference. Supported envelope today: single or chained Conv
-  nodes (see stage 11 work), f16, NCHW, C_in <= 4 or multiple of 16, output tile
-  <= 16x16, constant weights + per-channel bias. Every DPU field derivation is
-  documented in docs/dpu-field-derivation.md; the SHAVE decode in
-  docs/shave-golden-decode.md; benchmarks in docs/benchmarks.md.
+- **[The docs site](https://smgglrs-ai.github.io/zeolite)** — getting
+  started, architecture, verification protocol
+- [The campaign ledger](docs/vpux-qwen-golden.md) — the full 20-round
+  byte-equivalence story with reproductions
+- [The memory campaign](docs/vpux-mem3-report.md) — 17.3 GB → 5.5 GB
+  with the output sha-identical
+- [Benchmarks](docs/benchmarks.md) — driver-level latency, DMA,
+  scaling numbers
+- [Translation plan & hard rules](TRANSLATION_PLAN.md)
+- [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md)
 
-- **DPU (NCE) tasks — DONE (2026-11-26)**: `zeolite exec-dpu` runs a
-  VpuDPUInvariant/VpuDPUVariant pair (the golden conv network's eltwise +
-  2x2 conv) on the NCE engines and verifies the computed f16 output
-  bit-exactly against a CPU reference conv. Field-by-field decode of the
-  compiler's DPU descriptors: `docs/dpu-golden-decode.md`.
-- **Multi-DMA graphs** — barriers chaining multiple transfers.
-- **Verification harness** — Kani on the ELF writer's offset arithmetic,
-  Verus on buffer-lifetime invariants, the tempura discipline.
-- **Submission-latency probe** — zeolite vs the stock UMD.
+## Roadmap to done
 
-Known closed seams: NPU firmware; SHAVE kernel sources / MoviTools
-(prebuilt `.4000xx.elf` kernels are Apache-2.0 and usable).
+**Done** means (`TRANSLATION_PLAN.md`'s end state): the *entire* Intel
+NPU user-space stack translated 1:1 to Rust — a drop-in
+`libze_intel_npu.so` where the only trusted binaries are the NPU
+firmware and the kernel driver.
+
+Where each workstream stands:
+
+| Workstream | State |
+|---|---|
+| Driver, Level Zero, loader — translated & hardware-proven (l0diff) | **DONE** — closed seams: NPU firmware; SHAVE kernel sources (prebuilt binaries are Apache-2.0) |
+| Qwen2.5-1.5B byte-identity | **DONE** — [a landed CI gate](tests/vpux_qwen_full_blob_gate.rs) |
+| DeepSeek-R1-1.5B byte-identity | **IN PROGRESS** — 21 differing sections; one named surface remains: the FeasibleMemoryScheduler (list-schedule + buffer-scan fidelity, the spill cascade, the two barrier-merge deficits). Ranked ladder: the `NEXT:` entry of the latest `ds50` stage in [TRANSLATION_PLAN.md](TRANSLATION_PLAN.md); ledger: [docs/vpux-dsgolden.md](docs/vpux-dsgolden.md) |
+| Pass coverage | 236 of the pipeline's 533 reference passes translated (the census work continues) — the machine-derived audit: [docs/vpux-coverage-census.md](docs/vpux-coverage-census.md) |
+| Lit-test portability | 51.6% parse-ok on the 13,950-case lit corpus — the climb: [docs/vpux-lit-round6-report.md](docs/vpux-lit-round6-report.md) |
+
+The live, ranked next-steps ladder is the `NEXT:` entries at the tail
+of [TRANSLATION_PLAN.md](TRANSLATION_PLAN.md) — updated every round.
+This table changes only at workstream boundaries. Agents and
+contributors: start from [AGENTS.md](AGENTS.md).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

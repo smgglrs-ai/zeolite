@@ -26,7 +26,7 @@
 //! [`SchedulerOpModel`] trait — the same interface boundary wave 3
 //! established for cycle_cost_info's VPUNN queries.
 //!
-//! THE ALLOCATION INTEGRATION (the stage30-mnist5 session): the
+//! THE ALLOCATION INTEGRATION (stage30-mnist5): the
 //! scheduler owns the `LinearScan<ValueId, LinearScanHandler>` exactly
 //! as the C++ does (`_scan`), allocates the round's buffers via
 //! sortAndAllocateBuffers (:2629-2664) in sortUsedBuffers order

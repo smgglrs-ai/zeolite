@@ -1,4 +1,4 @@
-//! gqa4 session debug harness — the AssignPhysicalBarriers simulation
+//! gqa4 debug harness — the AssignPhysicalBarriers simulation
 //! block diagnosis: dumps OUR gqa-rot IR entering the pass (the same
 //! position as the reference's
 //! ~/.cache/zeolite/refdump/zattn-gqa-rot.BEFORE.ir dump — 31

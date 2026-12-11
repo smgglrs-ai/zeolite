@@ -379,7 +379,7 @@ fn permuted_strides_type(
 /// The GenericReshape/ShapeCast stride update —
 /// `VPUIP::updateStridesForReshape` (reshape_utils.cpp:164-171) over
 /// `inferReshapeOutputStrides` (:106-162), 1:1 — the general form
-/// (the stage28-mnist session; the former corpus size-1-drop special
+/// (stage28-mnist; the former corpus size-1-drop special
 /// case is subsumed: it is the compact-strides arm).
 ///
 /// The algorithm: the output gets COMPACT memory strides, except the

@@ -1,6 +1,6 @@
-//! mnist2 session debug harness — dumps OUR chain's IR at the pinned
+//! mnist2 debug harness — dumps OUR chain's IR at the pinned
 //! boundaries so the forms can be diffed against the reference dumps
-//! (~/.cache/zeolite/refdump/, archived per-session). NOT a gate: the
+//! (~/.cache/zeolite/refdump/). NOT a gate: the
 //! assertions here are loose; the deliverable is the printed IR.
 
 use std::path::PathBuf;

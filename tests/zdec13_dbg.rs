@@ -1,4 +1,4 @@
-//! zdec13 session harness — private /tmp/opencode/zdec13_* names. The
+//! zdec13 harness — private /tmp/opencode/zdec13_* names. The
 //! order-bisect probes: dump OUR op order (op-name + loc sequence) at
 //! the reference's dump positions, to pinpoint where our IR order
 //! diverges from the reference's (the 704-entry order divergence: the

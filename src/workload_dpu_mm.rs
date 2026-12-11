@@ -48,7 +48,7 @@
 //! oracle's 17-barrier schedule); the resident emitter (`stream: None`)
 //! still asserts the budget and names the limit in the panic.
 //!
-//! Numerics contract (the session standard): pseudorandom DYADIC f16
+//! Numerics contract: pseudorandom DYADIC f16
 //! weights in [-8,8) x 2^-8 times integer inputs in [-4,4) — every
 //! product is an exact multiple of 2^-8 and every f32 partial sum's
 //! numerator stays below 2^24, so the f32 accumulation is

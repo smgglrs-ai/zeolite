@@ -444,8 +444,8 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
         }
         // ConvertToDMA: the pattern set roots on
         // MemPermute/DepthToSpace/SpaceToDepth/PerAxisTile SW kernels
-        // and Expand/Upsampling ops (convert_to_dma.cpp — all five
-        // converters read this session)
+        // and Expand/Upsampling ops (all five converters:
+        // convert_to_dma.cpp)
         "VPUIP.ConvertToDMA" => {
             let dma_convertible_kernel = ctx.walk_block(ctx.module_block()).into_iter().any(|o| {
                 if ctx.op(o).name.dialect == "VPUIP" && ctx.op(o).name.op == "SW.Kernel" {

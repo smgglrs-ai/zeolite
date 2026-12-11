@@ -3,7 +3,7 @@
 //!
 //! THE CMX WORKSPACE OWNER: the pass drives the REAL
 //! FeasibleMemoryScheduler (the round-structured list scheduler with
-//! the LinearScan allocation) — the stage30-mnist5 session replaced
+//! the LinearScan allocation) — stage30-mnist5 replaced
 //! the stage29 bulk-sort model. The flow (safeRunOnFunc :633-886):
 //!
 //! 1. the analyses (AliasesInfo / MemLiveRangeInfo / AsyncDepsInfo) +
@@ -861,7 +861,7 @@ fn update_async_execute_op_position_of_spill_ops(
     *scheduled_ops = new_order;
 }
 
-/// QWEN round-15 probe (session-private, env-gated `ZEOLITE_DEBUG_BANDORDER`):
+/// QWEN round-15 probe (debug-only, env-gated `ZEOLITE_DEBUG_BANDORDER`):
 /// the mlp.down_proj unrolled-part exec ORDER at the pass's milestones —
 /// the down-part staging MIRROR attribution surface (f.17 (A)). Two forms:
 /// the BLOCK order (direct func-block positions of the part execs) and the
@@ -1308,7 +1308,7 @@ impl Pass for FeasibleAllocationPass {
 mod tests {
     use super::*;
 
-    /// The constants the stage29 session pinned.
+    /// The constants pinned in stage29.
     #[test]
     fn constants() {
         assert_eq!(CMX_RESERVED_HEAD, 0x18000);

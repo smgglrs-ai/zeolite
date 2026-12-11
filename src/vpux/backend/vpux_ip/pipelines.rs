@@ -203,7 +203,7 @@ pub fn build_dma_unrolling_pipeline() -> Vec<BackendEntry> {
 /// include/vpux/compiler/dialect/VPUIP/transforms/passes.hpp:222-225).
 pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEntry> {
     let mut v = vec![
-        // :72 — OptimizeCopies (TRANSLATED, the stage27-m4fin session:
+        // :72 — OptimizeCopies (TRANSLATED, stage27-m4fin:
         // CopyOpSequence + RemoveUnusedCopyOp, the corpus result-chain
         // patterns — the scratch-copy ladder the view moves leave
         // behind folds to the golden's single result Copy)
@@ -223,7 +223,7 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
         BackendEntry::Pass(Box::new(
             crate::vpux::backend::vpux_ip::fuse_ddr_copies_into_concats::FuseDDRCopiesIntoConcatsPass,
         )),
-        // ZDEC10 RECONCILE: TRANSLATED (this session) — the
+        // ZDEC10 RECONCILE: TRANSLATED — the
         // parallel-copy sibling fusion (the zdec2 8-vs-2 cos/sin
         // copy owner: the reference's 197_664→665 dump dedups the
         // four RoPE ops' cos/sin DDR→CMX copies to the two shared
@@ -231,8 +231,8 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
         BackendEntry::Pass(Box::new(
             crate::vpux::backend::vpux_ip::optimize_parallel_copies::OptimizeParallelCopiesPass,
         )),
-        // pipelines.cpp:76 — OptimizeSubviewCopies (TRANSLATED, the
-        // mile-31 session: the channel-slicing SubView moves after the
+        // pipelines.cpp:76 — OptimizeSubviewCopies (TRANSLATED,
+        // mile-31: the channel-slicing SubView moves after the
         // Copy into CMX; the LLM arbiter = the reference's own
         // member-boundary dumps — Copy -364 = 336 child copies + 28
         // parent copies, 336 subviews DDR->CMX, alloc/subview totals
@@ -240,9 +240,9 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
         BackendEntry::Pass(Box::new(
             crate::vpux::backend::vpux_ip::optimize_subview_copies::OptimizeSubviewCopiesPass,
         )),
-        // :78 — TRANSLATED (the fin session): the copy-fusion family
+        // :78 — TRANSLATED (fin): the copy-fusion family
         // member that folds the pre-fusion output chain — the ncebuf
-        // session's +1-barrier owner (the copy-back's output_buff is
+        // +1-barrier owner (the copy-back's output_buff is
         // redirected to the net-result block arg, the last copy and
         // the scratch alloc die before the async/barrier machinery
         // runs later in the tail)

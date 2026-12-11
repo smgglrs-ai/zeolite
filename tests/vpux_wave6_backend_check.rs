@@ -12,10 +12,10 @@
 //!    VPUIP.NCEClusterTask) through async scheduling +
 //!    ConvertAsyncOpsToTasks lands in the VPURT.Task/DeclareVirtualBarrier
 //!    form with the exact wait/update barrier structure.
-//! 3. THE DIVERGENCE LEDGER (the honest deliverable this session): the
+//! 3. THE DIVERGENCE LEDGER: the
 //!    ordered list of pipeline stages between the current translated
 //!    state (IE→VPU for zattn-m4/rope/gqa-rot) and the golden blob
-//!    bytes, each owning its delta — the map for the next sessions.
+//!    bytes, each owning its delta — the map for the follow-up work.
 
 use zeolite::vpux::backend::lower_vpu2_vpuip::build_lower_vpu2_vpuip_pipeline;
 use zeolite::vpux::backend::npu40xx::pipelines::{
@@ -85,7 +85,7 @@ fn the_backend_chain_is_pinned_in_phase_order() {
 
 #[test]
 fn golden_config_option_resolution_is_pinned() {
-    // every resolved default this session audited, cited in
+    // every resolved default audited, cited in
     // npu40xx/pipelines.rs — the golden harness compiles DefaultHW with
     // NO extra options, so these ARE the blob-determining values.
     let o = Arch40xxDefaultHwOptions::default();
@@ -191,7 +191,7 @@ fn async_to_vpurt_chain_on_a_corpus_shaped_fixture() {
 /// THE DIVERGENCE LEDGER (mission item 4, the honest form): the ordered
 /// stage list from the CURRENT translated state to the zattn-m4 golden
 /// blob bytes. Each entry names the owning pipeline member and its
-/// translation status. This is the map the next sessions execute.
+/// translation status. This is the map the follow-up work executes.
 #[test]
 fn the_zattn_m4_divergence_ledger_is_pinned() {
     // Where the corpus stands today (wave-5 report + the wave-4-tail

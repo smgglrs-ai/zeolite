@@ -1,6 +1,6 @@
-//! zdec6 session harness — the emission-entry task dump (the mpe_mode
+//! zdec6 harness — the emission-entry task dump (the mpe_mode
 //! / task-order / eltwise-frame probe over the zdec2 chain) + the
-//! full-blob diff report. The chain composition is the gate session's
+//! full-blob diff report. The chain composition is the gate's
 //! pinned single source (tests/zdec5_dbg.rs's run_chain_with_module,
 //! duplicated per the test-file convention).
 

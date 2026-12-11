@@ -2,7 +2,7 @@
 //! `src/vpux_compiler/src/core/prefetch_data_ops.cpp` (537 l) + its
 //! header (the corpus-scoped arms recorded inline).
 //!
-//! THE TWO-RUN BRIDGE (the stage30-mnist5 session): the FeasibleMemory
+//! THE TWO-RUN BRIDGE (stage30-mnist5): the FeasibleMemory
 //! scheduler's FIRST schedule feeds this pass; it re-schedules the ops
 //! on two DMA FIFOs (the prefetch FIFO for root data ops, the compute
 //! FIFO for the rest), merges the data ops into ONE pipeline, runs a

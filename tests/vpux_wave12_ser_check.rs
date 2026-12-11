@@ -184,7 +184,7 @@ fn split(b: &[u8]) -> Desc {
 
 /// THE DESCRIPTOR-FORM GATE: every DMA task our rope chain carries
 /// serializes to the golden's counterpart descriptor — the FIN
-/// session's fused + fetched form. The placeholder FetchDMAs
+/// fused + fetched form. The placeholder FetchDMAs
 /// (AddPlaceholderFetchDMAsPWLM, expanded per UnrollFetchTaskOps) sit
 /// at the list head with the golden's widths/dsts/cfg; the SyncDMA is
 /// 3rd on the queue → out-of-order (the golden's ord bit, resolved);
@@ -195,7 +195,7 @@ fn split(b: &[u8]) -> Desc {
 /// io-copies land at the CMX workspace 0x40218000+ (direct words);
 /// ours are StaticAlloc DDR relocations (the FeasibleAllocation
 /// lineage gap — the CMX workspace allocation, owned by the
-/// memory-allocation session).
+/// memory-allocation follow-up).
 #[test]
 fn the_rope_dma_descriptors_match_the_golden_form() {
     let ctx = run_chain("zattn-rope");
@@ -275,7 +275,7 @@ fn the_rope_relocation_model_matches_the_golden_form() {
     let ours = &sections.dma_lists[0];
 
     // the link chain: desc[i].link_word -> (i+1)*224 for i < n-1 —
-    // the 6-descriptor chain (the FIN session's fetched form)
+    // the 6-descriptor chain (the FIN fetched form)
     let links: Vec<(u64, i64)> = ours
         .relas
         .iter()
@@ -387,7 +387,7 @@ fn the_rope_work_item_and_mapped_inference_content() {
     assert_eq!(kernel_wi, 2);
 
     // the mapped-inference counts vs the golden rope form — THE FIN
-    // SESSION'S FORM: every count EQUALS the golden's (the fused +
+    // FORM: every count EQUALS the golden's (the fused +
     // fetched chain: ddr 6 = 4 real + 2 fetch, cmx 1 = the fused
     // result, barriers 4 — the +1 regression resolved by FuseLastCopy)
     let blob = std::fs::read(corpus_dir().join("zattn-rope.blob")).expect("golden");
@@ -469,7 +469,7 @@ fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
     let ctx = run_chain("zattn-m4");
     let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
 
-    // FIN SESSION (the fusion + fetch landing): the chain carries the
+    // FIN (fusion + fetch): the chain carries the
     // golden's two-list split with the placeholder fetch pair at the
     // DDR head and the FUSED result DMA on the CMX channel —
     // [Fetch, Fetch, SyncDMA, input, weights-copy] + [fused result],
@@ -590,8 +590,8 @@ fn the_shave_task_sections_match_the_golden_form() {
     assert_eq!(u64at(e, 64), u64at(g_invo, 64), "the 0x401 deprecated word");
     assert_eq!(u64at(e, 72), u64at(g_invo, 72), "barriers_sched = 0");
     assert_eq!(e[80..96], g_invo[80..96], "idx/tile/range_index/next = 0");
-    // the barrier masks: EXACT — the FIN session's FuseLastCopy
-    // landing returned the chain to the golden's 4-barrier geometry
+    // the barrier masks: EXACT — the FIN FuseLastCopy
+    // pass returned the chain to the golden's 4-barrier geometry
     // (the +1 shift resolved; the kernel waits the input barrier real
     // 2 and posts the kernel-exec barrier real 1)
     assert_eq!(u64at(e, 32), u64at(g_invo, 32), "wait_hi = 0");

@@ -1,10 +1,10 @@
-//! zdec17 session harness — private /tmp/opencode/zdec17_* names.
+//! zdec17 harness — private /tmp/opencode/zdec17_* names.
 //! THE ROPE-STAGING CLUSTER PROBES:
 //!  (1) `zdec17_the_full_blob_diff` — the mission gate with the CORRECT
 //!      zdec2 perf inputs (the golden's own perf.metrics rows decoded:
 //!      ticks [2254,1844,1560,1352,1193]/activity 0.037824519 — the
-//!      zdec8/zdec11 harnesses had pinned the ROPE rows [175,..], a
-//!      copy-paste the zdec16 report's "perf.metrics byte-identical"
+//!      zdec8/zdec11 harnesses pinned the ROPE rows [175,..], which
+//!      the zdec16 report's "perf.metrics byte-identical"
 //!      claim could not have been made against);
 //!  (2) `zdec17_rope_chain_dump` — the final-IR rope chain: every
 //!      VPURT.DeclareBuffer (section/offset/type-with-strides), every

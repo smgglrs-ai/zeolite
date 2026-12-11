@@ -364,9 +364,9 @@ pub enum OpLayoutModel {
     /// the op-reading model: `VPU::inferAffineReshapeLayoutInfo`
     /// (layout_utils.cpp:403-416) → `Const::inferAffineReshapeOutputLayout`
     /// (const/utils/affine_reshape.cpp:130-171). Landed with the zdec2
-    /// pv-chain unlock (the 2026-12-01 session): the model's absence made
+    /// pv-chain unlock (2026-12-01): the model's absence makes
     /// ReorderWithLayer decline on the pv filter_reshape AR, leaving the
-    /// rank-2 MemPermute chain that blocked MaxPool→NCE.
+    /// rank-2 MemPermute chain that blocks MaxPool→NCE.
     AffineReshape,
     /// `ReduceDimsOrderOpModelForSW` (layout_utils.hpp:370-386, attached
     /// to IE::ReduceMeanOp/IE::ReduceSumOp at NPU37XX layout_info.cpp

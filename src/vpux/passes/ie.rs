@@ -1349,7 +1349,7 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::convert_precision_to_i32::ConvertPrecisionToI32Pass,
     ));
     // MNIST2 RECONCILE: member 90 — the net-user-type boundary
-    // restoration (TRANSLATED, the stage28-mnist2 session: the mnist
+    // restoration (TRANSLATED, stage28-mnist2: the mnist
     // input/output IE.Convert pair — the ConvertDMA head + the SHAVE
     // builtin_Convert sink; a dump-proven no-op on the f16/si32 corpus)
     v.push(pass(

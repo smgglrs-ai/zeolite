@@ -62,7 +62,7 @@
 //! Line citations below are the PINNED-CHECKOUT numbers (the file at
 //! 0ce4ad625 / content 37a2ec119, 1460 l); the pre-mile-32 module
 //! header cited a near-revision with a ~23-line drift — re-verified
-//! against the checkout this session.
+//! against the pinned checkout.
 //!
 //! ORDERING MODEL (the users()/use-list divergence, recorded): MLIR
 //! iterates a value's uses most-recent-first; our `uses` Vec is

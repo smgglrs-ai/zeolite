@@ -9,7 +9,7 @@
 //! `getLastBoundaryTasksForPage` (:599-615) +
 //! `getTaskQueueTypeWithExplicitFifo` (:358-372) and
 //! `getAndLegalizeEnqueueBarrierData` (:3479-3563) — the FULL
-//! multi-page form (the zdec11 session; the wave-11 translation was
+//! multi-page form (zdec11; the wave-11 translation was
 //! the single-page corpus scope).
 //!
 //! THE ENQUEUE MODEL (the reference's own block comment, :3454-3477):

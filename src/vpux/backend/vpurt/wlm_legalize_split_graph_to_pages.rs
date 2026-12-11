@@ -5,7 +5,7 @@
 //! (`src/vpux_compiler/src/dialect/VPURT/interfaces/
 //! barrier_pages_split.cpp`, the cited line ranges below).
 //!
-//! THE gqa-4 SESSION OWNER: WlmSplitGraphToPages cuts pages by barrier
+//! THE gqa-4 OWNER: WlmSplitGraphToPages cuts pages by barrier
 //! INDEX (initializeBarrierToPageAssignment :253-300) — the cut carries
 //! no dependency information, so a graph whose task/barrier schedule
 //! has a dependency spanning more than one page boundary (task on

@@ -8,7 +8,7 @@
 //! cross the IE→VPU boundary (convert-layers-to-VPU patterns), plus the
 //! NCE op names the ConvertIEToVPUNCE strategy dispatches on (registry
 //! entries + isSupported surface; the NCE conversion patterns themselves
-//! are a recorded multi-session gap — weight tables, PPE, sparsity).
+//! are a recorded gap across multiple waves — weight tables, PPE, sparsity).
 //!
 //! NOTE on async (mission item: "the async wrapping each op becomes
 //! async.execute + async.wait"): in THIS reference revision the wrapping

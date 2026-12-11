@@ -1,5 +1,5 @@
-//! zdec9 session harness — private /tmp/opencode/zdec9_* names (the
-//! parallel-session clobber rule). The stage-timing probe for the
+//! zdec9 harness — private /tmp/opencode/zdec9_* names (so parallel
+//! runs cannot clobber one another). The stage-timing probe for the
 //! inherited compile-perf regression + the working probes for the
 //! zdec2 remainder owners.
 
@@ -63,7 +63,7 @@ fn corpus_dir() -> PathBuf {
     ))
 }
 
-/// The gate session's pinned full chain with per-stage timing (the
+/// The gate's pinned full chain with per-stage timing (the
 /// zdec6_dbg twin — the perf-regression bisect probe).
 #[test]
 fn zdec9_dbg_stage_timing() {
