@@ -281,6 +281,28 @@ impl TaskLocations {
         self.location.get(&(first, kind)).copied()
     }
 
+    /// The group's first task's INDEX on `kind`'s list — THE FETCH SRC
+    /// ADDEND (unroll_fetch_task_ops.cpp:64-78 + :86-92: the fetch's
+    /// source is the `ViewTaskRangeOp` memref<count, size> window over
+    /// the group's START..END tasks, relocated against the list section
+    /// with the WINDOW ORIGIN — the start task's byte position in the
+    /// section — as the addend; dump-pinned qwen round 19: group 1's
+    /// invariant fetch addend 11264 = 32×352 and variant 11200 =
+    /// 50×224, exactly the prior groups' entry counts).
+    pub fn group_start_index(
+        ctx: &IrContext,
+        executor: &str,
+        group_idx: usize,
+        kind: TaskListKind,
+    ) -> Option<u64> {
+        let _ = executor;
+        let tasks = tasks_of_kind(ctx, kind);
+        let groups = execution_groups(ctx, kind);
+        let group = groups.get(group_idx)?;
+        let first = *group.first()?;
+        tasks.iter().position(|&t| t == first).map(|p| p as u64)
+    }
+
     /// The group's entry count on `kind`'s list — the fetch byte width
     /// = count × binaryTaskSize (the memref<count, size> view,
     /// unroll_fetch_task_ops.cpp :64-78).

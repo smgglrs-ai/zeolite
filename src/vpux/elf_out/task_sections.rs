@@ -1868,17 +1868,27 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     let width = (count * kind.binary_size()) as u32;
                     b[24..28].copy_from_slice(&width.to_le_bytes());
                     b[28..32].copy_from_slice(&width.to_le_bytes());
-                    // src: rela'd to the task section (the golden's
-                    // rela.task.dma.0.0.symtab[elfsym.task.*], addend 0)
+                    // src: rela'd to the task section with the group
+                    // window's ORIGIN as the addend — the start task's
+                    // byte position in the list (unroll_fetch_task_
+                    // ops.cpp:64-92, the ViewTaskRangeOp window; the
+                    // QWEN R19 [151] root: ours wrote 0 for every
+                    // group while the golden steps the addend by the
+                    // prior groups' entry counts)
+                    let fetch_addend = super::task_locations::TaskLocations::group_start_index(
+                        ctx, executor, *group_idx, *kind,
+                    )
+                    .map(|i| (i * kind.binary_size()) as i64)
+                    .unwrap_or(0);
                     relas.push(SectionRela {
                         offset: base + 40,
                         symbol: kind.section_symbol().into(),
-                        addend: 0,
+                        addend: fetch_addend,
                     });
                     if dma_rec_dbg {
                         eprintln!(
                             "dmarec: list={list} rec={pos} fetch kind={kind:?} gidx={group_idx} \
-                             width={width} src_sym={} loc={:?}",
+                             width={width} addend={fetch_addend} src_sym={} loc={:?}",
                             kind.section_symbol(),
                             ctx.op(*task).loc,
                         );
@@ -3330,6 +3340,34 @@ fn emit_dpu_tasks(
                     crate::workload_dpu_gen::align_up(spec.c_out.max(1), 16) as u32;
                 var.registers.weight_start = ((wt_base & 0x1F_FFFF) >> 4) as u32;
             }
+            // QWEN R19 (f.21a, the [12] 45-record family — THE
+            // PER-WORKLOAD KG-TABLE WINDOW): buildIDUWeightSet
+            // (expand_dpu_config_variant_idu.cpp:24-41) — the variant's
+            // weightStart = ((outStartZ - outChannelOffset) % outputC)
+            // << 4 when the workload carries a weight table, "updated
+            // during run-time relocation by ADDITION with the
+            // weight_table address" (:37-39) — our emission folds the
+            // window into the static word. outStartZ = the DPUTask's
+            // workload out-z start (the tile), outChannelOffset = the
+            // invariant's attr (None here — the split siblings of the
+            // corpus carry their own offset attrs), outputC = the
+            // output buffer's channel count. Dump-pinned qwen: the
+            // scale_query DW's second workload (32 % 48) -> +0x200
+            // (rec 19); the expand_act_channels segments (64 % 1152) ->
+            // vi*0x400 (recs 23..38), part_1's base 1024 % 1152 ->
+            // +0x4000 (rec 39). Single-workload conv tasks keep
+            // out_z = 0 -> no window — byte-unchanged on the majority.
+            if task_type != 4 && weight_table_v.is_some() {
+                let out_c = os[1].max(1) as i64;
+                let off = ctx
+                    .get_attr(inner, "out_channel_offset")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0);
+                let window = (((tile.out_z as i64 - off) % out_c) << 4) as u32;
+                var.registers.weight_start =
+                    (plan.kg_table_addr & 0x1F_FFFF) as u32 + window;
+            }
+
             // QWEN R19 (f.21a, the [11] 391-record tail family) — THE
             // TWO DECODED FIELD TRANSLATIONS:
             //
