@@ -1722,8 +1722,11 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                         .unwrap_or(1)
                         .max(0) as u64;
                     let elem_bits = src_ty.elem_type.bit_width() as u64;
-                    let mut mem_shape: Vec<u64> =
-                        src_ty.mem_shape().iter().map(|&d| d.max(0) as u64).collect();
+                    let mut mem_shape: Vec<u64> = src_ty
+                        .mem_shape()
+                        .iter()
+                        .map(|&d| d.max(0) as u64)
+                        .collect();
                     let mut mem_strides: Vec<u64> =
                         src_ty.get_mem_strides().iter().map(|&b| b as u64).collect();
                     let mem_axis = src_ty

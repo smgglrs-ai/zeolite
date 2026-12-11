@@ -1,0 +1,8 @@
+# census qwen-ours-r19h.blob
+buffer.Constant.0.constant           words  380554224  differ        0  first@word None
+task.dpu.invariant.0.0               words     499576  differ        0  first@word None
+task.dpu.variant.0.0                 words     321944  differ        0  first@word None
+task.dma.0.0                         words     493080  differ        1  first@word 35196
+task.dma.0.1                         words     131544  differ        0  first@word None
+perf.metrics                         words         80  differ        0  first@word None
+rela.task.dma.0.0.symtab             words     100344  differ        0  first@word None

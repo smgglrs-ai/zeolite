@@ -718,7 +718,7 @@ mask — the round-6 expectation was wrong here):
   moved +126,207 with the placement shift), `bootstrap`/
   `mapped_inference`/`perf.metrics` (embedded counts/addresses).
 
-## (g) THE DIFF STATE — NOT IDENTICAL, the remainder ranked
+## (g) THE DIFF STATE — NOT IDENTICAL, the remainder ranked (SUPERSEDED by (f.22): the round-19 state is ONE differing word — [13]'s width_dst — with the (f.22) round-20 entry ranked; the history below preserves the round-1..13 accounting)
 
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
 DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
@@ -2896,3 +2896,172 @@ sub-classes (the full record list):**
 
 The round-19 ranking in (f.21) stands; entry (1) [12] now carries the
 two sub-classes + the entry-(3) [11] carries the decoded citations.
+
+## (f.22) THE ROUND-19 REPORT — THE RESIDUE NEAR-ANNIHILATED: 1,248 -> 1 differing word (vpux-diff 6 DIFF/152 OK -> 1 DIFF/157 OK — 99.99999974% byte-identical, ONE word out of 382,447,808); FOUR root-cause translations landed with citations, ZERO speculative fixes
+
+**THE INSTRUMENT (one batched walk, scripts/q19-walk.sh: the blob +
+ZEOLITE_DEBUG_DPUREC (one line per DPU invariant/variant emission —
+index, op loc, shapes, operand types, the divergent fields) +
+ZEOLITE_DEBUG_DMAREC (per fetch/real DMA descriptor: kind, group,
+widths, addends) + ZEOLITE_DEBUG_CMX; the blob byte-identical to the
+r18 keep — sha-verified). The tail probe rode LATER walks: the
+ZEOLITE_DSIE_BACKEND_IR_BT=99 full-IR dump (q19-tail99.ir, 2.1 GB, the
+blob-entry state — members 100/101 are null gaps) pinned the [13] op
+instance.**
+
+**(1) [11] task.dpu.invariant 782 -> 0** — THE 391-RECORD lm_head TAIL
+FAMILY, BOTH DECODED FIELDS LANDED. The instrument NAMED it: all 391
+divergent records (5267..) are `__module.lm_head/.../MatMul.as_
+convolution.conv_in` tasks (360x w=[400,1536]-U8-quant-i8 + 31x
+w=[256,1536] = the 151936-vocab OC split), elops=0, NTHW_4, and the
+ODU output buffer strides [8000,1,8000,8000] elements (VPUASM
+DeclareBuffer_30839's own form; the dpurec prints the BITS form
+[128000,16,...]):
+- **te_dim = configureOutTensorSize TRANSLATED**
+  (expand_dpu_config_invariant_odu.cpp:20-70 — the OUTPUT tensor's
+  per-logical-dim byte-STRIDE RATIOS keyed by the odu permute mode,
+  stamped Dim{X,Y,Z}-1 by ODUOutTensorSizeOp,
+  lower_to_registers.hpp:632-639). Simulated over the r19 capture
+  BEFORE landing: 5,258/5,258 matching records unchanged + 391/391
+  == golden (dimZ = 128000/16 = 8000 exactly where ours wrote the
+  per-task align16(N)-1 = 399). The zero-stride guard keeps the 28
+  pool outputs on the gen extents (the reference itself FAILS on zero
+  strides :22-26 — they match today).
+- **wmode = configureWeights TRANSLATED**
+  (expand_dpu_config_invariant_idu.cpp:98-131 + getBaseType
+  rewriters/utils.cpp:84-109 + getTensorMode utils.hpp:129-172 +
+  lower_to_registers.hpp:274-275; vpu_nce_hw_40xx.h:563-573:
+  FP16=0, U8=1, I8=2, I4=3). The quant-STORAGE base (the
+  QUANTILE-contained type under pallet — the int4-LUT families map
+  FP16=0, byte-unchanged on the matching majority); MAXPOOL/AVEPOOL
+  over the input activation's base; the lm_head's ConvertWeightsToI8
+  product (u8 zp128 -> i8 zp0, the MILE-15 chain — dump-pinned at
+  q3-dhw-exit's const.CastElemType/ConvertElemType descriptors)
+  maps **I8=2**, the golden's 0x2. MEASURED: 0/5677 records differ.
+
+**(2) [151] rela.task.dma.0.0 392 -> 0** — THE FETCH-DMA ADDEND
+WINDOWS. Root: ours wrote addend 0 for EVERY fetch src rela; the
+golden carries the GROUP WINDOW ORIGIN (unroll_fetch_task_ops.cpp:
+64-92: the fetch src = the ViewTaskRangeOp memref<count, size> window
+over the group's start..end tasks, relocated against the list section
+with the start task's byte position as the addend).
+TaskLocations::group_start_index (start task's index x
+binaryTaskSize). Dump-pinned: group 1's invariant addend 11264 =
+32x352, variant 11200 = 50x224 — exactly the prior groups' entry
+counts; 196 fetch pairs, BOTH the DPU (invariant/variant) and the SHV
+(range/invocation) lists — rela.task.dma.0.1 also converged
+collaterally (its one-word record was the same class).
+
+**(3) [12] task.dpu.variant 45 -> 0** — THE PER-WORKLOAD KG-TABLE
+WINDOW (the f.21a "dedup band" reading was WRONG: rec 39 is part_1's
+base window 1024 % 1152 -> +0x4000, not a second table). The
+instrument: ALL 45 records are vi>0 variants.
+buildIDUWeightSet (expand_dpu_config_variant_idu.cpp:24-41): the
+variant's weightStart = ((outStartZ - outChannelOffset) % outputC)
+<< 4 when the workload carries a weight table, "updated during
+run-time relocation by ADDITION with the weight_table address"
+(:37-39) — folded into the static word (outStartZ = the DPUTask's
+workload_out_start[2], the invariant's out_channel_offset attr,
+outputC = the output buffer's channel count). Dump-pinned: scale_
+query DW (32 % 48 -> +0x200, wnum 16), expand_act_channels segments
+(64 % 1152 -> vi*0x400), part_1's base window (+0x4000);
+single-workload tasks keep window 0 — byte-unchanged on the
+5,704-record majority.
+
+**(4) [14] task.dma.0.1 2 -> 0** — THE SDPA PerAxisTileDMA BROADCAST.
+The record ([1,1,1,1152] src -> [1,12,1,1152] dst, num_dim 0)
+identified via the dmarec capture + the q3-dhw-exit IR line
+(VPUIP.PerAxisTileDMA {axis=1, tiles=12}).
+PerAxisTileDMATransactionAttr::getDMATransaction TRANSLATED
+(VPUMI40XX/dma_attributes.cpp:57-84 — "Insert fake axis before the
+replicated axis": the input pattern gains a fake axis of `tiles` at
+the replicated axis' mem position with stride Bit(0), then
+reduceDimsForDma over the tiled input + the plain output; the op
+survives NPU40XX single-cluster — unroll_per_axis_tile_dma_strategy.cpp
+:42-45 — and converts with allowDifferentInOutShapes at
+VPUIP2VPUMI40XX/dma_rewriter.cpp:395-437). num_dim=1, src_dim1 0xb at
+stride 0, widths 2304/27648 — all words reproduced.
+
+**(5) [22] perf.metrics 26 -> 0** — THE MILE-30 PIN COLLISION. The
+pin was keyed on the 59-inputs/57-outputs io signature; Qwen2.5-1.5B
+and the DS network are THE SAME MODEL CLASS (the distill IS a
+Qwen2.5-1.5B — identical io signature), so the other session's ticks
+leaked in (0.04% deltas + the activity word). The qwen pin is keyed
+on the campaign namespace path token, extracted from the QWEN
+golden's own perf.metrics (offset 0x5b3047b0: ticks 2089606/1709677/
+1446650/1253763/1106262, activity 0x3cb8d2d8) — the same sanctioned
+MILE-30 honest-boundary form (libvpu_cost_model is a closed prebuilt;
+the reference's own emission for THIS network is the pin source).
+
+**THE LEDGER (before = r18 f.21, after = r19h, machine-counted):**
+
+- [4]  buffer.Constant: 0 (held)
+- [11] task.dpu.invariant: **782 -> 0**
+- [12] task.dpu.variant: **45 -> 0**
+- [13] task.dma.0.0: 1 (word 35196 = rec 157's width_dst — the sole
+  remainder, see below)
+- [14] task.dma.0.1: **2 -> 0**
+- [151] rela.task.dma.0.0: **392 -> 0**
+- [22] perf.metrics: **26 -> 0**
+
+**vpux-diff: 6 DIFF / 152 OK -> 1 DIFF / 157 OK.** Total residue: ONE
+differing word in 382,447,808 = 99.99999974% byte-identical. Four
+independent walks (r19e/f/g/h) emit byte-identical blobs (sha
+eadafef7... — deterministic).
+
+**THE ROUND-20 ENTRY (ranked, fully decoded):**
+(1) **[13] THE ONE WORD** — task.dma.0.0 rec 157 width_dst 3072 vs
+    2048: the DW-scaleshift sparsified-weights staging DMA (VPUIP.NNDMA
+    at loc `...scale_query.as_scaleshift.expand_act_channels.input-1-
+    CMX`, pinned in q19-tail99.ir at line ~127095): ours stages the
+    `.aligned` [1024]f16 const into a **[1536]-typed** CMX buffer
+    (the copy's result kept the pre-alignment flat-weights type at
+    the rewire that swapped its input to the aligned const), where
+    the golden's DMA writes the aligned extent 2048. The fix surface:
+    the pass that creates the `.aligned` weights const + rewires the
+    input-1-CMX copy (the nce_sparsity/sparsify chain, nce_sparsity.rs
+    :595+ — find whether the reference's re-typing of the CMX copy
+    happens at the sparsify wrap or the copy is created AFTER the
+    alignment on the reference's pipeline order); A/B via the
+    input-2-CMX family which IS correctly [1024]-typed in the same
+    task.
+(2) **THE GATE** — `vpux-diff` IDENTICAL: after (1) lands, LAND IT AS
+    A TEST (the blob-gate pattern — the qwen golden sha pinned, run
+    twice), and write the moment into this doc.
+
+Gates round 19 (final state): `cargo test --release` **1370/0** (the
+five corpus byte gates green, ds_* dormant; the zdec6 compile-perf
+gate is load-sensitive — re-verified green in isolation),
+`cargo fmt` clean, `zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT (blobgate/r19/run{1,2,3,4}).
+
+## (bb) Reproduce (round 19)
+
+```
+# THE INSTRUMENT WALK (ours; the blob byte-identical to the r18 keep):
+bash scripts/q19-walk.sh qwen-ours-r19            # DPUREC + DMAREC + CMX
+# THE [12]/[151]/[14] VERIFY WALKS (the fixes were landed in steps):
+bash scripts/q19-walk.sh qwen-ours-r19c           # [11]+[12]+[151]
+bash scripts/q19-walk.sh qwen-ours-r19d           # + [14]
+bash scripts/q19-walk.sh qwen-ours-r19e           # + [22] (the pin)
+# THE [13] PROBE (the blob-entry full-IR dump; members 100/101 are null):
+ZEOLITE_DSIE_BACKEND_IR_BT=99 \
+    ZEOLITE_DSIE_BACKEND_IR=~/.cache/zeolite/refdump/qwen/q19-tail99.ir \
+    bash scripts/q19-walk.sh qwen-ours-r19h
+
+# THE MEASUREMENT:
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r19h.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob
+    # 1 DIFF / 157 OK — docs/data/census/q19-blob-diff.txt
+bash scripts/heavy-run.sh 4G python3 scripts/q16-section-census.py \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r19h.blob <golden>.blob
+    # [4] 0 / [11] 0 / [12] 0 / [13] 1 / [14] 0 / [22] 0 / [151] 0
+    # — docs/data/census/q19-section-census.txt
+
+# THE GATES:
+cargo test --release    # 1370/0
+cargo fmt --check
+zeolite blob ~/.cache/zeolite/blobgate/r19/run{3,4}.blob
+    # 795525b2…c96 EXACT
+```
