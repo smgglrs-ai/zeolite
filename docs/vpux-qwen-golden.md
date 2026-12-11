@@ -718,7 +718,7 @@ mask — the round-6 expectation was wrong here):
   moved +126,207 with the placement shift), `bootstrap`/
   `mapped_inference`/`perf.metrics` (embedded counts/addresses).
 
-## (g) THE DIFF STATE — NOT IDENTICAL, the remainder ranked (SUPERSEDED by (f.22): the round-19 state is ONE differing word — [13]'s width_dst — with the (f.22) round-20 entry ranked; the history below preserves the round-1..13 accounting)
+## (g) THE DIFF STATE — CLOSED IDENTICAL at round 20 (see (f.23): `vpux-diff` IDENTICAL, 0 differing words, the gate landed as a test and run twice; the history below preserves the round-1..19 accounting; (f.22)'s round-20 entry was executed and the fix surface RE-ATTRIBUTED honestly — the root was ResolveDMAWithSwizzling's output-side flat re-typing, not the sparsify rewrap)
 
 The IE-exit census is **EXACT (12,433 = 12,433)**; the NCE/SHAVE/
 DHW-entry censuses are EXACT modulo the ±2 LayoutCast/PermuteCast
@@ -3035,6 +3035,163 @@ gate is load-sensitive — re-verified green in isolation),
 `cargo fmt` clean, `zeolite blob` sha256
 `795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
 EXACT (blobgate/r19/run{1,2,3,4}).
+
+## (f.23) THE ROUND-20 REPORT — THE FINISH LINE: `vpux-diff` IDENTICAL (0 differing words in 382,447,808 — the 1.5-GB blob byte-identical end-to-end, sha-exact against the frozen golden); THE GATE LANDED AS A TEST, RUN TWICE; round-19's fix-surface guess REVERSED with citations
+
+**THE ONE WORD, CLOSED (mission 1).** The SOLE residue after round 19
+was `task.dma.0.0` record 157's `width_dst`: ours 0xc00 (3072) vs the
+golden 0x800 (2048). The dmarec instrument + the q19-tail99.ir dump
+pinned the op exactly: the DW-scaleshift **sparsified-weights staging
+DMA** (`VPUIP.NNDMA` at loc
+`__module.model.layers.0.self_attn/aten::scaled_dot_product_attention/
+ScaledDotProductAttention.attention_full.scale_query.as_scaleshift.
+expand_act_channels.input-1-CMX`, q19-tail99.ir:127088-127096) —
+`src_type=F16 src_shape=[1024] dst_type=F16 dst_shape=[1536] width=2048
+width_dst=3072` (the r19 log's rec-157 line). The SRC was already
+golden-exact — ApplySwizzling's flat product of the [48,16,1,1]
+1/√128-splat DW-weights const (the round-4 swizzled 2048-B splat,
+`.aligned` loc, swizzlingKey 5); only the DST side's transaction width
+diverged.
+
+**THE ROOT — round-19's two candidates both REFUSED (dump-first,
+citation-diffed).** Round-19's (f.22) open question — "whether the
+reference's re-typing of the CMX copy happens at the sparsify wrap or
+the copy is created AFTER the alignment on the reference's pipeline
+order" — the answer is NEITHER. The re-typing is
+**`VPUIP.ResolveDMAWithSwizzling` itself**
+(dialect/VPUIP/transforms/passes/resolve_dma_with_swizzling.cpp,
+NPU40XX pipelines.cpp:188): on a keyed DMA whose output side does not
+"already represent the total swizzled buffer" (:99-109), the
+reference computes **ONE `newShape` from `buffAllocSize` — the INPUT's
+total allocation size** — and stamps it on **BOTH** `newInputBuffType`
+and `newOutputBuffType` (:120-152: the F16 branch `newShape[0] =
+buffAllocSize / sizeof(f16)`; every other elem flattens BOTH sides to
+U8 at `[buffAllocSize]` with the elem change applied to the output
+too, :129-133), then rewires the DMA over a NEW flat
+DeclareBuffer at the same section/offset/key (`appendLoc(...,
+"flat_buffer_alloc")`, :154-160). Ours derived the OUTPUT side's flat
+type from the DST's own extent and its flat-1024 short-circuit SKIPPED
+record 157 entirely (dst [1536]f16 = 3072 B, a 1024 multiple) —
+leaving widths 2048/3072 where the input-keyed rule yields 2048/2048,
+the golden's word.
+
+**THE FIX (1:1, src/vpux/backend/vpux_ip/resolve_dma_with_swizzling.rs).**
+The output side now takes the input-keyed flat type, in the
+reference's NEW-op form: a fresh flat DeclareBuffer
+(`{loc}.flat_buffer_alloc`, all attrs copied) replaces the DMA's
+output operand; the OLD buffer keeps its shaped type for its other
+users — an NCE task consumes the same value (the [1536] sparsify-
+pretend type the DPU records read), and an in-place retype would leak
+the flat form into them. The guard is its substrate rendering: skip
+iff the dst is already flat at the INPUT's total extent. Two
+byte-extent idiom bugs fixed in this file on the way
+(`size * (bits + 7) / 8` evaluated as `(size*(bits+7))/8`; the correct
+`size * ((bits+7)/8)` was already at type_is_flat_aligned :232 —
+swizzling.rs:380 carries the old form and is LEFT UNTOUCHED: its
+current product feeds the matching corpus blobs; changing it without
+a golden delta is out of scope, recorded here).
+
+**PINNED, MUTATION-CHECKED**: `the_input_keyed_flat_retype_of_the_
+q20_record157` (the exact rec-157 shape: src [1024]f16 const + dst
+[1536]f16 keyed buffer → the new [1024]f16 output operand at the same
+section/offset/key, the old type preserved for the task, the DMA
+result retyped; temporarily restoring the dst-keyed derivation fails
+it at [1536] vs [1024] — tried, then reverted),
+`an_equal_extent_flat_dma_is_untouched`, `a_u8_input_flattens_the_
+output_to_u8`.
+
+**THE LEDGER, before/after** (q16-section-census on the r19h→r20
+pair): [13] task.dma.0.0 **1 → 0**. [4] 0 / [11] 0 / [12] 0 / [14] 0
+/ [22] 0 / [151] 0 — all held. **`vpux-diff`: 1 DIFF / 157 OK →
+IDENTICAL** — 0 differing words in 382,447,808, blob the exact golden
+size 1,530,556,736 B, ours' sha256 **`9ad746749e66ed410da4843c671dc2
+98e101f3dfa7b6a8884aec7208fcc7fd13` == the frozen golden's**.
+
+**THE GATE, LANDED AS A TEST (mission 2) —
+`tests/vpux_qwen_full_blob_gate.rs`** (the five corpus byte gates'
+shape at 1.5-GB scale): emit ours through the RECORDED full-chain
+protocol (qg-walk.sh's `vpux-dsie` knob set — the census envs are
+REQUIRED: without them the walk stops early, exit 0, no blob), then
+(a) sha-pin the FROZEN GOLDEN itself (the gate is keyed on
+`9ad746…fd13`, not on whatever file sits at the path), (b) assert
+ours' sha == the same pin, (c) assert the canonical `zeolite
+vpux-diff` verdict prints IDENTICAL. Heavy-gate mechanics the first
+attempts pinned: the host build semaphore caps every test process at
+6-GB SOFT VIRTUAL, the chain dies SILENTLY under it (exit 0, no
+blob), and `systemd-run --scope` children INHERIT the caller's
+rlimits — the test raises its own soft limit to 19 GiB (the
+uncapped-shell condition qg-walk runs under) before riding the
+heavy-run cgroup runner (MemoryMax=19G); a size assert catches every
+silent-truncation class loudly.
+
+**RUN TWICE (the determinism close)**: gate run #1 PASS at 817.07 s,
+gate run #2 PASS at 878.11 s — both IDENTICAL, both sha-exact. The
+walk is `#[ignore]`d (the standing one-instance rule — ~700 s + 5.7 GB
+RSS); the recorded invocation:
+
+```
+cargo test --release --test vpux_qwen_full_blob_gate -- --ignored
+```
+
+**THE CAMPAIGN'S RESULT.** After the 2026-12-08 regulatory halt
+stopped all DeepSeek work, the compliant replacement target
+(Qwen2.5-1.5B-Instruct via the OpenVINO int4-ov export — the same io-
+signature model class, non-DeepSeek corpus, full halt compliance)
+took twenty rounds from a first ledger of 23 DIFF sections to
+**byte-identical end-to-end**: the IE-exit census EXACT (12,433 =
+12,433), all ten boundary censuses exact, and the emitted
+1.5-GB blob — 382,447,808 words across 158 ELF sections — every
+section, every byte, IDENTICAL to the reference compiler's own
+release-wheel golden. The zeolite translation now reproduces the
+reference's full nGraph → IE → VPU → VPUIP → WLM → ELF chain on a
+real production LLM without one differing byte of output.
+
+Gates round 20 (final state): `cargo test --release` **1373/0** (the
+five corpus byte gates green; +3 tests: the three new pins; the gate
+test registered #[ignore]; ds_* dormant, not run), `cargo fmt` clean,
+`zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT (blobgate/r20/run{1,2}.blob, fresh paths),
+`docs/data/census/q20-blob-diff.txt` — **the IDENTICAL verdict,
+committed**.
+
+## (cc) Reproduce (round 20 — the finish line)
+
+```
+# THE ROOT VERIFICATION (no reference compiles — the kept instruments):
+grep -n "as_scaleshift.expand_act_channels.input-1-CMX" \
+    ~/.cache/zeolite/refdump/qwen/q19-tail99.ir
+        # the pinned op: the NNDMA's dst DeclareBuffer [1536] vs
+        # its own src const [1024]
+grep -m1 "list=0 rec=157 " ~/.cache/zeolite/refdump/qwen/qwen-ours-r19.log
+        # ours BEFORE: width=2048 width_dst=3072 (the golden: 2048/2048)
+
+# THE FIXED WALK + THE LEDGER:
+bash scripts/q19-walk.sh qwen-ours-r20
+target/release/zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r20.blob \
+    ~/.cache/zeolite/qwen25-1.5b/genai/qwen-genai.blob
+        # IDENTICAL (1530556736 bytes) — docs/data/census/q20-blob-diff.txt
+sha256sum ~/.cache/zeolite/refdump/qwen/qwen-ours-r20.blob
+        # 9ad746749e66ed410da4843c671dc298e101f3dfa7b6a8884aec7208fcc7fd13
+        # — the frozen golden's own hash
+
+# THE GATE, LANDED AS A TEST — RUN TWICE:
+cargo test --release --test vpux_qwen_full_blob_gate -- --ignored
+        # run 1: ok (817.07 s) — IDENTICAL, sha-exact
+        # run 2: ok (878.11 s) — IDENTICAL, sha-exact
+
+# THE PINS:
+cargo test --release --lib -- resolve_dma_with_swizzling
+        # 4 passed: the record-157 input-keyed pin (mutation-checked),
+        # the equal-extent skip, the U8 arm
+
+# THE GATES:
+cargo test --release    # 1373/0 over 73 suites
+cargo fmt --check
+target/release/zeolite blob ~/.cache/zeolite/blobgate/r20/run1.blob
+target/release/zeolite blob ~/.cache/zeolite/blobgate/r20/run2.blob
+    # 795525b2...c96 EXACT twice
+```
 
 ## (bb) Reproduce (round 19)
 
