@@ -2682,3 +2682,160 @@ zeolite blob ~/.cache/zeolite/blobgate/r17/run2.blob   # sha256
 zeolite vpux-diff …/qwen-ours-r16c.blob …/qwen-genai.blob
     # 7 DIFF / 151 OK — unchanged (docs/data/census/q16-blob-diff.txt)
 ```
+
+## (f.21) THE ROUND-18 REPORT — THE PARITY ROOT LANDED AND THE [4] CLASS IS GONE: replaceAllUsesWith re-rooted ORDER-PRESERVING (the shipped reference VCL f45de31's own semantic, MEASURED by the q18-tree create-order capture at BOTH uniquify sites); vpux-diff 7 DIFF to 6 DIFF, buffer.Constant 8,771,920 to 0 differing words
+
+**THE CAPTURE (scripts/q18-ref-usr-tree.sh — one mem-gated reference
+compile carrying BOTH probes; the artifacts at refdump/qwen/q18-tree
++ q18-tree.log, kept).** The round-17 shortfall was evidence, not
+measurement: no boundary dump existed inside the 26_12..28_13 window,
+so the net-ASC agent was inferred (the [s0..s11] two-band consistency
+argument). The round-18 instrument closes that with the reference's
+own TRACE (`IE_NPU_LOG_FILTER=uniquify-branches`, `LOG_LEVEL=
+"LOG_TRACE"`): uniquify_branches.cpp logs `Create new Slice: {op}`
+PER RE-CREATED SLICE and the {op} print carries static_offsets — the
+LINE ORDER is the getUsers() iteration order = the band-root USE-LIST
+DIRECTION at that uniquify slot, measured DIRECTLY on the shipped
+prebuilt at BOTH slots. Alongside it, the IN-WINDOW FUNC-LEVEL IR
+TREE (`IE_NPU_IR_PRINT_TO_FILE_TREE` + BEFORE with the window's func
+passes in the printing filter — 20 func files: 25_5..28_10 bracket
+every member 202..210; the module-level N_canonicalize/N_cse files
+are clobbered by later pipeline stages' counters, the func-level
+chain is the reliable movie).
+
+**THE MEASUREMENT (the log's 3,976 'Create new Slice' lines,
+classified by kind):**
+
+- **AffineReshape site 1 (member 200): 84/84 sites create the
+  o_proj/KV 12-band DESC 1408 to 0** (the capture log head:
+  'Create new Slice' 1408, 1280, ..., 0 — and the 28 Reorder 70-band
+  sites create DESC, the round-16 concat-arm product, consistent).
+- **Reorder site 2 (member 210): 84/84 sites create the SAME
+  o_proj/KV 12-band ASC 0 to 1408** (the 29_14 two-ASC-12-groups
+  product).
+- **NO CHURN across members 202..209**: the frame tree shows AR=542
+  and Slice=3108 CONSTANT at every entry 25_5 through 28_10, the
+  band DESC in block order everywhere (the slices' order/identity
+  never re-registered between the slots).
+
+**THE MECHANISM — SETTLED.** Site-1's DESC re-creation leaves the
+new band's use list reading [s0..s11] newest-first (the ASC image of
+the DESC creation order). Site 2 enters reading the SAME [s0..s11].
+Between the slots exactly ONE use-block move touches those 12 slices:
+the member-201 canonicalizer's FuseAffineReshapes compose (the AR(AR)
+hoisted root to the composed AR(SDPA), mapping [[0],[1],[1],[1,2,3]]
+— the wire frame's own 25_5 product; both sides' compose
+source-verified identical, f.20). Therefore the SHIPPED VCL's
+replaceAllUsesWith moves the use block ORDER-PRESERVING. The public
+checkout's vendored MLIR (the r3-tree's own lineage — 0ce4ad625
+thirdparty/llvm-project UseDefLists.h:211-214 +
+IROperandBase::insertInto, head-insert) REVERSES; our translation had
+modeled the reversal since MILE-38; ours flipped at member-201 (the
+q17b USETRACE pin) and re-created the band DESC at member 210 where
+the reference nets ASC — the f.20 one-inversion-short root, now
+measured, not inferred. The MILE-38 rotary placement contract is the
+AHEAD-OF-EXISTING-USES part (kept); only the block's internal order
+changes.
+
+**THE FIX + THE PINS.** `IrContext::replace_all_uses_with` drops the
+reverse; the moved block lands ahead of the target's existing uses
+order-preserving. The `replace_all_uses` unit test re-pinned to the
+new contract with the citation. The new end-to-end pin
+`compose_preserves_use_list_order` reproduces the capture chain
+(the capture's own shapes: x[1,2,6,128] to AR1 dm [[0],[1],[1],[1]]
+to [1,1536] to 3x 2D ASC slices to per-slice AR dm [[0],[1,2,3]];
+site-1 hoist re-creates DESC [256,128,0]; the canonicalizer composes
+to AR_new over x, dm [[0],[1],[1],[1,2,3]] EXACTLY the capture's 25_5
+mapping — StrArray-pinned; THE ROUND-18 ASSERT: the use list still
+[s0,s1,s2] where the reversing model yields [s2,s1,s0]; site-2
+MoveReorderBeforeSlice re-creates ASC [0,128,256] — the reference's
+29_14 product). Discriminator-verified: temporarily restoring the
+reverse fails the test EXACTLY at the round-18 assert; reverted.
+
+**THE LEDGER (before = r16c/r17, after = r18, machine-counted by
+q16-section-census.py over qwen-ours-r18.blob vs the golden):**
+
+- **[4] buffer.Constant: 8,771,920 to 0 differing words.** The
+  o_proj/KV 12-band const-order family converged WHOLE — the core
+  constant body (380,554,224 words) is now byte-identical, and the
+  whole-file first divergence moved from offset 470,631,882 to
+  1,525,771,412.
+- **[11] task.dpu.invariant: 2,462 to 782** (the band's record ripple
+  shrank with the class; the residue is the same CMX-address family
+  — first divergence moved 10276 to 1854036).
+- **[12] task.dpu.variant: 45** (all +188 weight_start — UNCHANGED,
+  the scale-table dedup, the round-19 entry 1).
+- **[13] task.dma.0.0: 1** / **[14] task.dma.0.1: 2** — unchanged
+  tails (the r12-era one/two-word records).
+- **[22] perf.metrics: 26** — unchanged (cycle totals + the f64 word).
+- **[151] rela.task.dma.0.0: 392** — unchanged (the r12 addend-window
+  class).
+
+**vpux-diff: 7 DIFF / 151 OK to 6 DIFF / 152 OK** (every section
+SIZE-EQUAL, blob the exact golden size;
+docs/data/census/q18-blob-diff.txt). Total residue: 1,248 differing
+words in 382,447,808 — 99.99967% byte-identical.
+
+Gates round 18: `cargo test --release` **1370/0** (the five corpus
+byte gates green, ds_* dormant; the new pin test), `cargo fmt` clean,
+`zeolite blob` sha256
+`795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
+EXACT twice (`~/.cache/zeolite/blobgate/r18/run{1,2}.blob`).
+
+**THE RANKED ROUND-19 ENTRY**:
+(1) **THE SCALE-TABLE BAND DEDUP** — the 45 task.dpu.variant
+    weight_start records (ours ONE shared 0x1d800 scale-table address
+    where the golden materializes per-layer 1-KiB swizzle-aligned
+    tables at 0x400 stride): the const dedup/allocator composition
+    the f.18/f.19 rounds recorded; landing it also retires the
+    per-layer share of the [11] 782-word invariant residue.
+(2) **THE 392 ADDEND-WINDOW RELAS** ([151], the 0x2c00-class SubView
+    windows riding the const remap) — recount after (1).
+(3) **THE TAILS** — the [11] residue recount, the one/two-word DMA
+    records ([13] width_dst 0xc00 vs 0x800; [14] the 2-D cfg bit +
+    word@96), perf 26 (the cycle totals + the f64 word).
+(4) **THE GATE** — `vpux-diff` IDENTICAL.
+
+## (aa) Reproduce (round 18)
+
+```
+# THE CAPTURE ANALYSIS (the on-disk q18-tree — NEVER re-run the
+# reference; the capture is kept): classify every 128-step band in
+# the create-order log by kind + direction —
+#   AffineReshape 84/84 DESC-12 (site 1),
+#   Reorder       84/84 ASC-12  (site 2),
+#   Reorder       28 DESC-70    (the down_proj concat class)
+bash scripts/heavy-run.sh 4G python3 scripts/q18-create-order.py \
+    ~/.cache/zeolite/refdump/qwen/q18-tree.log
+
+# THE NO-CHURN BRACKET (the frame tree): AR=542 and IE.Slice=3108
+# CONSTANT at every in-window entry 25_5..28_10 (func_func_main files)
+
+# THE CAPTURE'S OWN COMPOSED FRAME (the 25_5 one-hop root):
+grep "o_proj.*AffineReshape" \
+    ~/.cache/zeolite/refdump/qwen/q18-tree/builtin_module_Model0/func_func_main/25_5_swap-transpose-concat.mlir
+    # dim_mapping [[0], [1], [1], [1, 2, 3]] over the SDPA MatMul —
+    # the pin test's expected mapping
+
+# THE PINS:
+cargo test --release compose_preserves_use_list_order
+cargo test --release replace_all_uses
+cargo test --release reslice_twice_inverts_back_to_asc
+
+# THE MEASUREMENT:
+bash scripts/q16-walk.sh qwen-ours-r18
+zeolite vpux-diff ~/.cache/zeolite/refdump/qwen/qwen-ours-r18.blob \
+    ~/.cache/zeolite/genai/qwen-genai.blob
+    # 6 DIFF / 152 OK — docs/data/census/q18-blob-diff.txt
+bash scripts/heavy-run.sh 4G python3 scripts/q16-section-census.py \
+    ~/.cache/zeolite/refdump/qwen/qwen-ours-r18.blob <golden>.blob
+    # [4] 0 (was 8,771,920) / [11] 782 (was 2,462) / [12] 45 /
+    # [13] 1 / [14] 2 / [22] 26 / [151] 392
+
+# THE GATES:
+cargo test --release    # 1370/0
+cargo fmt --check
+zeolite blob ~/.cache/zeolite/blobgate/r18/run1.blob
+zeolite blob ~/.cache/zeolite/blobgate/r18/run2.blob
+    # 795525b2…c96 EXACT twice
+```
