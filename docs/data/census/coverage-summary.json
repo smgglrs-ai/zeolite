@@ -1,25 +1,30 @@
 {
- "covered_any_form_pct": 35.1,
+ "covered_any_form_pct": 40.2,
  "demand_names_not_in_supply": [
   "IE.arch37xx.initial-low-precision-transformations",
+  "IE.fuse-quantization-multiply",
   "IE.batch-op-processing-pipeline-rewriter-executor",
   "IE.convert-assign-read-value-to-returns-and-inputs",
-  "IE.split-large-ops",
   "IE.convert-gather-elements",
   "IE.swap-pad",
   "IE.swap-d2s-scale-shift",
-  "IE.adjust-for-vpu.legalizations",
+  "IE.adjust-for-vpu.legalizations<a>",
+  "IE.adjust-for-vpu.legalizations<b>",
   "IE.adjust-for-vpu.tail",
-  "IE.handle-hyper-parameters",
   "IE.convert-to-convolution",
   "IE.reorder-fake-quantize",
-  "IE.scaleshift-processing",
-  "IE.arch40xx.low-precision",
+  "IE.adjust-scale-shift-for-dw",
+  "IE.convert-scaleshift-to-dw",
+  "IE.convert-constant-dynamic-dequantize-to-dequantize",
+  "IE.convert-to-palletization-lut",
+  "IE.convert-to-mixed-precision",
+  "IE.convert-weights-to-unsigned+convert-weights-to-i4",
+  "IE.fuse-outstanding-dequant",
+  "IE.convert-to-mixed-precision",
+  "IE.convert-quantize-ops-to-nce",
   "IE.optimize-activations",
   "IE.split-and-map-bilinear-interpolate-on-dpu",
   "IE.insert-reorder-between-layer-and-concat",
-  "IE.mem-permute-processing",
-  "IE.optimize-view-like-ops",
   "IE.optimize-slice-op",
   "IE.dimension-alignment",
   "IE.final-transformation",
@@ -55,8 +60,8 @@
   "ranked": [],
   "types_not_importable": 0
  },
- "loud_gap_pct": 25.5,
- "ops_modeled_total": 141,
+ "loud_gap_pct": 29.1,
+ "ops_modeled_total": 166,
  "ops_per_dialect": {
   "Bytecode": {
    "modeled": 0,
@@ -94,7 +99,7 @@
    "supply": 2
   },
   "IE": {
-   "modeled": 78,
+   "modeled": 82,
    "registered": 237,
    "supply": 237
   },
@@ -124,7 +129,7 @@
    "supply": 16
   },
   "VPU": {
-   "modeled": 37,
+   "modeled": 55,
    "registered": 262,
    "supply": 262
   },
@@ -134,7 +139,7 @@
    "supply": 16
   },
   "VPUIP": {
-   "modeled": 19,
+   "modeled": 22,
    "registered": 57,
    "supply": 57
   },
@@ -167,33 +172,33 @@
  "ops_registered_total": 972,
  "ops_supply_total": 972,
  "pass_status_counts": {
-  "ABSENT": 210,
-  "gap": 136,
-  "implemented-unregistered": 19,
+  "ABSENT": 164,
+  "gap": 155,
+  "implemented-unregistered": 5,
   "noop-analysis": 3,
-  "noop-proven": 45,
-  "noop-root-absent": 22,
-  "translated": 89,
+  "noop-proven": 39,
+  "noop-root-absent": 20,
+  "translated": 138,
   "translated-emitter": 9
  },
  "pass_status_counts_gated_mentions": {
-  "ABSENT": 65,
-  "gap": 18,
-  "implemented-unregistered": 4,
+  "ABSENT": 53,
+  "gap": 24,
+  "implemented-unregistered": 3,
   "noop-proven": 10,
   "noop-root-absent": 2,
-  "translated": 16,
+  "translated": 23,
   "translated-emitter": 3
  },
- "silently_absent_pct": 39.4,
+ "silently_absent_pct": 30.8,
  "supply_mention_match_kinds": {
   "alias": 68,
-  "exact": 341,
-  "implemented-unregistered": 31,
-  "none": 230,
-  "prefix": 8
+  "exact": 417,
+  "implemented-unregistered": 7,
+  "none": 177,
+  "prefix": 9
  },
  "supply_pipeline_members_unique": 533,
  "translated_emitter_pct": 1.7,
- "translated_pct": 16.7
+ "translated_pct": 25.9
 }

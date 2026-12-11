@@ -1847,6 +1847,7 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
             .collect();
         let mut data = Vec::with_capacity(specs.len() * 224);
         let mut relas = Vec::new();
+        let dma_rec_dbg = std::env::var("ZEOLITE_DEBUG_DMAREC").is_ok();
         for (pos, spec) in specs.iter().enumerate() {
             let base = (pos * 224) as u64;
             match spec {
@@ -1874,6 +1875,14 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                         symbol: kind.section_symbol().into(),
                         addend: 0,
                     });
+                    if dma_rec_dbg {
+                        eprintln!(
+                            "dmarec: list={list} rec={pos} fetch kind={kind:?} gidx={group_idx} \
+                             width={width} src_sym={} loc={:?}",
+                            kind.section_symbol(),
+                            ctx.op(*task).loc,
+                        );
+                    }
                     // dst: the DIRECT CMX task location
                     // (ResolveWLMTaskLocation's slot model)
                     if let Some(dst) = locations.group_start(ctx, executor, *group_idx, *kind) {
@@ -1911,6 +1920,56 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                 }
                 Spec::Real(f) => {
                     let (desc, src_sym, dst_sym) = compose_dma_task(ctx, f);
+                    if dma_rec_dbg {
+                        eprintln!(
+                            "dmarec: list={list} rec={pos} real src_type={:?} src_shape={:?} \
+                             dst_type={:?} dst_shape={:?} num_dim={} width={} width_dst={} \
+                             conv_cfg={:#x} sdims=({},{},{}) ddims=({},{},{}) \
+                             sstr=({:#x},{:#x},{:#x}) dstr=({:#x},{:#x},{:#x}) wait={:?} upd={:?} \
+                             ooo={} src={} dst={}",
+                            ctx.value(f.src).ty.elem_type,
+                            ctx.value(f.src).ty.shape.0,
+                            ctx.value(f.dst).ty.elem_type,
+                            ctx.value(f.dst).ty.shape.0,
+                            f.num_dim,
+                            f.width,
+                            f.width_dst,
+                            f.conversion_cfg,
+                            f.src_dim1,
+                            f.src_dim2,
+                            f.src_dim3,
+                            f.dst_dim1,
+                            f.dst_dim2,
+                            f.dst_dim3,
+                            f.src_stride1,
+                            f.src_stride2,
+                            f.src_stride3,
+                            f.dst_stride1,
+                            f.dst_stride2,
+                            f.dst_stride3,
+                            f.wait,
+                            f.update,
+                            f.out_of_order,
+                            match &src_sym {
+                                AddrSymbol::Reloc { symbol, addend } => {
+                                    format!("{symbol}+{addend}")
+                                }
+                                AddrSymbol::Direct(a) => format!("direct {a:#x}"),
+                                AddrSymbol::Unresolved(s) => {
+                                    format!("unresolved {s}")
+                                }
+                            },
+                            match &dst_sym {
+                                AddrSymbol::Reloc { symbol, addend } => {
+                                    format!("{symbol}+{addend}")
+                                }
+                                AddrSymbol::Direct(a) => format!("direct {a:#x}"),
+                                AddrSymbol::Unresolved(s) => {
+                                    format!("unresolved {s}")
+                                }
+                            },
+                        );
+                    }
                     data.extend_from_slice(&desc);
                     // the constant src's slot rides the relocation
                     // addend (the golden's per-const offsets)
@@ -2355,6 +2414,7 @@ fn emit_dpu_tasks(
     String,
 > {
     use crate::workload_dpu_gen::{DpuCmxPlan, DpuConvSpec, DpuPostOp, DpuTaskCfg, DpuTaskType};
+    let dpu_rec_dbg = std::env::var("ZEOLITE_DEBUG_DPUREC").is_ok();
     // ROUND-11: the execution-group END tasks (the markers; see
     // work_items.rs — GroupExecutionOps/SplitEnqueueOps). The variant
     // chain below cuts at them, exactly where SplitEnqueueOps cut the
@@ -3269,6 +3329,157 @@ fn emit_dpu_tasks(
                 var.registers.weight_num =
                     crate::workload_dpu_gen::align_up(spec.c_out.max(1), 16) as u32;
                 var.registers.weight_start = ((wt_base & 0x1F_FFFF) >> 4) as u32;
+            }
+            // QWEN R19 (f.21a, the [11] 391-record tail family) — THE
+            // TWO DECODED FIELD TRANSLATIONS:
+            //
+            // (1) te_dim = configureOutTensorSize
+            // (expand_dpu_config_invariant_odu.cpp:20-70): the ODU
+            // EXTENTS are the OUTPUT tensor's per-logical-dim BYTE-STRIDE
+            // RATIOS keyed by the odu permute mode
+            // (configurePermuteMode :108-128 — ZXY/NHWC etc.), stamped
+            // Dim{X,Y,Z}-1 by ODUOutTensorSizeOp
+            // (lower_to_registers.hpp:632-639). The gen's per-task
+            // (out_h, align16(C_out)) extents coincide with the ratio
+            // image on every dense-alloc output (sim over the r19 walk:
+            // 5,258/5,258 matching records identical); the lm_head's
+            // [8000,1,8000,8000]-strided ODU view diverges — dimZ =
+            // strideX/strideZ = 8000 vs the 400-column per-task piece
+            // (VPUASM DeclareBuffer's own strides, the golden te0
+            // 0x03e7e000 across all 391). The ratio image applies when
+            // every stride is non-zero and divides; outputs with zero
+            // strides keep the gen form (the reference's
+            // configureOutTensorSize FAILS on zero strides :22-26 —
+            // the 28 pool records, which match today).
+            //
+            // (2) wmode = configureWeights
+            // (expand_dpu_config_invariant_idu.cpp:98-131):
+            // getTensorMode(getBaseType(weightsType)) — getBaseType
+            // (rewriters/utils.cpp:84-109) strips the quant to its
+            // storage base, or the QUANTILE-CONTAINED type under pallet
+            // mode; lowered as Field_wmode
+            // (lower_to_registers.hpp:274-275; vpu_nce_hw_40xx.h:563-573:
+            // FP16=0, U8=1, I8=2, I4=3, BF16=5, U4=6 — the I2/BIN/FP8
+            // enum values have no storage class in our type model). MAXPOOL/AVEPOOL read the input activation's base
+            // type (:99-102). The f16-majority and i4-quantile-pallet
+            // families map to FP16 (0 — the gen's default, byte-unchanged
+            // on 5,286 records); the lm_head's ConvertWeightsToI8
+            // product (u8 zp128 -> i8 zp0, the MILE-15 chain pinned at
+            // q3-dhw-exit's const.CastElemType/ConvertElemType
+            // descriptors) maps to I8 (2 — the golden's 0x2 on the 391).
+            {
+                use crate::vpux::ir::types::QuantStorage;
+                let out_strides: Vec<i64> = out_ty.get_strides();
+                if out_strides.len() == 4 && out_strides.iter().all(|&s| s > 0) {
+                    // logical (N,C,H,W): strideB = N, strideZ = C,
+                    // strideY = H, strideX = W (the C's Dims4D::Act
+                    // indices over the order-aware strides)
+                    let (s_b, s_z, s_y, s_x) = (
+                        out_strides[0],
+                        out_strides[1],
+                        out_strides[2],
+                        out_strides[3],
+                    );
+                    let perm = (inv.registers.odu_cfg >> 27) & 0x7;
+                    // the configureOutTensorSize ratio table (:31-66)
+                    let dims: Option<(i64, i64, i64)> = match perm {
+                        0 => Some((s_b / s_y, s_y / s_x, s_x / s_z)), // PERMUTE_ZXY (NHWC)
+                        1 => Some((s_z / s_y, s_b / s_x, s_x / s_z)), // PERMUTE_YZX (NWCH)
+                        2 => Some((s_x / s_y, s_b / s_x, s_y / s_z)), // PERMUTE_ZYX (NWHC)
+                        3 => Some((s_b / s_y, s_z / s_x, s_y / s_z)), // PERMUTE_XZY (NHCW)
+                        4 => Some((s_x / s_y, s_z / s_x, s_b / s_z)), // PERMUTE_YXZ (NCWH)
+                        5 => Some((s_z / s_y, s_y / s_x, s_b / s_z)), // PERMUTE_XYZ (NCHW)
+                        _ => None,
+                    };
+                    if let Some((dim_y, dim_x, dim_z)) = dims {
+                        if dim_x > 0 && dim_y > 0 && dim_z > 0 {
+                            inv.registers.te_dim0 =
+                                ((dim_y as u32 - 1) & 0x1FFF) | (((dim_z as u32 - 1) & 0x1FFF) << 13);
+                            inv.registers.te_dim1 = (dim_x as u32 - 1) & 0x1FFF;
+                        }
+                    }
+                }
+                // getBaseType (the quant storage base; the quantile's
+                // contained type comes back as the f16 class for the
+                // int4 LUT families → FP16)
+                let base_elem = |ty: &crate::vpux::ir::types::NdType| -> crate::vpux::ir::types::ElemType {
+                    match &ty.quant {
+                        Some(q) => match q.storage() {
+                            QuantStorage::Quantile(qt) => qt.quantile,
+                            QuantStorage::Elem(e) => *e,
+                        },
+                        None => ty.elem_type,
+                    }
+                };
+                use crate::vpux::ir::types::ElemType;
+                // MAXPOOL(2)/AVEPOOL(3): the input activation's base
+                // type; every other task: the weights operand's
+                let wmode_elem = match task_type {
+                    2 | 3 => Some(base_elem(&in_ty)),
+                    _ => weights_v.map(|wv| base_elem(&ctx.value_type(wv))),
+                };
+                if let Some(e) = wmode_elem {
+                    // getTensorMode → VpuInputTensorDType
+                    // (vpu_nce_hw_40xx.h:563-573)
+                    let wmode: Option<u32> = match e {
+                        ElemType::F16 => Some(0),
+                        ElemType::U8 => Some(1),
+                        ElemType::I8 => Some(2),
+                        ElemType::I4 => Some(3),
+                        ElemType::BF16 => Some(5),
+                        ElemType::U4 => Some(6),
+                        // I2/BIN/FP8 (the C's 4/7/8) have no ElemType
+                        // variant in our type model — no weights
+                        // storage of those classes exists on the
+                        // translated corpora
+                        _ => None, // unmapped storage: keep the gen default
+                    };
+                    if let Some(w) = wmode {
+                        inv.registers.tensor_mode = (inv.registers.tensor_mode & !0xF) | w;
+                    }
+                }
+            }
+            // QWEN R19 (f.21a): the record->task mapping instrument —
+            // one line per emitted invariant/variant record so the
+            // blob's section record ids (the r18 residue: [11] the
+            // 391-record wmode/te_dim0 tail family, [12] the 45
+            // weight_start records) name their IR ops, shapes and
+            // operand types.
+            if dpu_rec_dbg {
+                let (tmode, te0, te1, tsz0, tsz1, odu, elops) = (
+                    inv.registers.tensor_mode,
+                    inv.registers.te_dim0,
+                    inv.registers.te_dim1,
+                    inv.registers.tensor_size0,
+                    inv.registers.tensor_size1,
+                    inv.registers.odu_cfg,
+                    inv.registers.elops_wload,
+                );
+                let (wtstart, wtnum, wtsize, wsz0, wsz1, teend0, teend1) = (
+                    var.registers.weight_start,
+                    var.registers.weight_num,
+                    var.registers.weight_size,
+                    var.registers.workload_size0,
+                    var.registers.workload_size1,
+                    var.registers.te_end0,
+                    var.registers.te_end1,
+                );
+                let w = weights_v.map(|wv| {
+                    let t = ctx.value(wv).ty.clone();
+                    (t.shape.0.clone(), format!("{:?}", t.elem_type))
+                });
+                eprintln!(
+                    "dpurec: inv={idx} vrec={global_vi} vi={vi} ttype={task_type} loc={:?} \
+                     is={is_:?} os={os:?} w={w:?} wt_tbl={} out_mem={:?} out_strides={:?} \
+                     tmode={tmode:#010x} te0={te0:#010x} te1={te1:#010x} tsz0={tsz0:#010x} \
+                     tsz1={tsz1:#010x} odu={odu:#010x} elops={elops:#010x} | \
+                     wtstart={wtstart:#010x} wtnum={wtnum} wtsize={wtsize} wsz0={wsz0:#010x} \
+                     wsz1={wsz1:#010x} teend0={teend0:#010x} teend1={teend1:#010x}",
+                    ctx.op(inner).loc,
+                    weight_table_v.is_some(),
+                    out_ty.mem_shape(),
+                    out_ty.get_strides(),
+                );
             }
             // GQA14: ONE invariant per NCE task (the first workload's
             // iteration emits it); every workload's variant emits
