@@ -338,6 +338,7 @@ include!("lit/convert_non_constant_pad_to_slice_and_concat_table.rs");
 include!("lit/convert_pad_to_concat_table.rs");
 include!("lit/convert_nearest_to_broadcast_or_strided_concat_table.rs");
 include!("lit/convert_bilinear_to_strided_concat_and_conv_table.rs");
+include!("lit/convert_upsampling_to_strided_concat_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -415,6 +416,20 @@ fn convert_bilinear_to_strided_concat_and_conv_family() {
             &mut CanonicalizerPass,
         ],
         19,
+    );
+}
+
+#[test]
+fn convert_upsampling_to_strided_concat_family() {
+    // the reference RUN line: --convert-upsampling-to-strided-concat
+    // (the 37XX platform-variant file — the pass's only lit coverage)
+    family_gate_min(
+        "convert-upsampling-to-strided-concat",
+        CONVERT_UPSAMPLING_TO_STRIDED_CONCAT_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_upsampling_to_strided_concat::ConvertUpsamplingToStridedConcatPass,
+        ],
+        9,
     );
 }
 

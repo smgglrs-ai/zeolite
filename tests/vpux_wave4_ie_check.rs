@@ -1262,7 +1262,11 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // strided-concat nearest core + the depthwise average conv, the
     // 2x2 ASYMMETRIC V2 fast path and the small-channel Reorder/
     // MemPermute split) = 135
-    assert_eq!(translated, 135, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 2 (RESIZE 3): + IE.convert-upsampling-to-
+    // strided-concat (:394 — the upsampling unwrap: the per-axis
+    // [input, zeros] strided concats + the oversample slice + the
+    // residual CONSTANT pad; the DMA-able form re-stamps its pads) = 136
+    assert_eq!(translated, 136, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

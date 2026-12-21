@@ -1752,10 +1752,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.convert-groupconv-to-conv<b>",
         "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp (pipelines.cpp:393 — the AdjustForVU site)",
     ));
-    v.push(gap(
-        "IE.convert-upsampling-to-strided-concat",
-        "dialect/IE/transforms/passes/convert_upsampling_to_strided_concat.cpp (pipelines.cpp:394)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::convert_upsampling_to_strided_concat::ConvertUpsamplingToStridedConcatPass,
+    )); // :394 — the upsampling unwrap: the per-axis [input, zeros]
+        // strided-concat pair + the oversample slice + the residual
+        // CONSTANT pad (the DMA-able form re-stamps its pads)
     v.push(pass(
         crate::vpux::passes::convert_negative_pad_to_slice::ConvertNegativePadToSlicePass,
     )); // :395 — the negative-pad Slice split
