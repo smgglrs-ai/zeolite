@@ -1084,8 +1084,11 @@ mod tests {
         );
     }
 
-    /// The full-conversion hard fail: an IE op with no pattern (Reorder)
-    /// fails the pass by name — the honest IE-tail dependency marker.
+    /// The full-conversion hard fail: an IE op with no pattern (a
+    /// NON-identity Reorder — the identity form now folds away in the
+    /// conversion driver's BeforePatterns arm, DialectConversion.cpp:
+    /// 2595-2601, exactly as in the reference) fails the pass by name
+    /// — the honest IE-tail dependency marker.
     #[test]
     fn unconverted_ie_op_fails_loudly() {
         let mut ctx = IrContext::default();
@@ -1093,11 +1096,17 @@ mod tests {
         {
             let arg = ctx.add_block_arg(body, f16(vec![1, 8, 4, 4]));
             let mut b = OpBuilder::new(&mut ctx);
-            let ro = b.create(
-                N::new("IE", "Reorder"),
-                vec![arg],
-                vec![f16(vec![1, 8, 4, 4])],
-                body,
+            let out_ty = crate::vpux::ir::types::NdType::new(
+                crate::vpux::ir::types::Shape(vec![1, 8, 4, 4]),
+                crate::vpux::ir::types::DimsOrder::NHWC,
+                crate::vpux::ir::types::ElemType::F16,
+                crate::vpux::ir::types::MemoryKind::DDR,
+            );
+            let ro = b.create(N::new("IE", "Reorder"), vec![arg], vec![out_ty], body);
+            b.ctx().set_attr(
+                ro,
+                "dst_order",
+                Attribute::Opaque("#NHWC".into()),
             );
             let rv = b.ctx().op(ro).results[0];
             b.create(N::new("func", "return"), vec![rv], vec![], body);

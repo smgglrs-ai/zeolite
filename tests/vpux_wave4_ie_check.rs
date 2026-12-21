@@ -1266,7 +1266,19 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // strided-concat (:394 — the upsampling unwrap: the per-axis
     // [input, zeros] strided concats + the oversample slice + the
     // residual CONSTANT pad; the DMA-able form re-stamps its pads) = 136
-    assert_eq!(translated, 136, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 1): + IE.legalize-dilated-
+    // conv at BOTH pinned sites (:382 the first run — legalize the
+    // pre-existing dilated Conv/GroupConv; :391 the second — legalize
+    // what the transposed-conv conversions introduce, E#222712) = 138
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 2): + IE.convert-
+    // transposed-conv-to-conv (:388 — the IE.Upsampling unwrap + the
+    // stride-1 Convolution carrying the orig dilations + the
+    // output_shape slice crop + the output FQ re-stamp) = 139
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 3): + IE.convert-group-
+    // transposed-conv-to-groupconv (:389 — the 5D filter's 4D
+    // reshape + the DIRECT depthwise path + the stride-1 GroupConv
+    // carrying the groups) = 140
+    assert_eq!(translated, 140, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

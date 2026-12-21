@@ -220,7 +220,7 @@ impl RewritePattern for UpsamplingOpConverter {
             upsampling_factor_tmp[1],
             upsampling_factor_tmp[0],
         ];
-        let mut pading_l_att: Vec<i64> = vec![0, pad[0][0], pad[1][0], pad[2][0]];
+        let pading_l_att: Vec<i64> = vec![0, pad[0][0], pad[1][0], pad[2][0]];
         let mut pading_r_att: Vec<i64> = vec![0, pad[0][1], pad[1][1], pad[2][1]];
         let mut convert_now = upsampling_factor_tmp[2] != 1;
         let mut need_slicing = false;

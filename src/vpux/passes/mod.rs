@@ -48,6 +48,7 @@ pub mod convert_branches_concat_to_conv;
 pub mod convert_broadcast_to_tile;
 pub mod convert_fc_to_conv;
 pub mod convert_gqa_to_attention_dma;
+pub mod convert_grouptransposedconv_to_groupconv;
 pub mod convert_nce_ops_to_4d;
 pub mod convert_nearest_to_broadcast_or_strided_concat;
 pub mod convert_negative_pad_to_slice;
@@ -68,6 +69,7 @@ pub mod convert_scaleshift_to_depthwise;
 pub mod convert_scatter;
 pub mod convert_to_mixed_precision;
 pub mod convert_to_palletization_lut;
+pub mod convert_transposedconv_to_conv;
 pub mod convert_weights_to_i8;
 // MILE-9 DSIE: the Deq propagation ENABLER (:53 — moves the Dequantize
 // below the weight-side AffineReshape so the absorption can match)
@@ -100,6 +102,7 @@ pub mod handle_large_kernels;
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod initial_low_precision_transformations;
+pub mod legalize_dilated_conv;
 pub mod legalize_nd_mempermute;
 pub mod mem_permute_processing;
 pub mod merge_parallel_fully_connected;

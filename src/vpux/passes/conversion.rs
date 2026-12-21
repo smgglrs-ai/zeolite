@@ -39,6 +39,13 @@ use std::collections::{HashMap, HashSet};
 use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{create_op_at, InsertPos, IrContext, OpId, OpName, ValueId};
 
+/// Is `op` still linked in a block (the fold arm below may have erased
+/// a later snapshot entry; drivers.rs' op_is_live twin).
+fn op_is_live(ctx: &IrContext, op: OpId) -> bool {
+    let (idx, len) = (op.0 as usize, ctx.ops.len());
+    idx < len && ctx.ops[idx].block.is_some()
+}
+
 /// computeInsertPoint (DialectConversion.cpp:55-63): immediately after the
 /// value's defining op; block arguments resolve to the block start.
 fn compute_insert_point(ctx: &IrContext, value: ValueId) -> InsertPos {
@@ -636,12 +643,32 @@ impl<'c> ConversionDriver<'c> {
             if self.replaced_set.contains(&op) {
                 continue;
             }
+            // a fold may have erased a later snapshot entry (the
+            // BeforePatterns arm below) — the dead entries skip
+            if !op_is_live(self.ctx, op) {
+                continue;
+            }
             let (legality, cur) = {
                 let conv = &self.converters[0];
                 (target.legality(self.ctx, op, conv), conv.id)
             };
             let _ = cur;
             if matches!(legality, Legality::Legal) {
+                continue;
+            }
+            // DialectConversion.cpp:2595-2601 — the BeforePatterns
+            // folding mode (ConversionConfig's DEFAULT foldingMode,
+            // DialectConversion.h:1466-1467): an op the target does
+            // not report LEGAL — illegal or UNKNOWN (isLegal's
+            // nullopt arm, DialectConversion.cpp:3946-3951) — is
+            // offered to its fold hook BEFORE the patterns. The lit
+            // trees pin it: const+view chains (IE.AffineReshapeOp::
+            // fold, affine_reshape.cpp:130-140) fold into the const's
+            // transform chain inside applyPartialConversion, ahead of
+            // the pass's own rewrites. The fold registry is the
+            // canonicalizer's op-fold sweep (try_fold — the same
+            // hooks the greedy driver runs).
+            if crate::vpux::passes::canonicalizer::try_fold(self.ctx, op)? {
                 continue;
             }
             let mut converted = false;

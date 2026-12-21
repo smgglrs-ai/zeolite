@@ -2668,6 +2668,39 @@ fn split_kv(part: &str) -> Option<(String, String)> {
     Some((k.to_string(), t.trim().to_string()))
 }
 
+/// Sort a printed dictionary attr's top-level entries by key (mlir
+/// prints NamedAttributes sorted by name — the clamp dict's own print
+/// order). `"{min = .., max = ..}"` -> `"{max = .., min = ..}"`.
+fn sort_dict_entries(raw: &str) -> String {
+    let Some(inner) = raw
+        .trim()
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+    else {
+        return raw.to_string();
+    };
+    if inner.trim().is_empty() {
+        return raw.to_string();
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, ch) in inner.bytes().enumerate() {
+        match ch {
+            b'<' | b'[' | b'(' | b'{' => depth += 1,
+            b'>' | b']' | b')' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+    parts.sort();
+    format!("{{{}}}", parts.join(", "))
+}
+
 fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> Option<String> {
     Some(match a {
         // mlir's UnitAttr — the caller prints the bare key
@@ -2712,6 +2745,12 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
             if raw == "unit" {
                 // the UnitAttr: prints as the bare key
                 return Some(String::new());
+            }
+            // the clamp DictionaryAttr prints its entries SORTED by
+            // name (mlir's NamedAttribute ordering on print); the
+            // parsed spelling may carry the input's order
+            if key == "clamp" && raw.trim_start().starts_with('{') {
+                return Some(sort_dict_entries(raw.trim()));
             }
             // mlir prints SCALAR-INTEGER attributes typed (`256 : i64`)
             // whatever the source spelling — the value round-trips

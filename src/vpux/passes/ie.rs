@@ -1696,10 +1696,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // set — TRANSLATED (the dump-derived round 3): the mnist ReLUs
     // become post_op = #IE.Relu<> on the convs (verified against the
     // member-165 reference dump).
-    v.push(gap(
-        "IE.legalize-dilated-conv",
-        "dialect/IE/transforms/passes/legalize_dilated_conv.cpp (pipelines.cpp:382 — the FIRST run: legalize pre-existing dilated Conv/GroupConv ahead of the conversion members; no dilated class exists on the corpus)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::legalize_dilated_conv::LegalizeDilatedConvolutionPass,
+    )); // :382 — the FIRST legalize-dilated-conv run: legalize the
+        // pre-existing dilated Conv/GroupConv ahead of the conversion
+        // members (the second run sits at :391 below — the same Pass
+        // type pushed twice, the CanonicalizerPass precedent; E#222712)
     v.push(pass(
         crate::vpux::passes::convert_paddings_to_floor_mode::ConvertPaddingsToFloorModePass,
     )); // :383 — the unconditional pool/conv pad retyping (a
@@ -1729,18 +1731,23 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_scatter::ConvertScatterPass,
     ));
-    v.push(gap(
-        "IE.convert-transposed-conv-to-conv",
-        "dialect/IE/transforms/passes/convert_transposedconv_to_conv.cpp (pipelines.cpp:388 — no transposed conv exists on the corpus)",
-    ));
-    v.push(gap(
-        "IE.convert-group-transposed-conv-to-groupconv",
-        "dialect/IE/transforms/passes/convert_grouptransposedconv_to_groupconv.cpp (pipelines.cpp:389)",
-    ));
-    v.push(gap(
-        "IE.legalize-dilated-conv<b>",
-        "dialect/IE/transforms/passes/legalize_dilated_conv.cpp (pipelines.cpp:391 — the SECOND run: legalize the dilated Convs/GroupConvs the two conversion passes above introduce, E#222712)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::convert_transposedconv_to_conv::ConvertTransposedConv2DToConv2DPass,
+    )); // :388 — the transposed-conv unwrap: the IE.Upsampling pad
+        // window ((K-1)*dilation, the output-padding absorption) + the
+        // stride-1 Convolution carrying the ORIG dilations (E#222712)
+        // + the output_shape slice crop + the output FQ re-stamp
+    v.push(pass(
+        crate::vpux::passes::convert_grouptransposedconv_to_groupconv::ConvertGroupTransposedConvToGroupConvPass,
+    )); // :389 — the group form: the 5D filter's 4D reshape (a const
+        // filter folds into the #const.Reshape transform) + the
+        // DIRECT depthwise path (ExpandDilated + the equivalent pads,
+        // E#222712) + the stride-1 GroupConv carrying the groups
+    v.push(pass(
+        crate::vpux::passes::legalize_dilated_conv::LegalizeDilatedConvolutionPass,
+    )); // :391 — the SECOND legalize-dilated-conv run: legalize the
+        // dilated Convs/GroupConvs the two conversion passes above
+        // introduce (E#222712; the same Pass type as :382)
     v.push(gap(
         "IE.convert-group-transposed-conv-to-transposed-conv",
         "dialect/IE/transforms/passes/convert_grouptransposedconv_to_transposedconv.cpp (pipelines.cpp:392)",

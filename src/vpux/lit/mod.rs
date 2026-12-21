@@ -118,6 +118,30 @@ pub fn run_file_chain(
     text: &str,
     passes: &mut [&mut dyn Pass],
 ) -> Vec<LitCaseResult> {
+    run_file_chain_opts(file_name, text, passes, &[])
+}
+
+/// run_file_chain with the `--init-compiler="... K=V"` stamp: the RUN
+/// lines that set pipeline options on the CLI (e.g. the sep-enabled
+/// files' `enable-experimental-se-ptrs-operations=true`) reach the
+/// passes through the module's config.PipelineOptions — the stamp
+/// vpux-opt's SetupPipelineOptionsPass creates
+/// (VPU/transforms/passes/setup_pipeline_options.cpp:73-89) and the
+/// config readers see (config/utils/config_option_utils.cpp). The
+/// stamped op carries no lit_verbatim print form (the reference's own
+/// CHECK lines never reference it).
+pub fn run_file_chain_opts(
+    file_name: &str,
+    text: &str,
+    passes: &mut [&mut dyn Pass],
+    init_options: &[(&str, &str)],
+) -> Vec<LitCaseResult> {
+    let empty: Vec<(&str, &str)> = Vec::new();
+    let init_options = if init_options.is_empty() {
+        &empty
+    } else {
+        init_options
+    };
     let mut results = Vec::new();
     for (i, split_text) in split_input(text).into_iter().enumerate() {
         let directives = filecheck::extract_directives(&split_text);
@@ -132,6 +156,9 @@ pub fn run_file_chain(
                 mlir::LitError::Malformed(what) => LitStatus::ParseMalformed(what.clone()),
             },
             Ok(ref mut split) => {
+                if !init_options.is_empty() {
+                    stamp_init_options(&mut split.ctx, init_options);
+                }
                 let mut err = None;
                 for pass in passes.iter_mut() {
                     if let Err(e) = pass.run(&mut split.ctx, &PassContext::default()) {
@@ -185,6 +212,32 @@ pub fn run_file_chain(
         }
     }
     results
+}
+
+/// The init-compiler stamp: the config.PipelineOptions op carrying
+/// each RUN-line option as an attr (the config.Option the reference's
+/// SetupPipelineOptionsPass creates from the CLI flags).
+fn stamp_init_options(ctx: &mut crate::vpux::ir::IrContext, options: &[(&str, &str)]) {
+    use crate::vpux::ir::{Attribute, OpBuilder, OpName};
+    let mb = ctx.module_block();
+    let op = {
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("config", "PipelineOptions"), vec![], vec![], mb)
+    };
+    for (k, v) in options {
+        let attr = match *v {
+            "true" => Attribute::Bool(true),
+            "false" => Attribute::Bool(false),
+            other => match other.parse::<i64>() {
+                Ok(n) => Attribute::Int {
+                    value: n,
+                    width: 64,
+                },
+                Err(_) => Attribute::Str((*other).to_string()),
+            },
+        };
+        ctx.set_attr(op, k, attr);
+    }
 }
 
 #[cfg(test)]

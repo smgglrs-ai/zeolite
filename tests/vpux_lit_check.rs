@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use zeolite::vpux::lit::{run_file_chain, LitCaseResult, LitStatus};
+use zeolite::vpux::lit::{run_file_chain_opts, LitCaseResult, LitStatus};
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
 use zeolite::vpux::passes::Pass;
 
@@ -72,6 +72,20 @@ fn family_gate_min(
     passes: &mut [&mut dyn Pass],
     min_cases: usize,
 ) {
+    family_gate_opts(dir, table, passes, min_cases, &|_| Vec::new())
+}
+
+/// family_gate_min with the per-file `--init-compiler` options (the
+/// RUN lines that stamp pipeline options on the CLI — the sep-enabled
+/// platform variants). The resolver maps a file name to its options;
+/// files it returns empty for run bare.
+fn family_gate_opts(
+    dir: &str,
+    table: &[(&str, Status)],
+    passes: &mut [&mut dyn Pass],
+    min_cases: usize,
+    file_options: &dyn Fn(&str) -> Vec<(&'static str, &'static str)>,
+) {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/lit/data")
         .join(dir);
@@ -88,7 +102,8 @@ fn family_gate_min(
     for f in files {
         let name = f.file_name().unwrap().to_str().unwrap().to_string();
         let text = std::fs::read_to_string(&f).expect("read lit file");
-        results.extend(run_file_chain(&name, &text, passes));
+        let opts = file_options(&name);
+        results.extend(run_file_chain_opts(&name, &text, passes, &opts));
     }
 
     let mut per_file: BTreeMap<String, Vec<&LitCaseResult>> = BTreeMap::new();
@@ -339,6 +354,9 @@ include!("lit/convert_pad_to_concat_table.rs");
 include!("lit/convert_nearest_to_broadcast_or_strided_concat_table.rs");
 include!("lit/convert_bilinear_to_strided_concat_and_conv_table.rs");
 include!("lit/convert_upsampling_to_strided_concat_table.rs");
+include!("lit/legalize_dilated_conv_table.rs");
+include!("lit/convert_transposedconv_to_conv_table.rs");
+include!("lit/convert_grouptransposedconv_to_groupconv_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -430,6 +448,56 @@ fn convert_upsampling_to_strided_concat_family() {
             &mut zeolite::vpux::passes::convert_upsampling_to_strided_concat::ConvertUpsamplingToStridedConcatPass,
         ],
         9,
+    );
+}
+
+#[test]
+fn legalize_dilated_conv_family() {
+    // the reference RUN lines: --legalize-dilated-conv; the
+    // sep-enabled variant's RUN line stamps
+    // enable-experimental-se-ptrs-operations=true through
+    // --init-compiler (the family's other files run bare)
+    family_gate_opts(
+        "legalize-dilated-conv",
+        LEGALIZE_DILATED_CONV_TABLE,
+        &mut [&mut zeolite::vpux::passes::legalize_dilated_conv::LegalizeDilatedConvolutionPass],
+        11,
+        &|file| {
+            if file == "legalize_dilated_conv_sep_enabled_40XX+.mlir" {
+                vec![("EnableExperimentalSEPtrsOperations", "true")]
+            } else {
+                Vec::new()
+            }
+        },
+    );
+}
+
+#[test]
+fn convert_transposed_conv_to_conv_family() {
+    // the reference RUN lines:
+    // --convert-transposed-conv-to-conv (both files carry their own
+    // config.PipelineOptions blocks for the SEPtrs cases)
+    family_gate_min(
+        "convert-transposed-conv-to-conv",
+        CONVERT_TRANSPOSEDCONV_TO_CONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_transposedconv_to_conv::ConvertTransposedConv2DToConv2DPass,
+        ],
+        12,
+    );
+}
+
+#[test]
+fn convert_group_transposed_conv_to_groupconv_family() {
+    // the reference RUN line:
+    // --convert-group-transposed-conv-to-groupconv
+    family_gate_min(
+        "convert-group-transposed-conv-to-groupconv",
+        CONVERT_GROUPTRANSPOSEDCONV_TO_GROUPCONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_grouptransposedconv_to_groupconv::ConvertGroupTransposedConvToGroupConvPass,
+        ],
+        6,
     );
 }
 
