@@ -334,6 +334,7 @@ include!("lit/propagate_affine_reshape_transpose_table.rs");
 include!("lit/fuse_rms_norm_table.rs");
 include!("lit/convert_paddings_to_floor_mode_table.rs");
 include!("lit/convert_negative_pad_to_slice_table.rs");
+include!("lit/convert_non_constant_pad_to_slice_and_concat_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -358,6 +359,19 @@ fn convert_negative_pad_to_slice_family() {
             &mut zeolite::vpux::passes::convert_negative_pad_to_slice::ConvertNegativePadToSlicePass,
         ],
         11,
+    );
+}
+
+#[test]
+fn convert_non_constant_pad_to_slice_and_concat_family() {
+    // the reference RUN line: --convert-non-constant-pad-to-slice-and-concat
+    family_gate_min(
+        "convert-non-constant-pad-to-slice-and-concat",
+        CONVERT_NON_CONSTANT_PAD_TO_SLICE_AND_CONCAT_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_non_constant_pad_to_slice_and_concat::ConvertNonConstantPadToSliceAndConcatPass,
+        ],
+        6,
     );
 }
 

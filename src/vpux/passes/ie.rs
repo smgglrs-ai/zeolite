@@ -1755,10 +1755,9 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_negative_pad_to_slice::ConvertNegativePadToSlicePass,
     )); // :395 — the negative-pad Slice split
-    v.push(gap(
-        "IE.convert-non-constant-pad-to-slice-and-concat",
-        "dialect/IE/transforms/passes/convert_non_constant_pad_to_slice_and_concat.cpp (pipelines.cpp:396 — no EDGE/REFLECT pad exists on the corpus)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::convert_non_constant_pad_to_slice_and_concat::ConvertNonConstantPadToSliceAndConcatPass,
+    )); // :396 — the EDGE/REFLECT pad unwrap
     v.push(pass(
         crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,
     )); // member 165 — the AdjustForVU rewriter executor's

@@ -144,6 +144,9 @@ pub fn run_file_chain(
                     Some(e) => LitStatus::PassError(e),
                     None => {
                         let out = mlir::print_split(&split);
+                        if std::env::var("ZEOLITE_LIT_DUMP").is_ok() {
+                            eprintln!("== {file_name} split {} output ==\n{out}", i + 1);
+                        }
                         match filecheck::check(&out, &directives) {
                             Ok(()) => LitStatus::Pass,
                             Err(fails) => {
