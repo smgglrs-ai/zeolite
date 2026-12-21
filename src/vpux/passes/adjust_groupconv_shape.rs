@@ -100,7 +100,7 @@ fn broadcast_const(
     dim_val: i64,
     on_dim: usize,
 ) -> Result<ValueId, String> {
-    let orig_in_shape = rw.ctx.value(activation).ty.shape.raw().to_vec();
+    let _orig_in_shape = rw.ctx.value(activation).ty.shape.raw().to_vec();
     let (ic, oc) = if on_dim == 1 {
         (dim_val, 1)
     } else {

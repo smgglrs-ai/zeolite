@@ -18,7 +18,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;
@@ -977,6 +977,7 @@ fn propagate_softmax_would_match(ctx: &IrContext, op: OpId) -> bool {
 /// is a single-use batch Concat (the shape/size gates follow in the
 /// reference; the batch-Concat precondition is the corpus-relevant
 /// one).
+#[allow(dead_code)]
 fn propagate_reshape_would_match(ctx: &IrContext, op: OpId) -> bool {
     let n = ctx.op(op).name.to_string();
     if n != "IE.Reshape" && n != "IE.AffineReshape" {
@@ -1203,6 +1204,7 @@ impl Pass for BatchOpProcessingPipelineExecutorPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::OpBuilder;
 
     fn f16(shape: Vec<i64>) -> NdType {

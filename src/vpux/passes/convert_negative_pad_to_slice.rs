@@ -259,7 +259,7 @@ mod tests {
     fn pad(
         ctx: &mut IrContext,
         in_v: ValueId,
-        in_t: NdType,
+        _in_t: NdType,
         out_t: NdType,
         pb: Vec<i64>,
         pe: Vec<i64>,

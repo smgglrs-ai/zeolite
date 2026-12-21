@@ -648,6 +648,8 @@ pub type MemStrides = Vec<Bit>;
 /// VPU::MemoryKind — the memory-space enum
 /// (tblgen/vpux/compiler/dialect/VPU/types.td def VPU_MemoryKind).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+// the .td spellings (CMX_NN...) kept verbatim
+#[allow(non_camel_case_types)]
 pub enum MemoryKind {
     DDR,
     CMX_NN,

@@ -9,6 +9,9 @@
 //! crate keeps compiling unchanged.
 
 #![allow(dead_code)]
+// The Elf_Half/Elf64_Addr typedefs mirror libelf's C spellings
+// verbatim (data_types.hpp:12-24).
+#![allow(non_camel_case_types)]
 #![allow(unused_imports)]
 
 use std::mem::size_of;

@@ -70,6 +70,7 @@ fn is_task(ctx: &IrContext, op: OpId) -> bool {
 }
 
 /// The executor class of a task's inner op ("DMA" | "compute").
+#[allow(dead_code)]
 fn task_class(ctx: &IrContext, task: OpId) -> &'static str {
     let body = ctx.exec_body_block(task);
     let inner = ctx.block(body).ops[0];

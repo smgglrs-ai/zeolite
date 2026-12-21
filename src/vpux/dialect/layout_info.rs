@@ -28,7 +28,7 @@
 //! them as interface-less (no reorder decisions), which is recorded as a
 //! divergence until wave 5; none appear in the corpus.
 
-use crate::vpux::ir::types::{Dim, DimsOrder};
+use crate::vpux::ir::types::DimsOrder;
 use crate::vpux::ir::{IrContext, OpId, OpName};
 
 // ---------------------------------------------------------------------------
@@ -550,6 +550,7 @@ const MULTI_NCHW_CHW_NCWH_CWH_NHWC_HWC_NWHC_WHC: &[DimsOrder] = &[
     DimsOrder::NWHC,
     DimsOrder::WHC,
 ];
+#[allow(dead_code)]
 const MULTI_NCHW_NCWH_NHWC_NWHC: &[DimsOrder] = &[
     DimsOrder::NCHW,
     DimsOrder::NCWH,
@@ -1099,6 +1100,7 @@ pub mod nce {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::Dim;
     use crate::vpux::ir::types::{ElemType, MemoryKind, NdType, Shape};
     use crate::vpux::ir::OpBuilder;
 

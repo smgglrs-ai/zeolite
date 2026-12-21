@@ -38,9 +38,9 @@ pub(crate) fn obsu_probe(line: &str) {
     }
 }
 
-/// scopes the barrier_info probe lines to THIS pass (the removal
-/// helpers are shared with BarrierOptimization — the reference logs
-/// both through the same barrier-info logger; ours tags by caller).
+// scopes the barrier_info probe lines to THIS pass (the removal
+// helpers are shared with BarrierOptimization — the reference logs
+// both through the same barrier-info logger; ours tags by caller).
 thread_local! {
     pub(crate) static OBSU_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

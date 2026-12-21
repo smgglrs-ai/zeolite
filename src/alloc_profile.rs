@@ -84,6 +84,7 @@ static CLASS_LIVE_N: [AtomicU64; NCLASS] = [const { AtomicU64::new(0) }; NCLASS]
 static CLASS_TOTAL_B: [AtomicU64; NCLASS] = [const { AtomicU64::new(0) }; NCLASS];
 
 struct Site {
+    #[allow(dead_code)]
     hash: u64,
     /// raw frame addresses (stored as usize — Send for the static mutex)
     frames: [usize; MAX_FRAMES],
@@ -146,6 +147,7 @@ fn getenv_num(name: &[u8], default: u64) -> u64 {
     }
 }
 
+#[allow(dead_code)]
 fn getenv_set(name: &[u8]) -> Option<Vec<u8>> {
     let key = name.iter().chain(b"\0".iter()).copied().collect::<Vec<_>>();
     let v = unsafe { libc::getenv(key.as_ptr() as *const libc::c_char) };
@@ -243,6 +245,7 @@ fn capture_trace(_buf: &mut [usize; MAX_FRAMES]) -> usize {
     0
 }
 
+#[allow(dead_code)]
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {

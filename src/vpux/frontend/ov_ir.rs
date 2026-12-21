@@ -254,6 +254,7 @@ impl OvLayer {
             .map(|(_, v)| v.as_str())
     }
 
+    #[allow(dead_code)]
     fn real_input_port_id(&self, id: usize) -> Option<usize> {
         // xml_deserialize_util.cpp:175-183
         self.input_ports

@@ -31,8 +31,7 @@ use zeolite::vpux::backend::vpu_pipeline::{
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
-use zeolite::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
-use zeolite::vpux::ir::{IrContext, OpBuilder, OpName};
+use zeolite::vpux::ir::{IrContext, OpName};
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
 use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;

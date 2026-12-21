@@ -32,7 +32,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::vpux::backend::vpux_ip::ops::PURE_VIEW_OPS;
-use crate::vpux::ir::{IrContext, MemoryKind, OpId, ValueDef, ValueId};
+use crate::vpux::ir::{IrContext, MemoryKind, OpId, ValueId};
 
 /// Insertion-ordered set (C++ ValueOrderedSet = SetVector<Value>).
 #[derive(Clone, Debug)]
@@ -146,7 +146,7 @@ pub struct AliasesInfo {
 /// The `isBufferizedType` lambda (aliases_info.cpp:108-114): buffer
 /// types on this substrate are the NdType values (the async futures
 /// carry their underlying NdType — the wave-6/8 modeling decision).
-fn is_bufferized_type(ctx: &IrContext, v: ValueId) -> bool {
+fn is_bufferized_type(ctx: &IrContext, _v: ValueId) -> bool {
     let _ = ctx;
     true
 }

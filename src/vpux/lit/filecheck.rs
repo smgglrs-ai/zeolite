@@ -890,7 +890,7 @@ fn run_dag(
         }
         remaining = next;
         if !progressed {
-            let (di, pat) = &remaining[0];
+            let (_di, pat) = &remaining[0];
             return Err(CheckFailure {
                 line: pat.line,
                 directive: "CHECK-DAG".into(),

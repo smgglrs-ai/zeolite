@@ -1047,7 +1047,7 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     // --- emission through the translated vpux_elf Writer ------------------------
     let mut writer = Writer::new();
 
-    let mut add_data_section =
+    let add_data_section =
         |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
             let sec = writer.add_binary_data_section::<u8>(name, ty);
             writer.section_mut(sec).set_flags(flags);
@@ -1181,13 +1181,13 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     writer.section_mut(symtab).set_flags(0);
     writer.section_mut(symtab).set_addr_align(8);
 
-    let mut add_sym = |writer: &mut Writer,
-                       symtab: usize,
-                       name: &str,
-                       type_: u8,
-                       related: Option<usize>,
-                       value: u64,
-                       size: u64|
+    let add_sym = |writer: &mut Writer,
+                   symtab: usize,
+                   name: &str,
+                   type_: u8,
+                   related: Option<usize>,
+                   value: u64,
+                   size: u64|
      -> crate::elf::SymbolRef {
         let r = writer.add_symbol_entry(symtab, name);
         writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
@@ -1332,7 +1332,7 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     );
     writer.symbol_section_set_info(outputs_symtab, 2);
 
-    let mut add_rela_section =
+    let add_rela_section =
         |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
             let r = writer.add_relocation_section(name);
             writer.section_mut(r).set_flags(flags);
@@ -1341,7 +1341,7 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
             writer.relocation_set_special_symbol_table(r, symtab as u32);
             r
         };
-    let mut add_reloc =
+    let add_reloc =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);

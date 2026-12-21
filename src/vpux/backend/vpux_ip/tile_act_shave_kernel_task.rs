@@ -33,7 +33,7 @@
 //! gather*, interpolate, detection_output_sort, group_quant_correction,
 //! nv12/i420) — each errors loudly by kernel name if it fires.
 
-use crate::vpux::ir::types::{DimsOrder, ElemType};
+use crate::vpux::ir::types::ElemType;
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, NdType, OpId, OpName, Shape, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -167,6 +167,7 @@ const SW_KERNELS_SUPPORTING_STRIDE: &[&str] = &[
 ];
 
 /// sw_utils.hpp:206-210.
+#[allow(dead_code)]
 const SW_ACTIVATION_KERNELS: &[&str] = &[
     "activation_swish",
     "activation_gelu",
@@ -355,7 +356,7 @@ fn highest_non_axis_dim(ctx: &IrContext, op: OpId, out_ty: &NdType) -> i64 {
 
 /// isOpTileOverWidthDim (:554-563).
 fn is_tile_over_width_dim(ctx: &IrContext, op: OpId) -> bool {
-    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let _out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
     let tile_dim = sw_kernel_tile_dim(ctx, op);
     tile_dim == 3 // Dims4D::Act::W
 }
@@ -827,7 +828,7 @@ fn back_infer_input_tiles(ctx: &IrContext, op: OpId, out_tiles: &[TileInfo]) -> 
                 || entry == "rope_pairwise_ilv"
             {
                 // backInferRoPESwKernelInputTile (sw_utils.cpp:901-950)
-                let mut in_tile = out_tile.clone();
+                let in_tile = out_tile.clone();
                 let cos_shape = ctx.value(inputs[1]).ty.shape.raw().to_vec();
                 let sin_shape = ctx.value(inputs[2]).ty.shape.raw().to_vec();
                 let mut cos_tile = TileInfo::full(&cos_shape);

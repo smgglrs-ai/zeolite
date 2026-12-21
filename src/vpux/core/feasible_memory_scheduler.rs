@@ -1171,7 +1171,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             // cpp:2298-2320 — input intervals only for buffers with a
             // known producer (function-level buffers stay implicit);
             // output intervals only for original ops.
-            let mut add_intervals =
+            let add_intervals =
                 |is_input: bool, buffers: Vec<ValueId>, intervals: &mut Vec<IntervalInfo>| {
                     for buffer in buffers {
                         if (is_input && !self.buffer_producer.contains_key(&buffer))
@@ -1790,30 +1790,29 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         let mut compute_op_idx_to_schedule: Vec<usize> = vec![];
         let mut compute_ops_to_erase: Vec<(usize, TaskQueueType)> = vec![];
 
-        let mut select =
-            |ops: &mut Vec<(usize, TaskQueueType)>,
-             buffers_to_allocate: &mut BTreeSet<ValueId>,
-             compute_op_idx_to_schedule: &mut Vec<usize>,
-             compute_ops_to_erase: &mut Vec<(usize, TaskQueueType)>| {
-                let mut i = 0;
-                while i < ops.len() {
-                    let (op, q) = ops[i];
-                    strace(&format!("Try to schedule compute op: '{op}'"));
-                    let mut operation_buffers: BTreeSet<ValueId> =
-                        self.get_buffers_to_allocate_for_op(op);
-                    operation_buffers.extend(buffers_to_allocate.iter().copied());
-                    if !self.can_alloc_buffers(&operation_buffers) {
-                        strace(&format!("Operation does not fit in memory: '{op}'"));
-                        i += 1;
-                        continue;
-                    }
-                    *buffers_to_allocate = operation_buffers;
-                    compute_op_idx_to_schedule.push(op);
-                    strace(&format!("Compute op to schedule: '{op}'"));
-                    compute_ops_to_erase.push((op, q));
-                    ops.remove(i);
+        let select = |ops: &mut Vec<(usize, TaskQueueType)>,
+                      buffers_to_allocate: &mut BTreeSet<ValueId>,
+                      compute_op_idx_to_schedule: &mut Vec<usize>,
+                      compute_ops_to_erase: &mut Vec<(usize, TaskQueueType)>| {
+            let mut i = 0;
+            while i < ops.len() {
+                let (op, q) = ops[i];
+                strace(&format!("Try to schedule compute op: '{op}'"));
+                let mut operation_buffers: BTreeSet<ValueId> =
+                    self.get_buffers_to_allocate_for_op(op);
+                operation_buffers.extend(buffers_to_allocate.iter().copied());
+                if !self.can_alloc_buffers(&operation_buffers) {
+                    strace(&format!("Operation does not fit in memory: '{op}'"));
+                    i += 1;
+                    continue;
                 }
-            };
+                *buffers_to_allocate = operation_buffers;
+                compute_op_idx_to_schedule.push(op);
+                strace(&format!("Compute op to schedule: '{op}'"));
+                compute_ops_to_erase.push((op, q));
+                ops.remove(i);
+            }
+        };
 
         select(
             &mut compute_ops,
@@ -2070,7 +2069,7 @@ mod tests {
                 for op in 0..n_ops {
                     let deps: Vec<usize> = edges
                         .iter()
-                        .filter(|&&(f, t)| t == op)
+                        .filter(|&&(_f, t)| t == op)
                         .map(|&(f, _)| f)
                         .collect();
                     let operands: Vec<_> = deps.iter().map(|&d| exec_tokens[d]).collect();

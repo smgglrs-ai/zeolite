@@ -273,7 +273,7 @@ fn translated_stages() -> Vec<Stage> {
 
 #[test]
 fn zdec2_translated_stage_deltas() {
-    let Some(mut ctx) = import_to_substrate("zdec2") else {
+    let Some(ctx) = import_to_substrate("zdec2") else {
         eprintln!("zdec2: corpus absent, skipping");
         return;
     };
@@ -1241,7 +1241,13 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // AR-backtrace guard then declines the model-root Add — the
     // reference's own path), the :487 + :496 canonicalizers, and the
     // :492 + :500 second/third swap-operations sites = 129
-    assert_eq!(translated, 129, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 1 (THE PAD FAMILY): + the three AdjustForVU
+    // pad members — IE.convert-paddings-to-floor-mode (:383 — the
+    // unconditional pool/conv pad retyping), IE.convert-negative-pad-
+    // to-slice (:395) and IE.convert-non-constant-pad-to-slice-and-
+    // concat (:396) — the grouped markers SPLIT into per-member
+    // entries at their supply names = 132
+    assert_eq!(translated, 132, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

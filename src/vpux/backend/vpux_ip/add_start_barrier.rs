@@ -41,7 +41,7 @@
 //! filter #2 removes every candidate, and the reference synthesized.
 
 use crate::vpux::core::barrier_info::{get_task_op_queues, BarrierInfo};
-use crate::vpux::ir::{InsertPos, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.AddStartBarrier";
@@ -601,7 +601,7 @@ mod tests {
         let b0 = {
             let mut b = OpBuilder::new(&mut ctx);
             let net_input = b.ctx().add_block_arg(body, buf(512));
-            let net_result = b.ctx().add_block_arg(body, buf(32));
+            let _net_result = b.ctx().add_block_arg(body, buf(32));
             let b0 = b.create(
                 OpName::new("VPURT", "DeclareVirtualBarrier"),
                 vec![],

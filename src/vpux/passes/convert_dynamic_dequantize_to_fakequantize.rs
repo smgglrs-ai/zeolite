@@ -31,11 +31,9 @@
 //!   surface).
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, QuantStorage, Shape};
+use crate::vpux::ir::types::{ElemType, MemoryKind, NdType, QuantStorage, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
-use crate::vpux::passes::convert_const_dynamic_dequantize_to_dequantize::{
-    read_const_as_doubles, read_const_as_u64,
-};
+use crate::vpux::passes::convert_const_dynamic_dequantize_to_dequantize::read_const_as_doubles;
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -497,6 +495,7 @@ impl Pass for ConvertDynamicDequantizeToFakeQuantizePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::DimsOrder;
     use crate::vpux::ir::{create_op_at, InsertPos};
 
     fn ddq(

@@ -39,8 +39,8 @@
 //! the dump-pinned reference behavior: Deq=0 by :74).
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{ElemType, NdType, QuantStorage, QuantizedType, QUANT_FLAG_SIGNED};
-use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::types::{NdType, QuantStorage, QuantizedType};
+use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::convert_to_palletization_lut::default_int_range;
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
@@ -48,9 +48,12 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const CONVOLUTION: fn() -> OpName = || OpName::new("IE", "Convolution");
 const GROUP_CONVOLUTION: fn() -> OpName = || OpName::new("IE", "GroupConvolution");
+#[allow(dead_code)]
 const TRANSPOSED_CONVOLUTION: fn() -> OpName = || OpName::new("IE", "TransposedConvolution");
 const MATMUL: fn() -> OpName = || OpName::new("IE", "MatMul");
+#[allow(dead_code)]
 const AVG_POOL: fn() -> OpName = || OpName::new("IE", "AvgPool");
+#[allow(dead_code)]
 const ADD: fn() -> OpName = || OpName::new("IE", "Add");
 const DEQUANTIZE: fn() -> OpName = || OpName::new("IE", "Dequantize");
 const QUANTIZE: fn() -> OpName = || OpName::new("IE", "Quantize");
@@ -856,7 +859,10 @@ impl Pass for ConvertToMixedPrecisionPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
+    use crate::vpux::ir::types::QUANT_FLAG_SIGNED;
     use crate::vpux::ir::types::{DimsOrder, MemoryKind, QuantStorage, Shape};
+    use crate::vpux::ir::Attribute;
     use crate::vpux::ir::{create_op_at, InsertPos};
 
     fn quant_i4_per_axis(scales: Vec<f64>) -> QuantizedType {

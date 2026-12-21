@@ -574,6 +574,7 @@ fn create_mat_mul(
 }
 
 /// decomposeAttention (:327-677) — the corpus arm.
+#[allow(unused_assignments)]
 fn decompose_attention(ctx: &mut IrContext, op: OpId, mask_aware: bool) -> Result<(), String> {
     let loc = ctx.op(op).loc.clone().unwrap_or_default();
     let before = InsertPos::Before(op);

@@ -23,7 +23,7 @@ use crate::vpux::dialect::layout_info::{
 use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::conversion::{
-    ConversionDriver, ConversionPattern, ConversionTarget, Legality, TypeConverter,
+    ConversionDriver, ConversionPattern, ConversionTarget, TypeConverter,
 };
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};

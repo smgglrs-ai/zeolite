@@ -148,7 +148,7 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -474,7 +474,7 @@ fn zdec17_pass_times() {
                 out.push_str(&format!("  front {name}: {:.4}\n", el));
             }
         }
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let t = std::time::Instant::now();
             let name = e.name().to_string();
             let _ = e.run(&mut ctx, &pc);
@@ -593,7 +593,7 @@ fn zdec17_tail_snapshots() {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -603,7 +603,7 @@ fn zdec17_tail_snapshots() {
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
 
     std::fs::create_dir_all("/tmp/opencode/zdec17").unwrap();
-    let mut dump = |tag: &str, ctx: &IrContext| {
+    let dump = |tag: &str, ctx: &IrContext| {
         let mut out = format!("===== {tag}\n");
         for &o in ctx.walk_block(ctx.module_block()).iter() {
             let op = ctx.op(o);
@@ -729,7 +729,7 @@ fn zdec17_barrier_waiters() {
                 .map(|s| s.to_vec());
             let n_ops = ctx.op(u).operands.len();
             let pos = ctx.op(u).operands.iter().position(|&v| v == bar_val);
-            let inner = ctx
+            let _inner = ctx
                 .op(ctx.block(ctx.exec_body_block(u)).ops[0])
                 .name
                 .op

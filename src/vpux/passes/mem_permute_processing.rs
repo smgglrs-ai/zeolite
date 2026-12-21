@@ -388,6 +388,7 @@ fn innermost_non_trivial_mem_dim_size(ty: &NdType) -> Option<i64> {
 /// pure view ops (QuantizeCast excluded) that preserve the innermost
 /// non-trivial memory dim, until a Convolution (optionally behind a
 /// C-axis Slice).
+#[allow(unused_assignments)]
 fn retrieve_conv_op_through_view_ops(ctx: &IrContext, mp: OpId) -> Option<ConvOpResult> {
     let mut slice_op = None;
     let mut view_ops_cnt = 0i64;

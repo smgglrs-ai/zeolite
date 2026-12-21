@@ -411,7 +411,7 @@ impl IrContext {
         let uses: Vec<_> = operands
             .iter()
             .enumerate()
-            .map(|(i, &v)| Use { op: id, operand: i })
+            .map(|(i, &_v)| Use { op: id, operand: i })
             .collect();
         let od = OpData {
             name,
@@ -1849,7 +1849,7 @@ mod tests {
     fn arena_def_use() {
         let mut ctx = IrContext::default();
         let mb = ctx.module_block();
-        let (a, c, user) = {
+        let (a, _c, user) = {
             let mut b = OpBuilder::new(&mut ctx);
             let a = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
             let c = b.create(OpName::new("IE", "multiply"), vec![], vec![f16_1d(4)], mb);

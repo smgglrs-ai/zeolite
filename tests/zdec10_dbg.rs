@@ -137,7 +137,7 @@ fn run_front_chain(name: &str) -> (IrContext, IeModule<'static>) {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -184,7 +184,7 @@ fn value_chain(ctx: &IrContext, v: zeolite::vpux::ir::ValueId) -> String {
 /// the reference's 197_664 BEFORE dump is the oracle).
 #[test]
 fn zdec10_copies_at_parallel_position() {
-    let dir = corpus_dir().join("corpus");
+    let _dir = corpus_dir().join("corpus");
     let (mut ctx, _module) = run_front_chain("zdec2");
     let pc = PassContext::default();
     let mut dumped = false;
@@ -250,7 +250,7 @@ fn zdec10_copies_at_parallel_position() {
 /// golden's rela addend sequence.
 #[test]
 fn zdec10_constant_slots() {
-    let dir = corpus_dir().join("corpus");
+    let _dir = corpus_dir().join("corpus");
     let (mut ctx, _module) = run_front_chain("zdec2");
     let pc = PassContext::default();
     for entry in build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default()) {
@@ -360,7 +360,7 @@ fn zdec10_gqa_copies_at_parallel_position() {
         s.run(&mut ctx, &pc).unwrap();
     }
     ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -429,7 +429,7 @@ fn zdec10_gqa_copies_at_parallel_position() {
 /// at the current HEAD).
 #[test]
 fn zdec10_the_full_blob_diff() {
-    let dir = corpus_dir().join("corpus");
+    let _dir = corpus_dir().join("corpus");
     let (mut ctx, module) = run_front_chain("zdec2");
     let pc = PassContext::default();
     for entry in build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default()) {

@@ -717,7 +717,7 @@ impl<'c> ConversionDriver<'c> {
             live.retain(|&c| {
                 if self.ctx.value(self.ctx.op(c).results[0]).uses.is_empty() {
                     // dead: erase, enqueue operand casts (they may die too)
-                    let operand = self.ctx.op(c).operands[0];
+                    let _operand = self.ctx.op(c).operands[0];
                     self.ctx.erase_op(c);
                     changed = true;
                     false

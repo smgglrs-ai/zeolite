@@ -831,7 +831,7 @@ fn main() {
                 }
             };
             let first = &model.convs[0].spec;
-            let mut chain_desc = if model.convs.len() == 1 {
+            let chain_desc = if model.convs.len() == 1 {
                 format!(
                     "f16 Conv {}->{}ch {}x{} k{}x{} s{}x{} pads t{} b{} l{} r{}",
                     first.c_in,
@@ -2068,7 +2068,7 @@ fn main() {
                     *canon_hist.entry(l.type_name.as_str()).or_insert(0usize) += 1;
                 }
                 println!("vpux-ngraph: census diff (ours vs reference canonical):");
-                let mut types: std::collections::BTreeSet<&str> =
+                let types: std::collections::BTreeSet<&str> =
                     hist.keys().chain(canon_hist.keys()).copied().collect();
                 for t in types {
                     let (a, c) = (
@@ -2095,7 +2095,7 @@ fn main() {
                     .map(|l| (l.friendly_name.as_str(), l.type_name.as_str()))
                     .collect();
                 let mut violations = 0usize;
-                for (name, ty) in &before_names {
+                for (name, _ty) in &before_names {
                     let ours_now = model
                         .layers
                         .iter()
@@ -2879,7 +2879,7 @@ fn main() {
                                 let ms = tp.elapsed().as_secs_f64() * 1e3;
                                 let post = census(&ctx);
                                 let mut deltas: Vec<(String, i64)> = Vec::new();
-                                let mut types: std::collections::BTreeSet<String> =
+                                let types: std::collections::BTreeSet<String> =
                                     pre.keys().chain(post.keys()).cloned().collect();
                                 for t in types {
                                     let (a, b) = (
@@ -3146,7 +3146,7 @@ fn main() {
                     "vpux-dsie: census diff vs the reference dump (ours {total} vs ref {ref_total}):"
                 );
                 let ours: std::collections::BTreeMap<String, u32> = rows.iter().cloned().collect();
-                let mut types: std::collections::BTreeSet<String> =
+                let types: std::collections::BTreeSet<String> =
                     ours.keys().chain(refc.keys()).cloned().collect();
                 let mut diffs = 0usize;
                 for t in types {
@@ -3353,7 +3353,7 @@ fn main() {
                     );
                     let ours: std::collections::BTreeMap<String, u32> =
                         rows.iter().cloned().collect();
-                    let mut types: std::collections::BTreeSet<String> =
+                    let types: std::collections::BTreeSet<String> =
                         ours.keys().chain(refc.keys()).cloned().collect();
                     let mut diffs = 0usize;
                     for t in types {
@@ -3497,7 +3497,7 @@ fn main() {
                     );
                     let ours: std::collections::BTreeMap<String, u32> =
                         rows.iter().cloned().collect();
-                    let mut types: std::collections::BTreeSet<String> =
+                    let types: std::collections::BTreeSet<String> =
                         ours.keys().chain(refc.keys()).cloned().collect();
                     let mut diffs = 0usize;
                     for t in types {
@@ -3594,7 +3594,7 @@ fn main() {
                                 }
                             }
                             let ref_total: u32 = refc.values().sum();
-                            let mut types: std::collections::BTreeSet<String> =
+                            let types: std::collections::BTreeSet<String> =
                                 cur.keys().chain(refc.keys()).cloned().collect();
                             let mut diffs = 0usize;
                             for t in types {
@@ -3728,7 +3728,7 @@ fn main() {
                                     "vpux-dsie:         census delta {delta:+} after '{}':",
                                     e.name()
                                 );
-                                let mut types: std::collections::BTreeSet<String> =
+                                let types: std::collections::BTreeSet<String> =
                                     prev.keys().chain(cur.keys()).cloned().collect();
                                 for t in types {
                                     let (a, b) = (
@@ -3800,7 +3800,7 @@ fn main() {
                             let ref_total: u32 = refc.values().sum();
                             let ours: std::collections::BTreeMap<String, u32> =
                                 rows.iter().cloned().collect();
-                            let mut types: std::collections::BTreeSet<String> =
+                            let types: std::collections::BTreeSet<String> =
                                 ours.keys().chain(refc.keys()).cloned().collect();
                             let mut diffs = 0usize;
                             for t in types {
@@ -3941,7 +3941,7 @@ fn main() {
                                         let ref_total: u32 = refc.values().sum();
                                         let ours: std::collections::BTreeMap<String, u32> =
                                             rows.iter().cloned().collect();
-                                        let mut types: std::collections::BTreeSet<String> =
+                                        let types: std::collections::BTreeSet<String> =
                                             ours.keys().chain(refc.keys()).cloned().collect();
                                         let mut diffs = 0usize;
                                         for t in types {
@@ -4235,7 +4235,7 @@ fn main() {
                                                                 );
                                                             }
                                                         }
-                                                        let total: u32 = post.values().sum();
+                                                        let _total: u32 = post.values().sum();
                                                         let total: u32 = post.values().sum();
                                                         let mut deltas: Vec<(String, i64)> =
                                                             Vec::new();
@@ -4588,7 +4588,7 @@ fn main() {
                                                             }
                                                         }
                                                     }
-                                                    Err(err) if is_gap => {
+                                                    Err(_err) if is_gap => {
                                                         // the tail's own discipline: gaps
                                                         // are classified (proven no-op /
                                                         // analysis / option-off) and
@@ -4653,7 +4653,7 @@ fn main() {
                                                     std::env::var("ZEOLITE_DSIE_BLOB")
                                                 {
                                                     use zeolite::vpux::elf_out::blob::{
-                                                        emit_blob, emit_blob_to_file, PerfInput,
+                                                        emit_blob_to_file, PerfInput,
                                                     };
                                                     if std::path::Path::new(&blob_path).exists() {
                                                         println!(
@@ -6511,11 +6511,11 @@ fn run_rope_blob(
         let mut all_ok = true;
         for dataset in 0u32..2 {
             let mut state = 0x1234_5678u32 ^ dataset.wrapping_mul(0x9E37_79B9);
-            let mut step_state = |state: &mut u32| -> u16 {
+            let step_state = |state: &mut u32| -> u16 {
                 *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (*state >> 16) as u16
             };
-            let mut next_f16 = |state: &mut u32, range: u32, div: f32, off: f32| -> u16 {
+            let next_f16 = |state: &mut u32, range: u32, div: f32, off: f32| -> u16 {
                 *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let x = ((*state >> 8) % range) as i32 as f32 / div + off;
                 zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x)
@@ -6552,7 +6552,7 @@ fn run_rope_blob(
             } else {
                 // finite random f16s (full 11-bit mantissa, exp in
                 // [-4, 4): the model-separating domain, no NaN/Inf)
-                let mut rand_finite = |state: &mut u32| -> u16 {
+                let rand_finite = |state: &mut u32| -> u16 {
                     let r = step_state(state);
                     let sign = r & 0x8000;
                     let mant = r & 0x03ff;
@@ -6705,7 +6705,7 @@ fn run_attn_blob(
     let blob = build_attn_blob(spec);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut alloc = |bytes: usize| -> *mut c_void {
+        let alloc = |bytes: usize| -> *mut c_void {
             let p = ctx.create_mem_alloc(
                 bytes,
                 zeolite::vpu::buffer_object::BoType::CACHED_DMA,
@@ -7022,7 +7022,7 @@ fn run_layer_gate(
     let kv_w = spec.kv_width();
     let hd = spec.head_dim;
     let s = spec.max_seq;
-    let kvh = spec.kv_heads;
+    let _kvh = spec.kv_heads;
     let m_max = prompt.max(1);
     let in_blob = std::env::var("ZEOLITE_INBLOB_KV").map_or(true, |v| v != "0");
     assert!(
@@ -7273,7 +7273,7 @@ fn run_layer_gate(
             };
             let (x_rows, expected) = if random {
                 let x_rows: Vec<Vec<u16>> = (0..m)
-                    .map(|c| {
+                    .map(|_c| {
                         random_tokens(seed.wrapping_add((t0 as u32).wrapping_mul(0x9E37_79B9)))
                     })
                     .collect();
@@ -8061,8 +8061,6 @@ fn build_head_panes(
     ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
     weights: &[Vec<u16>],
 ) -> HeadPanes {
-    use std::os::raw::c_void;
-
     let h = 1536usize;
     let mut graphs = Vec::with_capacity(HEAD_PANES.len());
     let mut out_ptrs = Vec::with_capacity(HEAD_PANES.len());
@@ -8415,8 +8413,7 @@ fn run_real_token_gate(
     use zeolite::workload_layer::{
         build_layer_blob_w, layer_mask_rows, layer_reference_chunk_w, LAYER_INPUT_COS,
         LAYER_INPUT_KV, LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V, LAYER_INPUT_MASK,
-        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN, LAYER_OUTPUT_DBG_PROBS,
-        LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV, LAYER_OUTPUT_RES1,
+        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV,
     };
     use zeolite::workload_shave_act::rms_reference;
 
@@ -9684,8 +9681,6 @@ fn run_softmax_blob(
     n: usize,
     model: u32,
 ) -> bool {
-    use std::os::raw::c_void;
-
     use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
     use zeolite::vpu::command::job::VpuJob;
     use zeolite::vpu::command_queue::{self, Priority};

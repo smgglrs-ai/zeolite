@@ -85,6 +85,7 @@ pub fn import_network<'a>(
 
 struct Importer<'m, 'a> {
     model: &'m OvModel<'a>,
+    #[allow(dead_code)]
     cfg: &'m ImportNetworkConfig,
     /// The layer currently being parsed (the def-map index).
     cur: usize,
@@ -103,6 +104,7 @@ struct Importer<'m, 'a> {
 
 /// Where a layer's output-0 value lives.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 enum Def {
     Arg(usize),
     Op(usize),

@@ -754,6 +754,7 @@ fn get_validated_gamma(
 /// Multiply(Cst_Scale) folds into gamma as Cst_Scale/sqrt(N) (or the
 /// plain 1/sqrt(N) when absent); a 1/N scale that already computes
 /// the mean keeps the STANDARD modes with eps pre-divided by N.
+#[allow(unused_assignments)]
 fn is_reduce_sum_pattern(ctx: &mut IrContext, power: OpId, reduce_sum: OpId) -> Result<(), String> {
     // (:359-378) — 1 user, or exactly the Equal+Select pair
     let rs_result = ctx.op(reduce_sum).results[0];

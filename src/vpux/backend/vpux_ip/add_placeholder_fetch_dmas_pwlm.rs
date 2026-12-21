@@ -439,7 +439,7 @@ fn plan_fetch_dma_dpu(
                 fetch_dma_data.consumes.push(Ref::Real(wait_bar as usize));
             }
         } else {
-            let mut dummy_barrier_one_producer = last_task_grand_parent_group;
+            let dummy_barrier_one_producer = last_task_grand_parent_group;
             let mut dummy_barrier_two_consumer = last_task_parent_group;
 
             // the sync-task consumer arm (:223-246)

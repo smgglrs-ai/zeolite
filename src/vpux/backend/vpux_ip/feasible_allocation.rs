@@ -169,7 +169,6 @@ fn exec_layer_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
                     | "SyncDMA"
                     | "PerAxisTileDMA"
                     | "ReadOnlyDMA"
-                    | "PerAxisTileDMA"
             ) || n.op == "SW.Kernel"
                 || n.op == "NCEClusterTask")
     })
@@ -189,7 +188,6 @@ fn exec_dma_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
                 | "SyncDMA"
                 | "PerAxisTileDMA"
                 | "ReadOnlyDMA"
-                | "PerAxisTileDMA"
         )
     {
         Some(inner)
@@ -264,7 +262,7 @@ impl<'a> IrSchedulerModel<'a> {
             .copied()
             .filter(|&o| ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "execute")
             .collect();
-        let n = exec_ops.len();
+        let _n = exec_ops.len();
         let mut kinds = vec![];
         let mut queue_types = vec![];
         let mut costs = vec![];
@@ -631,7 +629,7 @@ fn update_cycle_after_all_schedule_optimizations(
     while ops_on_queue(&per_queue_ops) {
         // find next ready operations from parallel queues
         let mut next_ready: Vec<usize> = vec![];
-        for (qi, (queue_key, queue)) in per_queue_ops.iter().enumerate() {
+        for (qi, (_queue_key, queue)) in per_queue_ops.iter().enumerate() {
             if queue.is_empty() {
                 continue;
             }

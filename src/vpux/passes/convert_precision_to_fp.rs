@@ -28,7 +28,7 @@
 //!   reach).
 
 use crate::vpux::dialect::ie;
-use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{ElemType, NdType};
 use crate::vpux::ir::{create_op_at, Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::conversion::{
     ConversionDriver, ConversionPattern, ConversionTarget, MatFn, TypeConverter,
@@ -261,7 +261,7 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let mut exp = ((bits >> 23) & 0xff) as i32;
-    let mut mant = bits & 0x7f_ffff;
+    let mant = bits & 0x7f_ffff;
     if exp == 0xff {
         return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 }; // inf/nan
     }
@@ -280,7 +280,7 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
         return sign | half as u16;
     }
     // subnormal or zero
-    let mut m = mant | 0x80_0000; // implicit one
+    let m = mant | 0x80_0000; // implicit one
     let shift = (-14 - exp + 13) as u32;
     // STAGE28-GQA: f32 0.0 (exp == -127) makes shift >= 126 — the C++
     // `m >> shift` reads 0 there (x86 semantics); Rust's checked shift
@@ -321,6 +321,7 @@ fn is_splat(ctx: &IrContext, op: OpId) -> Option<bool> {
 }
 
 /// The f32 splat value of a const (little-endian f32 window).
+#[allow(dead_code)]
 fn splat_f32(ctx: &IrContext, op: OpId) -> Option<f32> {
     let Some(bytes) = ctx
         .get_attr(op, "content_bytes")
@@ -838,6 +839,9 @@ fn conv_args(ctx: &IrContext, func: OpId) -> Vec<ValueId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::DimsOrder;
+    use crate::vpux::ir::types::MemoryKind;
+    use crate::vpux::ir::types::Shape;
     use crate::vpux::ir::OpBuilder;
 
     fn f32(shape: Vec<i64>) -> NdType {

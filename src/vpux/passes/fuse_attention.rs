@@ -372,7 +372,7 @@ fn reshape_gqa_operand(
     operand: Option<ValueId>,
     name: &str,
     batch: i64,
-    k_channels: i64,
+    _k_channels: i64,
     q_channels: i64,
     new_batch: i64,
     new_q_channels: i64,

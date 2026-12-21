@@ -650,7 +650,7 @@ mod tests {
             (r1, r2)
         };
         // a user of each so neither ReLU is trivially dead pre-CSE
-        let (_u1, u2v) = {
+        let (_u1, _u2v) = {
             let mut b = OpBuilder::new(&mut ctx);
             let v1 = b.ctx().op(r1).results[0];
             let v2 = b.ctx().op(r2).results[0];
@@ -699,8 +699,15 @@ mod tests {
             .find(|&o| ctx.op(o).name.op == "Sigmoid")
             .unwrap();
         assert_eq!(ctx.op(sig).operands, vec![ctx.op(relu).results[0]]);
-        // and the return's operand chain is intact
-        assert_eq!(ctx.value(u2v).uses.len() >= 0, true);
+        // and the return's operand chain is intact — the return reads
+        // the SURVIVING sigmoid (u2 was deduped away)
+        let ret = ctx
+            .walk_block(body)
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name == OpName::new("func", "return"))
+            .unwrap();
+        assert_eq!(ctx.op(ret).operands, vec![ctx.op(sig).results[0]]);
     }
 
     #[test]

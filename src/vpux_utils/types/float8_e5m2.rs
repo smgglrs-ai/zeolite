@@ -77,7 +77,7 @@ impl Float8E5M2 {
 
     /// float8_e5m2.cpp:90-92 — operator float(): widen to f16, then f32.
     pub fn to_f32(self) -> f32 {
-        Float16::from_bits(((self.value as u16) << BYTE_SHIFT)).to_f32()
+        Float16::from_bits((self.value as u16) << BYTE_SHIFT).to_f32()
     }
 
     /// float8_e5m2.cpp:94-96

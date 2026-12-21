@@ -47,7 +47,7 @@
 //! substrate (the 1-tile oracle; the LLM dumps carry zero).
 
 use crate::vpux::core::aliases_info::AliasesInfo;
-use crate::vpux::ir::{Attribute, IrContext, MemoryKind, NdType, OpId, OpName, ValueId};
+use crate::vpux::ir::{IrContext, MemoryKind, NdType, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 use std::collections::{HashMap, HashSet};
 
@@ -424,7 +424,7 @@ impl Edge {
 
         // validateNodeLink :152-171 over preds/succs
         let has_link = |links: &[i32], link: i32| links.contains(&link);
-        let mut check = |links: &[i32], boundary_count: i32| -> bool {
+        let check = |links: &[i32], boundary_count: i32| -> bool {
             links.iter().all(|&link| {
                 if link >= 0 {
                     link < node_count
@@ -633,6 +633,7 @@ fn classify_op(ctx: &IrContext, op: OpId) -> OpTrait {
 }
 
 /// edge_collector.hpp:52-54 isComputeOp.
+#[allow(dead_code)]
 fn is_compute_op(ctx: &IrContext, op: OpId) -> bool {
     let t = classify_op(ctx, op);
     t.role == Role::Boundary && t.boundary_kind == BoundaryKind::ComputeOp
@@ -1055,7 +1056,7 @@ fn append_unique_link(links: &mut Vec<i32>, link_set: &mut HashSet<i32>, link: i
 fn fill_loop_region_infos(edge: &mut Edge) {
     edge.loop_region_infos.clear();
     let mut infos: Vec<LoopRegionInfo> = Vec::new();
-    let mut append_unique = |info: &LoopRegionInfo, out: &mut Vec<LoopRegionInfo>| {
+    let append_unique = |info: &LoopRegionInfo, out: &mut Vec<LoopRegionInfo>| {
         if info.is_valid() && !out.contains(info) {
             out.push(*info);
         }
@@ -2122,6 +2123,7 @@ impl NodeDetails {
 mod tests {
     use super::*;
     use crate::vpux::ir::types::{DimsOrder, ElemType, Shape};
+    use crate::vpux::ir::Attribute;
     use crate::vpux::ir::{create_op_at, InsertPos};
     use crate::vpux::passes::PassContext;
 

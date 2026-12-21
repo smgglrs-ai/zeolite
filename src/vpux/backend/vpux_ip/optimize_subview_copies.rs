@@ -398,6 +398,7 @@ fn create_new_copy_op(
 }
 
 /// `moveSubviewsAfterCopy` (:239-279).
+#[allow(unused_assignments)]
 fn move_subviews_after_copy(
     ctx: &mut IrContext,
     input: ValueId,
@@ -602,7 +603,7 @@ mod tests {
     #[test]
     fn subview_moves_into_cmx_and_copies_die() {
         let mut ctx = IrContext::default();
-        let mb = ctx.module_block();
+        let _mb = ctx.module_block();
         // 1x1536x1x1 -> 1x128x1x1 (the LLM's q/k/v head slice)
         let (parent_copy, sv, _parent_in) = ddr_cmx_pair(&mut ctx, 1536, 128);
         let (child, _conv) = child_copy_and_conv(&mut ctx, sv, 128);

@@ -533,7 +533,7 @@ mod tests {
         // [in[3], in[2], in[0], in[1]] = [4,4,1,8], NHWC logical
         // [N=4,H=4,W=1,C=8]
         let mp_ty = f16(vec![4, 4, 1, 8], DimsOrder::NHWC);
-        let mp = {
+        let _mp = {
             let mut b = OpBuilder::new(&mut ctx);
             let mp = b.create(
                 OpName::new("IE", "MemPermute"),

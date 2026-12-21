@@ -17,8 +17,8 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{Dim, DimsOrder, MemoryKind, NdType, Shape};
-use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::types::{Dim, DimsOrder};
+use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName};
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::mem_permute_processing::{
@@ -299,6 +299,9 @@ impl Pass for LegalizeNDMemPermutePass {
 mod tests {
     use super::*;
     use crate::vpux::ir::types::ElemType;
+    use crate::vpux::ir::types::MemoryKind;
+    use crate::vpux::ir::types::NdType;
+    use crate::vpux::ir::types::Shape;
     use crate::vpux::ir::{create_op_at, InsertPos};
 
     fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {

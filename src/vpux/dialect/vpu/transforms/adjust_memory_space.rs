@@ -32,7 +32,7 @@
 //!   memory spaces differ.
 
 use crate::vpux::dialect::vpu::transforms::pipelines::NCE_INTERFACE_OPS;
-use crate::vpux::ir::types::{MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{MemoryKind, NdType};
 use crate::vpux::ir::{InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -177,6 +177,7 @@ impl Pass for AdjustMemorySpacePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::Shape;
     use crate::vpux::ir::types::{DimsOrder, ElemType};
     use crate::vpux::ir::OpBuilder;
 

@@ -29,7 +29,7 @@ use crate::vpux::core::allocation_info::{run_linear_scan, DDR_AVAILABLE_SIZE};
 use crate::vpux::core::async_deps_info::AsyncDepsInfo;
 use crate::vpux::core::control_edge_generator::{ControlEdgeGenerator, ControlEdgeSet};
 use crate::vpux::core::mem_live_range_info::MemLiveRangeInfo;
-use crate::vpux::ir::{Attribute, IrContext, MemoryKind, OpId, OpName, ValueDef};
+use crate::vpux::ir::{Attribute, IrContext, MemoryKind, OpId, OpName};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.StaticAllocationDDR";

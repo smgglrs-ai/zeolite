@@ -38,11 +38,10 @@ impl IntOrFloat {
         if let Ok(i) = s.parse::<i32>() {
             return Ok(IntOrFloat::Int(i));
         }
-        if let Ok(mut f) = s.parse::<f64>() {
+        if let Ok(f) = s.parse::<f64>() {
             // getAsDouble accepts trailing characters (strtof semantics at
             // the number-parse call sites); parse::<f64> is the strict subset
             // used by the compiler's own variable formats
-            f = f;
             return Ok(IntOrFloat::Float(f as f32));
         }
         crate::vpux_throw!("Failed to convert string '{0}' to number", s);

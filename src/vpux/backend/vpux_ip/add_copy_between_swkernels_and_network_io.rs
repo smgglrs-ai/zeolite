@@ -462,7 +462,7 @@ fn add_copy_sw_kernel_with_block_arg_io_in_main_func_op(
 mod tests {
     use super::*;
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
-    use crate::vpux::ir::{Attribute, BlockId, OpBuilder};
+    use crate::vpux::ir::{Attribute, OpBuilder};
 
     fn buf(shape: &[i64]) -> NdType {
         NdType::new(
@@ -480,7 +480,7 @@ mod tests {
     fn input_block_arg_gets_a_ddr_copy() {
         let mut ctx = IrContext::default();
         let mb = ctx.module_block();
-        let (func, body) = {
+        let (_func, body) = {
             let mut b = OpBuilder::new(&mut ctx);
             b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb)
         };

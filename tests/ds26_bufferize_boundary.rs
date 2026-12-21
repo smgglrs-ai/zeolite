@@ -79,7 +79,7 @@ fn bufferize_boundary_characterization() {
         .run(&mut ctx, &pc)
         .expect("ConvertLayers2VPU");
     let mut hw_failed: Vec<String> = Vec::new();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         if let Err(err) = e.run(&mut ctx, &pc) {
             hw_failed.push(format!("{}: {}", err.pass, err.message));
         }

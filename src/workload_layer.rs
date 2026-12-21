@@ -1106,8 +1106,8 @@ pub fn layer_reference_chunk_w(
     // --- residual 2
     let res2: Vec<u16> = (0..m * h)
         .map(|idx| {
-            let c = idx / h;
-            let i = idx % h;
+            let _c = idx / h;
+            let _i = idx % h;
             to_f16(f16(res1[idx]) + f16(down[idx]))
         })
         .collect();
@@ -1663,7 +1663,7 @@ pub fn build_layer_blob_w(
     // the FFN even started, and the within-Wdown pairs are the
     // rung-1b-proven 92-chunk-apart pattern.
     let mut bids: Vec<&'static str> = Vec::new();
-    let mut bid = |name: &'static str, bids: &mut Vec<&'static str>| -> u64 {
+    let bid = |name: &'static str, bids: &mut Vec<&'static str>| -> u64 {
         bids.push(name);
         (bids.len() - 1) as u64
     };
@@ -1698,7 +1698,7 @@ pub fn build_layer_blob_w(
     for g in 0..3 {
         if proj_stream[g].is_some() {
             proj_b_w[g] = bid("w", &mut bids);
-            for f in 0..proj_nchunks[g] - 1 {
+            for _f in 0..proj_nchunks[g] - 1 {
                 proj_b_c[g].push(bid("c", &mut bids));
             }
         }
@@ -3290,7 +3290,7 @@ pub fn build_layer_blob_w(
         eprintln!("--- variants (slot, name, wait_phys, post_phys)");
         let masks = sched_masks.into_inner();
         let mut names: Vec<String> = Vec::with_capacity(masks.len());
-        let mut push_proj = |names: &mut Vec<String>, g: usize| {
+        let push_proj = |names: &mut Vec<String>, g: usize| {
             if proj_stream[g].is_some() {
                 let extra = usize::from(proj_kc[g].len() > 1);
                 for f in 0..proj_nchunks[g] + extra {
@@ -3475,7 +3475,7 @@ pub fn build_layer_blob_w(
     // --- emission through the translated vpux_elf Writer -----------------------------------------
     use crate::elf::*;
     let mut writer = Writer::new();
-    let mut add_data_section =
+    let add_data_section =
         |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
             let sec = writer.add_binary_data_section::<u8>(name, ty);
             writer.section_mut(sec).set_flags(flags);
@@ -3647,13 +3647,13 @@ pub fn build_layer_blob_w(
     let symtab = writer.add_symbol_section(".symtab");
     writer.section_mut(symtab).set_flags(0);
     writer.section_mut(symtab).set_addr_align(8);
-    let mut add_sym = |writer: &mut Writer,
-                       symtab: usize,
-                       name: &str,
-                       type_: u8,
-                       related: Option<usize>,
-                       value: u64,
-                       size: u64|
+    let add_sym = |writer: &mut Writer,
+                   symtab: usize,
+                   name: &str,
+                   type_: u8,
+                   related: Option<usize>,
+                   value: u64,
+                   size: u64|
      -> crate::elf::SymbolRef {
         let r = writer.add_symbol_entry(symtab, name);
         writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
@@ -3916,7 +3916,7 @@ pub fn build_layer_blob_w(
     );
     writer.symbol_section_set_info(prof_symtab, 2);
 
-    let mut add_rela_section =
+    let add_rela_section =
         |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
             let r = writer.add_relocation_section(name);
             writer.section_mut(r).set_flags(flags);
@@ -3925,7 +3925,7 @@ pub fn build_layer_blob_w(
             writer.relocation_set_special_symbol_table(r, symtab as u32);
             r
         };
-    let mut add_reloc =
+    let add_reloc =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -3933,7 +3933,7 @@ pub fn build_layer_blob_w(
             writer.relocation_mut(sec, e).set_addend(addend as i64);
             writer.relocation_mut(sec, e).set_symbol(sym);
         };
-    let mut add_reloc32 =
+    let add_reloc32 =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -4511,7 +4511,7 @@ mod tests {
             }
         }
         // the 4-token prefill chunk at t0=2
-        let (x_rows, out) = {
+        let (_x_rows, out) = {
             let mut tries = 0usize;
             loop {
                 let x_rows: Vec<Vec<u16>> = (0..4)
@@ -4596,7 +4596,7 @@ mod tests {
         // channels [0,128), 0 on [128,256) — for EVERY x (algebraic).
         let spec = QwenLayerSpec::scaled();
         let h = spec.hidden();
-        let to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
+        let _to_f16 = crate::workload_dpu::f32_to_f16_bits_generic_pub;
         let f16 = crate::workload_dpu::f16_bits_to_f32_pub;
         for seed in [0u32, 7, 0xCAFEBABE] {
             let x = layer_token(h, seed, 3);

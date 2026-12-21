@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn variadic_retv() {
-        let mut ins = enc(OpCode::Retv, &[3, 4, 5, 6]);
+        let ins = enc(OpCode::Retv, &[3, 4, 5, 6]);
         let op = get_opcode(&ins).unwrap();
         // 1 + 3 = 4 words = 8 bytes... (2 + 4*2)
         assert_eq!(get_instruction_size(op, &ins, ins.len()), Some(10));

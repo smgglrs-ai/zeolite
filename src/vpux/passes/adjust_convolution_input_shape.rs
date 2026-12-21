@@ -48,7 +48,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{ElemType, NdType};
+use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;
@@ -546,6 +546,7 @@ impl Pass for AdjustConvolutionInputShapePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::types::{DimsOrder, MemoryKind, Shape};
     use crate::vpux::ir::{BlockId, OpBuilder};
 

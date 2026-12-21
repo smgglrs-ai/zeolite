@@ -22,6 +22,8 @@ use crate::vpux::ir::IrContext;
 /// (tblgen/vpux/compiler/dialect/config/attributes.td:141-157,
 /// def Config_ExecutorKind).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+// the .td spellings (DMA_NN/SHAVE_ACT...) kept verbatim
+#[allow(non_camel_case_types)]
 pub enum ExecutorKind {
     DMA_NN = 0,
     NCE = 1,

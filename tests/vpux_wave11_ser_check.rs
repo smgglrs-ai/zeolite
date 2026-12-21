@@ -75,6 +75,7 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
     Some(m.to_substrate())
 }
 
+#[allow(dead_code)]
 fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
     let mut counts = BTreeMap::new();
     for op in ctx.walk_block(ctx.module_block()) {

@@ -41,7 +41,7 @@ use crate::vpux::core::async_deps_info::AsyncDepsInfo;
 use crate::vpux::core::control_edge_generator::{
     EResRelation, ResourceView, ScheduledOpOneResource,
 };
-use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler, ScanHandler};
+use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler};
 use crate::vpux::core::mem_live_range_info::{is_buf_alloc_op, MemLiveRangeInfo};
 use crate::vpux::ir::{IrContext, MemoryKind, OpId, ValueId};
 
@@ -102,7 +102,7 @@ pub fn run_linear_scan(
     func_block: crate::vpux::ir::BlockId,
     live_range_info: &mut MemLiveRangeInfo,
     aliases_info: &AliasesInfo,
-    deps_info: &AsyncDepsInfo,
+    _deps_info: &AsyncDepsInfo,
     mem_kind: MemoryKind,
     max_mem_size: u64,
     reserved: &[(u64, u64)],
@@ -273,7 +273,7 @@ pub fn update_scheduled_ops_resources_for_control_edge(
     let mut output_operands: Vec<ValueId> = Vec::new();
 
     // populateTargetBuffers (:175-183)
-    let mut populate = |buffers: Vec<ValueId>, target: &mut Vec<ValueId>| {
+    let populate = |buffers: Vec<ValueId>, target: &mut Vec<ValueId>| {
         for buffer in buffers {
             if ctx.value_type(buffer).mem_kind != mem_kind {
                 continue;
@@ -295,7 +295,6 @@ pub fn update_scheduled_ops_resources_for_control_edge(
                     | "SyncDMA"
                     | "PerAxisTileDMA"
                     | "ReadOnlyDMA"
-                    | "PerAxisTileDMA"
             ))
             || (n.dialect == "VPUIP" && n.op == "SW.Kernel")
             || (n.dialect == "VPUIP" && n.op == "NCEClusterTask");

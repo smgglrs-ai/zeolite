@@ -2510,7 +2510,7 @@ fn emit_dpu_tasks(
     // GQA17: the DPU enqueue runs — per queue, the maximal consecutive
     // same-enqueueBarrier groups over the NCE tasks (the work-item
     // model's WiRun grouping; the variant taskLink chains follow it)
-    let run_of_parents: Vec<usize> = {
+    let _run_of_parents: Vec<usize> = {
         let enq_of = |t: OpId| -> Option<i64> {
             ctx.get_attr(t, crate::vpux::backend::vpurt::TASK_ENQUEUE_BARRIER)
                 .and_then(|a| a.as_int())
@@ -2600,11 +2600,10 @@ fn emit_dpu_tasks(
             .and_then(|a| a.as_int())
             .unwrap_or(0);
         let dpu_task = match task_type {
-            0 | 4 => DpuTaskType::Conv,
+            0 | 4 => DpuTaskType::Conv, // 4 = ELTWISE branches on task_type below
             1 => DpuTaskType::DwConv,
             2 => DpuTaskType::MaxPool,
             3 => DpuTaskType::AvePool,
-            4 => DpuTaskType::Conv, // the ELTWISE arm branches on task_type below
             other => {
                 return Err(format!(
                     "NCEClusterTask at '{:?}': nce_task_type {other} has no DPU serializer \
@@ -3017,7 +3016,7 @@ fn emit_dpu_tasks(
                         .copied()
                 })
                 .unwrap_or(variant_addr);
-            let mut cfg = DpuTaskCfg {
+            let cfg = DpuTaskCfg {
                 inv_idx: idx,
                 workload_id: global_vi as u32,
                 // ROUND-11: the task's OWN resolved invariant-slot

@@ -53,7 +53,7 @@
 //! the output replaced by ConcatView(tileResults, origOutBuff)
 //! (:1601-1611) when the result has users.
 
-use crate::vpux::ir::types::{DimsOrder, ElemType, NdType};
+use crate::vpux::ir::types::{ElemType, NdType};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -905,7 +905,7 @@ mod tests {
         let cos = alloc(&mut ctx, body, f16(vec![1, 1, 4, 64]));
         let sin = alloc(&mut ctx, body, f16(vec![1, 1, 4, 64]));
         let out = alloc(&mut ctx, body, f16(vec![1, 1, 4, 128]));
-        let kernel = build_kernel(
+        let _kernel = build_kernel(
             &mut ctx,
             body,
             vec![in0, cos, sin, out],

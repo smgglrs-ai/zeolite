@@ -78,9 +78,7 @@ use crate::workload_dpu::{
     VpuDPUInvariant, VpuDPUVariant, VpuTaskBarrierDependency, VpuTaskSchedulingBarrierConfig,
     VPU_WORKSPACE_BASE,
 };
-use crate::workload_dpu_gen::{
-    align_up, gen_conv_invariant, gen_conv_variant, DpuCmxPlan, DpuTaskCfg,
-};
+use crate::workload_dpu_gen::{gen_conv_invariant, gen_conv_variant, DpuCmxPlan, DpuTaskCfg};
 use crate::workload_dpu_mm::{mm_weight, DpuMatMulSpec};
 use crate::workload_shave::{
     golden_shv_rt_configs, SHAVE_KERNEL_ENTRY, SHAVE_PERF_PACKET_CMX_ADDR, SHAVE_PROFILING_BYTES,
@@ -440,7 +438,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
         kernel_range_index: 0,
         next_aki_wl_addr: 0, // the only invocation — the list terminates
     };
-    let mut invocation_bytes =
+    let invocation_bytes =
         unsafe { std::slice::from_raw_parts(&invo as *const _ as *const u8, 96) }.to_vec();
     let (chunk, chunk_relocs) = build_act_params(&act_spec);
     let (params_bytes, params_relocs) = assemble_params_section(&[chunk], &[chunk_relocs]);
@@ -770,7 +768,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
     // --- emission through the translated vpux_elf Writer ---------------------------------
     use crate::elf::*;
     let mut writer = Writer::new();
-    let mut add_data_section =
+    let add_data_section =
         |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
             let sec = writer.add_binary_data_section::<u8>(name, ty);
             writer.section_mut(sec).set_flags(flags);
@@ -942,13 +940,13 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
     let symtab = writer.add_symbol_section(".symtab");
     writer.section_mut(symtab).set_flags(0);
     writer.section_mut(symtab).set_addr_align(8);
-    let mut add_sym = |writer: &mut Writer,
-                       symtab: usize,
-                       name: &str,
-                       type_: u8,
-                       related: Option<usize>,
-                       value: u64,
-                       size: u64|
+    let add_sym = |writer: &mut Writer,
+                   symtab: usize,
+                   name: &str,
+                   type_: u8,
+                   related: Option<usize>,
+                   value: u64,
+                   size: u64|
      -> crate::elf::SymbolRef {
         let r = writer.add_symbol_entry(symtab, name);
         writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
@@ -1194,7 +1192,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
     );
     writer.symbol_section_set_info(prof_symtab, 2);
 
-    let mut add_rela_section =
+    let add_rela_section =
         |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
             let r = writer.add_relocation_section(name);
             writer.section_mut(r).set_flags(flags);
@@ -1203,7 +1201,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
             writer.relocation_set_special_symbol_table(r, symtab as u32);
             r
         };
-    let mut add_reloc =
+    let add_reloc =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -1211,7 +1209,7 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
             writer.relocation_mut(sec, e).set_addend(addend as i64);
             writer.relocation_mut(sec, e).set_symbol(sym);
         };
-    let mut add_reloc32 =
+    let add_reloc32 =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);

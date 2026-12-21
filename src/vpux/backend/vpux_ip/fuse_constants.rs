@@ -405,7 +405,7 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
 fn copy_and_declare(
     ctx: &mut IrContext,
     operand: ValueId,
-    what: &str,
+    _what: &str,
 ) -> Result<Option<Piece>, PassError> {
     let mut v = operand;
     loop {
@@ -477,6 +477,7 @@ fn copy_and_declare(
 
 /// The task's operand slots (the operandSegmentSizes frame).
 struct TaskSlots {
+    #[allow(dead_code)]
     input: ValueId,
     weights: Option<ValueId>,
     weights_sparsity_map: Option<ValueId>,

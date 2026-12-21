@@ -162,7 +162,7 @@ Box::new(SwishFusionPass),
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -257,7 +257,7 @@ fn the_rope_compile_perf() {
     for _ in 0..2 {
         let model = read_model(&xml, &bin).unwrap();
         let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
-        let mut ctx = module.to_substrate();
+        let ctx = module.to_substrate();
         let (ctx2, module2) = (ctx, module);
         let _ = (&ctx2, &module2);
     }
@@ -311,7 +311,7 @@ fn the_rope_compile_perf() {
         for mut s in stages.drain(..) {
             s.run(&mut ctx, &pc).unwrap();
         }
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let _ = e.run(&mut ctx, &pc);
         }
         OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -385,7 +385,7 @@ fn the_m4_compile_perf() {
     for _ in 0..2 {
         let model = read_model(&xml, &bin).unwrap();
         let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
-        let mut ctx = module.to_substrate();
+        let ctx = module.to_substrate();
         let _ = (&ctx, &module);
     }
     let mut runs = Vec::new();
@@ -478,7 +478,7 @@ fn the_gqa_full_blob_diff() {
     // GQA15: the lower-IE2VU pipeline's Canonicalizer member
     // (NPU37XX/conversion/pipelines.cpp:31-35 — the refdump 25839 slot)
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -648,7 +648,7 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

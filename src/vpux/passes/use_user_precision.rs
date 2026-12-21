@@ -31,7 +31,7 @@
 //! netInfo.getInputsDataInfo()/getOutputsDataInfo()).
 
 use crate::vpux::ir::{
-    types::{DimsOrder, ElemType, MemoryKind, NdType, Shape},
+    types::{ElemType, NdType},
     IrContext, OpId, OpName, ValueId,
 };
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -274,6 +274,8 @@ impl Pass for UseUserPrecisionPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::{DimsOrder, Shape};
+    use crate::vpux::ir::MemoryKind;
 
     fn ctx_with_convert() -> IrContext {
         // one func: arg f16 -> IE.PermuteCast -> return; the user type

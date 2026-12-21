@@ -239,7 +239,6 @@ fn cmx_to_cmx_copy_sub_view(
     copy: OpId,
     copy_sub_view: OpId,
 ) -> Result<bool, PassError> {
-    use crate::vpux::ir::types::MemoryKind;
     let input = ctx.op(copy).operands[0];
     // :1101-1104 — parentNCE = the copy input's defining op (no
     // DistributedCast on this substrate)
@@ -289,7 +288,7 @@ fn cmx_to_cmx_copy_sub_view(
         .value(ctx.op(parent_nce).results[output_buff_index])
         .ty
         .clone();
-    let mut outs = layer_outputs(ctx, parent_nce);
+    let outs = layer_outputs(ctx, parent_nce);
     let out_val = outs[output_buff_index];
     // :1136-1145 — at most one NCEClusterTask user may WRITE this
     // buffer via its own output_buff

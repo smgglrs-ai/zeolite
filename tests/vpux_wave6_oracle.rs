@@ -669,7 +669,7 @@ fn build_characterization() -> String {
             line.push_str(&format!("{n}={c} "));
         }
         out.push_str(&format!("26-vpu-default-hw-prefix-skip: {line}\n"));
-        let mut tail: Vec<(&'static str, Box<dyn Pass>)> = vec![
+        let tail: Vec<(&'static str, Box<dyn Pass>)> = vec![
             (
                 "27-one-shot-bufferize-vpu2vpuip",
                 Box::new(zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass)

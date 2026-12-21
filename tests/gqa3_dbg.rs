@@ -13,17 +13,7 @@ use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::{IrContext, OpId, ValueId};
-use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
-use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;
-use zeolite::vpux::passes::convert_nce_ops_to_4d::ConvertNceOpsTo4DPass;
-use zeolite::vpux::passes::convert_precision_to_fp::ConvertPrecisionToFPPass;
-use zeolite::vpux::passes::convert_shape_to_4d::ConvertShapeTo4DPass;
-use zeolite::vpux::passes::ie::{
-    ConvertMatMulToConvPass, ConvertVariadicSplitToStridedSlicePass, ReshapeMatMulInputsPass,
-    SwishFusionPass,
-};
-use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass;
 use zeolite::vpux::passes::{Pass, PassContext};
 
 fn corpus_dir() -> PathBuf {

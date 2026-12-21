@@ -31,8 +31,7 @@ use crate::vpux::dialect::ie_shape::{
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::conversion::{
-    ConversionDriver, ConversionPattern, ConversionTarget, Legality, LegalityFn, MatFn,
-    TypeConverter,
+    ConversionDriver, ConversionPattern, ConversionTarget, LegalityFn, MatFn, TypeConverter,
 };
 use crate::vpux::passes::{Pass, PassContext, PassError};
 

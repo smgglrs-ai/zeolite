@@ -29,8 +29,8 @@ use crate::vpux::backend::npu40xx::pipelines::{
     build_vpuip_default_hw_pipeline_40xx, Arch40xxDefaultHwOptions,
 };
 use crate::vpux::backend::vpux_ip::ops::PURE_VIEW_OPS;
-use crate::vpux::ir::{IrContext, OpId, ValueDef};
-use crate::vpux::passes::{PassContext, PassError, UntranslatedPass};
+use crate::vpux::ir::{IrContext, ValueDef};
+use crate::vpux::passes::{PassContext, UntranslatedPass};
 
 /// One member's fire-analysis outcome.
 #[derive(Clone, Debug, PartialEq)]

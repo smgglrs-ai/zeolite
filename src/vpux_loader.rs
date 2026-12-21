@@ -3505,9 +3505,7 @@ mod kani_proofs {
 mod tests {
     use super::*;
     use crate::elf::writer::Writer;
-    use crate::elf::{
-        Rela64, Sym64, SHT_PROGBITS, SHT_RELA, SHT_SYMTAB, VPU_SHF_USERINPUT, VPU_STT_ENTRY,
-    };
+    use crate::elf::{Sym64, SHT_PROGBITS, VPU_SHF_USERINPUT, VPU_STT_ENTRY};
     use std::mem::{offset_of, size_of};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;

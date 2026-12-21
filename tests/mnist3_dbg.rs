@@ -167,6 +167,7 @@ fn dump_op(ctx: &IrContext, op: OpId, depth: usize, out: &mut String) {
 /// sink-chain owner hides there) and print every failing member.
 #[test]
 fn mnist3_vpu_pipeline_error_ledger() {
+    std::fs::create_dir_all("/tmp/opencode/mnist-dumps").unwrap();
     let dir = corpus_dir().join("corpus");
     let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
     let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
@@ -178,7 +179,7 @@ fn mnist3_vpu_pipeline_error_ledger() {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         if let Err(err) = e.run(&mut ctx, &pc) {
             println!("VPU-PIPELINE MEMBER FAILED: {} — {}", err.pass, err.message);
         }

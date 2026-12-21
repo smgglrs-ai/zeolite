@@ -21,8 +21,8 @@
 //! pin does NOT extend to this graph).
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, MemoryKind, NdType, Shape};
-use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::types::{NdType, Shape};
+use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
 use crate::vpux::passes::expand_activation_channels::input_channel_alignment;
 use crate::vpux::passes::ie::func_bodies;
@@ -396,7 +396,9 @@ impl Pass for AdjustConvolutionWeightsPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::DimsOrder;
     use crate::vpux::ir::types::ElemType;
+    use crate::vpux::ir::types::MemoryKind;
     use crate::vpux::ir::{create_op_at, InsertPos};
 
     fn f16(shape: Vec<i64>) -> NdType {
@@ -509,7 +511,7 @@ mod tests {
             op
         };
         let w3_out = ctx.op(w3).results[0];
-        let conv3 = {
+        let _conv3 = {
             let expand_out_v = ctx.op(expand).results[0];
             let op = create_op_at(
                 &mut ctx,

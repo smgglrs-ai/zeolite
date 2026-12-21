@@ -372,6 +372,7 @@ impl std::fmt::Debug for BitVector {
 /// VPUIP DmaChannelType (tblgen VPUIP/attributes.td:186-195):
 /// DDR=0, CMX=1, NOT_SPECIFIED=2.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(non_camel_case_types)]
 pub enum DmaChannelType {
     DDR = 0,
     CMX = 1,
@@ -2055,19 +2056,18 @@ impl BarrierInfo {
         let mut task_control_map_block_ind = usize::MAX;
         let mut task_control_map_offset = 0usize;
 
-        let mut update_control_map =
-            |bi: &mut BarrierInfo,
-             block_ind: usize,
-             control_map: &mut Vec<BitVector>,
-             offset: &mut usize,
-             cached_block: &mut usize| {
-                if *cached_block != block_ind {
-                    let (m, o) = bi.build_task_control_map(block_ind, true, false);
-                    *control_map = m;
-                    *offset = o;
-                    *cached_block = block_ind;
-                }
-            };
+        let update_control_map = |bi: &mut BarrierInfo,
+                                  block_ind: usize,
+                                  control_map: &mut Vec<BitVector>,
+                                  offset: &mut usize,
+                                  cached_block: &mut usize| {
+            if *cached_block != block_ind {
+                let (m, o) = bi.build_task_control_map(block_ind, true, false);
+                *control_map = m;
+                *offset = o;
+                *cached_block = block_ind;
+            }
+        };
 
         for task_ind in 0..self.get_num_of_tasks() {
             if self.is_sync_point(task_ind) {
@@ -3654,7 +3654,7 @@ impl BarrierInfo {
     /// caller-held in C++; here returned for reuse.
     pub fn is_dep_from_task_a_to_task_b(
         &mut self,
-        ctx: &IrContext,
+        _ctx: &IrContext,
         task_a: usize,
         task_b: usize,
         control_map_cache: &mut Option<(usize, Vec<BitVector>, usize)>,
@@ -4412,10 +4412,10 @@ mod tests {
             let _ = &mut x;
             x
         };
-        let t0 = task(&mut ctx, body, "NNDMA", &[], &[b0]);
-        let t1 = task(&mut ctx, body, "NCEClusterTask", &[b0], &[b1]);
-        let t2 = task(&mut ctx, body, "NCEClusterTask", &[b0], &[b2]);
-        let t3 = task(&mut ctx, body, "NNDMA", &[b1, b2], &[]);
+        let _t0 = task(&mut ctx, body, "NNDMA", &[], &[b0]);
+        let _t1 = task(&mut ctx, body, "NCEClusterTask", &[b0], &[b1]);
+        let _t2 = task(&mut ctx, body, "NCEClusterTask", &[b0], &[b2]);
+        let _t3 = task(&mut ctx, body, "NNDMA", &[b1, b2], &[]);
         let func = {
             let mb = ctx.module_block();
             ctx.get_ops_by_name(mb, "func", "func")[0]
@@ -4459,7 +4459,7 @@ mod tests {
         let b1 = build_virtual_barrier(&mut ctx, body);
         let t0 = task(&mut ctx, body, "NNDMA", &[], &[b0]);
         let t1 = task(&mut ctx, body, "NNDMA", &[b0], &[b1]);
-        let t2 = task(&mut ctx, body, "NNDMA", &[b0, b1], &[]);
+        let _t2 = task(&mut ctx, body, "NNDMA", &[b0, b1], &[]);
         let func = {
             let mb = ctx.module_block();
             ctx.get_ops_by_name(mb, "func", "func")[0]

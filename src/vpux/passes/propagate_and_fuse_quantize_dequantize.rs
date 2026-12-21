@@ -47,7 +47,7 @@
 //! (findQuantizedInput reads the AR's re-typed OUTPUT).
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{ElemType, NdType, QuantizedType};
+use crate::vpux::ir::types::{ElemType, NdType};
 use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::canonicalizer::infer_elem_type_affine_reshape;
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
@@ -343,6 +343,7 @@ impl Pass for PropagateAndFuseQuantizeDequantizePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::QuantizedType;
     use crate::vpux::ir::types::{DimsOrder, MemoryKind, QuantStorage, Shape, QUANT_FLAG_SIGNED};
     use crate::vpux::ir::{create_op_at, Attribute, InsertPos};
 

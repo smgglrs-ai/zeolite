@@ -42,7 +42,7 @@ impl RewritePattern for LayerRewriter {
     fn root_op(&self) -> Option<OpName> {
         Some(OpName::new("IE", "Clamp"))
     }
-    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+    fn match_and_rewrite(&self, op: OpId, _rw: &mut PatternRewriter) -> Result<bool, String> {
         // findLayerWithPostOp (:76-148): walk the single-use view chain
         // to a LayerWithPostOpInterface producer. The substrate models
         // no LayerWithPostOp layer — decline everywhere (the corpus

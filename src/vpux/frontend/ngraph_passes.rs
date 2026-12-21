@@ -1107,7 +1107,7 @@ fn concat(layer: &OvLayer, inputs: &[EvalTensor]) -> Result<EvalTensor, String> 
     Ok(EvalTensor { shape, data })
 }
 
-fn gather(layer: &OvLayer, inputs: &[EvalTensor]) -> Result<EvalTensor, String> {
+fn gather(_layer: &OvLayer, inputs: &[EvalTensor]) -> Result<EvalTensor, String> {
     let data = &inputs[0];
     let indices = &inputs[1];
     let axis = norm_axis(inputs[2].as_ints()?[0], data.shape.len())?;
@@ -1248,6 +1248,7 @@ enum Replacement {
     Alias(usize),
     /// Removed; every consumer must have been replaced too (its outputs
     /// are unreachable).
+    #[allow(dead_code)]
     Drop,
 }
 
@@ -1495,7 +1496,7 @@ fn synth_constant(
 /// (j.49) net-result-tail order bug: the present.* output chains
 /// reversed when get_ordered_ops reordered the layers).
 fn reindex(model: &mut OvModel<'_>, map: &[usize]) {
-    let mut remap_list = |list: &mut Vec<usize>| {
+    let remap_list = |list: &mut Vec<usize>| {
         let old = std::mem::take(list);
         for o in old {
             if let Some(&nw) = map.get(o) {
@@ -1979,7 +1980,7 @@ fn grouped_slice_to_vsplit(
     // vanish.
     let mut base = vec![usize::MAX; n];
     let mut next = 0usize;
-    for (i, l) in old.iter().enumerate() {
+    for (i, _l) in old.iter().enumerate() {
         if let Some(&pi) = plan_by_slice.get(&i) {
             let is_first = plans[pi].members.iter().all(|&(s, _)| s >= i);
             if is_first {
@@ -2074,7 +2075,7 @@ fn grouped_slice_to_vsplit(
                 inputs: vec![Some(plan.src), None, None],
             });
         } else if base[i] != usize::MAX {
-            let mut l = l.clone();
+            let l = l.clone();
             // keep OLD references; the final pass remaps everything once
             new_layers.push(l);
         }
@@ -2103,7 +2104,7 @@ fn grouped_slice_to_vsplit(
     // at base[i]+2 (after its two const inputs), non-slice layers at
     // base[i], non-host members dropped
     let mut own_pos = vec![usize::MAX; n];
-    for (i, l) in old.iter().enumerate() {
+    for (i, _l) in old.iter().enumerate() {
         if plan_by_slice.contains_key(&i) {
             own_pos[i] = if base[i] == usize::MAX {
                 usize::MAX

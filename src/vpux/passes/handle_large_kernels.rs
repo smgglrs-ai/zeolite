@@ -466,7 +466,7 @@ fn handle_pool_with_padding_avg(rw: &mut PatternRewriter, orig: OpId) -> Result<
     );
     let loc = rw.ctx.op(orig).loc.clone().unwrap_or_default();
     rw.ctx.op_mut(weights).loc = Some(format!("{loc}.weights"));
-    let elem_bytes = match in_ty.elem_type {
+    let _elem_bytes = match in_ty.elem_type {
         crate::vpux::ir::types::ElemType::F32 => 4,
         _ => 2,
     };

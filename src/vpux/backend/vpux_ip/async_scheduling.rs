@@ -528,7 +528,7 @@ fn move_wait_results(ctx: &mut IrContext, wait_op: OpId) -> Result<(), PassError
     let producer_exec_op = ctx
         .defining_op(future_val)
         .filter(|&o| ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "execute");
-    let producer_exec_op = producer_exec_op.ok_or_else(|| PassError {
+    let _producer_exec_op = producer_exec_op.ok_or_else(|| PassError {
         pass: "VPUIP.MoveWaitResultToAsyncBlockArgs",
         message: "'async.await' operand is produced by unsupported operation".to_string(),
     })?;
@@ -776,7 +776,7 @@ mod tests {
         let (mut ctx, _func, body) = module_with_func();
         let (producer, consumer, await_op) = {
             let mut b = OpBuilder::new(&mut ctx);
-            let (producer, inner1) =
+            let (producer, _inner1) =
                 b.create_with_body(OpName::new("async", "execute"), vec![], vec![buf(4)], body);
             let future = b.ctx().op(producer).results[0];
             let await_op = b.create(

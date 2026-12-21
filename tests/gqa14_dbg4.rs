@@ -36,7 +36,7 @@ fn gqa14_m4_dputask_census() {
             let _ = s.run(&mut ctx, &pc);
         }
         ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let _ = e.run(&mut ctx, &pc);
         }
         OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

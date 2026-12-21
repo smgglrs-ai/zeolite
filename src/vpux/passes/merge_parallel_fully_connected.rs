@@ -69,6 +69,7 @@ const AFFINE_RESHAPENAME: fn() -> OpName = || OpName::new("IE", "AffineReshape")
 const TRANSPOSE: fn() -> OpName = || OpName::new("IE", "Transpose");
 const DYNAMIC_DEQUANTIZE: fn() -> OpName = || OpName::new("IE", "DynamicDequantize");
 const DECLARE: fn() -> OpName = || OpName::new("const", "Declare");
+#[allow(dead_code)]
 const CONCAT: fn() -> OpName = || OpName::new("IE", "Concat");
 
 /// The rewrites of the pass that are not translated this round — the
@@ -80,6 +81,7 @@ pub const MPFC_GAPS: &[&str] = &[
     "mergeFCForDynDQTransposeReshapeOrder (:531-571) — the DynDQ-Transpose-AffineReshape chain order",
 ];
 
+#[allow(dead_code)]
 fn single_user(ctx: &IrContext, v: ValueId) -> Option<OpId> {
     let u = ctx.users(v);
     if u.len() == 1 {

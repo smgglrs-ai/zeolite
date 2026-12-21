@@ -171,7 +171,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
         0,
         0,
     ));
-    let d_tick = dma00.len();
+    let _d_tick = dma00.len();
     dma00.push(mk(DMA_CFG_B0_TICK, 0, 0, 0, 1 << B_TICK, 0));
     let d_in = dma00.len();
     dma00.push(mk(
@@ -336,7 +336,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
     // --- emission through the translated vpux_elf Writer -----------------------------------------
     use crate::elf::*;
     let mut writer = Writer::new();
-    let mut add_data_section =
+    let add_data_section =
         |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
             let sec = writer.add_binary_data_section::<u8>(name, ty);
             writer.section_mut(sec).set_flags(flags);
@@ -484,13 +484,13 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
     let symtab = writer.add_symbol_section(".symtab");
     writer.section_mut(symtab).set_flags(0);
     writer.section_mut(symtab).set_addr_align(8);
-    let mut add_sym = |writer: &mut Writer,
-                       symtab: usize,
-                       name: &str,
-                       type_: u8,
-                       related: Option<usize>,
-                       value: u64,
-                       size: u64|
+    let add_sym = |writer: &mut Writer,
+                   symtab: usize,
+                   name: &str,
+                   type_: u8,
+                   related: Option<usize>,
+                   value: u64,
+                   size: u64|
      -> crate::elf::SymbolRef {
         let r = writer.add_symbol_entry(symtab, name);
         writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
@@ -686,7 +686,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
     );
     writer.symbol_section_set_info(prof_symtab, 2);
 
-    let mut add_rela_section =
+    let add_rela_section =
         |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
             let r = writer.add_relocation_section(name);
             writer.section_mut(r).set_flags(flags);
@@ -695,7 +695,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
             writer.relocation_set_special_symbol_table(r, symtab as u32);
             r
         };
-    let mut add_reloc =
+    let add_reloc =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -703,7 +703,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
             writer.relocation_mut(sec, e).set_addend(addend as i64);
             writer.relocation_mut(sec, e).set_symbol(sym);
         };
-    let mut add_reloc32 =
+    let add_reloc32 =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -855,6 +855,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
     blob
 }
 
+#[allow(dead_code)]
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) / a * a
 }

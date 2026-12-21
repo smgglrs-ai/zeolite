@@ -12,7 +12,7 @@ use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
-use zeolite::vpux::ir::{IrContext, ValueDef};
+use zeolite::vpux::ir::IrContext;
 use zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass;
 use zeolite::vpux::passes::adjust_input_shape::AdjustInputShapePass;
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
@@ -57,12 +57,14 @@ pub fn corpus_dir() -> PathBuf {
     ))
 }
 
+#[allow(dead_code)]
 pub fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     run_chain_opt(name, false)
 }
 
 /// stop_before_fwlm: skip the FindWlmEnqueueBarrierWithPages entry of
 /// the tail pipeline (the zdec18 pre/post-FWLM delta probe).
+#[allow(dead_code)]
 pub fn run_chain_opt(name: &str, stop_before_fwlm: bool) -> (IrContext, IeModule<'static>) {
     run_chain_fenced(name, stop_before_fwlm, false)
 }
@@ -155,7 +157,7 @@ pub fn run_chain_fenced(
         }
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         if fence {
             ctx.recycle_fence();
         }

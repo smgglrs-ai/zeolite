@@ -1069,7 +1069,7 @@ fn bufferize_split(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
     let old_results = ctx.op(op).results.clone();
     let mut new_results: Vec<ValueId> = Vec::with_capacity(result_tys.len());
     let mut sv_offsets = vec![0i64; input_shape.len()];
-    for (i, ty) in result_tys.iter().enumerate() {
+    for (_i, ty) in result_tys.iter().enumerate() {
         let sv_sizes = ty.shape.raw().to_vec();
         // GQA RECONCILE (zdec17): createSubviewOp's SubViewOp::create
         // INFERS the result type (subview.cpp inferReturnTypes →
@@ -2012,7 +2012,7 @@ mod tests {
         let mut ctx = IrContext::default();
         let body = build_func(&mut ctx);
         {
-            let arg = ctx.add_block_arg(body, f16(vec![128, 128, 1, 1], DimsOrder::NHWC));
+            let _arg = ctx.add_block_arg(body, f16(vec![128, 128, 1, 1], DimsOrder::NHWC));
             let mut b = OpBuilder::new(&mut ctx);
             // the bufferized group (what the VPU.GroupSparseTensor
             // bufferization leaves behind): data + map operands

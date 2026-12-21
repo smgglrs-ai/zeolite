@@ -1294,6 +1294,7 @@ fn parse_space_form_op(
 }
 
 /// `[0, 1, 2]` -> [0, 1, 2]
+#[allow(non_snake_case)]
 fn parseInt_list(bracketed: &str) -> Result<Vec<i64>, LitError> {
     let t = bracketed.trim();
     let inner = t
@@ -1527,6 +1528,7 @@ fn dims_order_from_alias(name: &str) -> Option<DimsOrder> {
         .and_then(|(_, code)| DimsOrder::from_code(*code).ok())
 }
 
+#[allow(dead_code)]
 fn parse_elem(s: &str) -> Result<ElemType, LitError> {
     let (e, _q) = parse_elem_full(s, &[])?;
     Ok(e)
@@ -3464,7 +3466,7 @@ pub fn apply_elem_aliases(
         out.push_str(&rest[..pos]);
         // find the matching '>' of the quant type
         let mut depth = 0i32;
-        let bytes = rest.as_bytes();
+        let _bytes = rest.as_bytes();
         let mut end = rest.len();
         for (i, c) in rest[pos..].char_indices() {
             match c {

@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::canonicalizer::{
     create_reassociation_map, infer_affine_reshape_output_layout,
@@ -955,7 +955,7 @@ impl RewritePattern for MoveThroughSoftmax {
         };
         let ar = ar.unwrap();
         let ar_input = rw.ctx.op(ar).operands[0];
-        let dim_mapping = ie::ar_dim_mapping(rw.ctx, ar)?;
+        let _dim_mapping = ie::ar_dim_mapping(rw.ctx, ar)?;
         // SoftMaxOp::create(..., affineReshapeOp.getInput().getType(), ...)
         // — the new SoftMax output type IS the AR input's type
         let out_ty = rw.ctx.value(ar_input).ty.clone();
@@ -1764,6 +1764,7 @@ impl RewritePattern for MoveUpThroughGather {
     fn root_op(&self) -> Option<OpName> {
         Some(OpName::new("IE", "Gather"))
     }
+    #[allow(unused_assignments)]
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         if rw.ctx.op(op).name.to_string() != "IE.Gather" {
             return Ok(false);
@@ -2741,6 +2742,7 @@ impl RewritePattern for CanonicalizerReshapeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::types::{MemoryKind, Shape};
     use crate::vpux::ir::OpBuilder;
 

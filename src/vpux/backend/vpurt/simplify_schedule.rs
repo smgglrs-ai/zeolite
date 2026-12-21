@@ -298,7 +298,7 @@ impl InferenceExecutionSimulator {
     }
 
     /// getQueueTaskMap (:397-401) — the reduce driver's input.
-    pub fn into_queue_task_map(self) -> BTreeMap<TaskQueueType, Vec<TaskConfig>> {
+    fn into_queue_task_map(self) -> BTreeMap<TaskQueueType, Vec<TaskConfig>> {
         self.queue_tasks_map
     }
 }
@@ -532,6 +532,7 @@ fn build_task_ind_map(
     m
 }
 
+#[allow(dead_code)]
 fn task_ind_map_start(m: &std::collections::BTreeMap<usize, (usize, usize)>, t: usize) -> usize {
     m.get(&t).map(|v| v.0).unwrap_or(0)
 }

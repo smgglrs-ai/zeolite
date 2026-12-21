@@ -272,7 +272,7 @@ impl AccessManager for FsAccessManager {
         }
         let buffer = dynamic_get_allocated_buffer(*specs)?;
         use std::os::unix::fs::FileExt;
-        let mut file = self.file.lock().unwrap();
+        let file = self.file.lock().unwrap();
         // the C++ seekg(offset)+read pair, done through positional reads
         let mut done = 0usize;
         let total = specs.size as usize;

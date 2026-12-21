@@ -38,7 +38,6 @@ use crate::vpux::elf_out::metadata_section::{emit_network_metadata, NetworkMetad
 use crate::vpux::elf_out::task_sections::{emit_task_sections, SectionRela};
 use crate::vpux::frontend::ir_ext::IeModule;
 use crate::vpux::ir::{IrContext, OpId};
-use crate::vpux::shave_codegen::shave_params::emit_shave_params;
 
 /// The perf-metrics inputs (the VPUNN honest boundary — pinned per
 /// entry; the cost-model derivation is the performance model's).
@@ -136,7 +135,7 @@ fn emit_blob_inner(
     // .data/.params now come from emit_task_sections (the DISTINCT
     // kernels' merged windows + the per-task params chunks); the old
     // first-task single-kernel form is the one-task special case
-    let (params, entry, shave_text, shave_data, shave_runtime) = if shv_form {
+    let (params, _entry, shave_text, shave_data, shave_runtime) = if shv_form {
         let task = shv_task(ctx).ok_or("no SW.Kernel task (the SHV-form chain)")?;
         let entry = crate::vpux::shave_codegen::shave_resources::kernel_entry_of_task(ctx, task)
             .ok_or("the kernel entry of the SW.Kernel task does not resolve")?;
@@ -736,12 +735,12 @@ fn emit_blob_inner(
     // ---- the relocation sections --------------------------------------
     // one rela section per patched section, sh_link = its symtab,
     // sh_info = the patched section, flags 0x40 (+0x300000 for io)
-    let mut add_relas = |w: &mut Writer,
-                         name: &str,
-                         patched_sec: usize,
-                         symtab_sec: usize,
-                         io_flags: u64,
-                         relas: &[SectionRela]|
+    let add_relas = |w: &mut Writer,
+                     name: &str,
+                     patched_sec: usize,
+                     symtab_sec: usize,
+                     io_flags: u64,
+                     relas: &[SectionRela]|
      -> Result<(), String> {
         let rlt = w.add_relocation_section(name);
         w.section_mut(rlt).set_flags(io_flags);

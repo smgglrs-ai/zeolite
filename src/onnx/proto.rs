@@ -585,7 +585,7 @@ mod tests {
     #[test]
     fn minimal_model_roundtrip() {
         // graph{ name="g", node{ op_type="Conv" } } → ModelProto{ graph }.
-        let mut node = field_str(4, "Conv");
+        let node = field_str(4, "Conv");
         let mut graph = field_str(2, "g");
         graph.extend(field_bytes(1, &node));
         let mut model = field_bytes(7, &graph);
@@ -706,7 +706,7 @@ mod tests {
         shape.extend(field_bytes(1, &dim4));
         let mut tt = field_varint(1, 10);
         tt.extend(field_bytes(2, &shape));
-        let mut ty = field_bytes(1, &tt);
+        let ty = field_bytes(1, &tt);
         let mut vi = field_str(1, "input");
         vi.extend(field_bytes(2, &ty));
         let v = parse_value_info(&vi).unwrap();
@@ -718,7 +718,7 @@ mod tests {
     #[test]
     fn value_info_dynamic_dim() {
         let dim_param = field_str(2, "batch");
-        let mut shape = field_bytes(1, &dim_param);
+        let shape = field_bytes(1, &dim_param);
         let mut tt = field_varint(1, 1);
         tt.extend(field_bytes(2, &shape));
         let ty = field_bytes(1, &tt);

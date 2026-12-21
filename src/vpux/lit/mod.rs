@@ -30,7 +30,6 @@
 pub mod filecheck;
 pub mod mlir;
 
-use crate::vpux::ir::IrContext;
 use crate::vpux::passes::{Pass, PassContext};
 
 /// One test case's outcome.

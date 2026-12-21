@@ -38,10 +38,9 @@
 //! padded content window here — the same class of byte-level
 //! materialization the reorder fold carries (canonicalizer.rs).
 
-use crate::vpux::dialect::ie;
 use crate::vpux::dialect::vpu::is_supported as vpu_is;
 use crate::vpux::ir::rewriter::PatternRewriter;
-use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -605,7 +604,7 @@ fn generate_zero_const(
     filter_ty: &crate::vpux::ir::types::NdType,
     pad_shape: Vec<i64>,
 ) -> ValueId {
-    let rank = pad_shape.len();
+    let _rank = pad_shape.len();
     // inType.changeShape(ShapeRef(padShape)) — the order/elem/mem of
     // the filter type are KEPT (expand_utils.cpp:135; the round-7
     // finding: the rank-canonical NCHW here re-typed the EAC-padded
@@ -1271,6 +1270,7 @@ fn op_is_live(ctx: &IrContext, op: OpId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::types::{MemoryKind, Shape};
     use crate::vpux::ir::{BlockId, OpBuilder};
 

@@ -543,7 +543,7 @@ mod tests {
             Some("conv".into()),
             InsertPos::Before(ret),
         );
-        let other = create_op_at(
+        let _other = create_op_at(
             &mut ctx,
             OpName::new("VPU", "NCE.Convolution"),
             vec![in_val, f_val, w_val],

@@ -18,7 +18,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
@@ -510,6 +510,7 @@ impl Pass for ResolveStridedSlicePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::DimsOrder;
     use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::OpBuilder;
 

@@ -32,7 +32,7 @@
 //!   ArrayAttr (mlir heterogeneous ArrayAttr — the substrate
 //!   `Attribute::Array` form).
 
-use crate::vpux::ir::types::{ElemType, MemoryKind};
+use crate::vpux::ir::types::ElemType;
 use crate::vpux::ir::{Attribute, BlockId, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{PassContext, PassError};
 

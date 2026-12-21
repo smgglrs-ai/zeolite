@@ -417,6 +417,7 @@ fn is_superdense_op(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
 }
 
 /// The C position of an NDType in its logical shape (Dims4D::Act::C = 1).
+#[allow(dead_code)]
 fn channel_count(ty: &NdType) -> i64 {
     ty.shape.raw().get(1).copied().unwrap_or(0)
 }
@@ -1154,7 +1155,7 @@ mod tests {
             );
             let wv = b.ctx().op(w).results[0];
             let wtv = b.ctx().op(wt).results[0];
-            let anchor = *b.ctx().block(body).ops.last().unwrap();
+            let _anchor = *b.ctx().block(body).ops.last().unwrap();
             let conv = create_nce_convolution(
                 b.ctx(),
                 InsertPos::Before(ret),

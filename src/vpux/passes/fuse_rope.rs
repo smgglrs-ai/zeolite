@@ -21,7 +21,7 @@
 //! contiguous halves: strides all 1, so `isInterleavedStridedSlice`
 //! (:62-91) declines and the mode is PAIRWISE, exactly the dump).
 
-use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{ElemType, NdType};
 use crate::vpux::ir::{create_op_at, Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -362,7 +362,7 @@ fn fuse_rope_add_pattern(ctx: &mut IrContext, add: OpId) -> Result<bool, String>
     }
 
     let mut input_cos = ctx.op(mul_op1).operands[1];
-    let mut input_sin = ctx.op(mul_op2).operands[1];
+    let input_sin = ctx.op(mul_op2).operands[1];
     let cos_width = *shape_of(ctx, input_cos).last().unwrap();
     let sin_width = *shape_of(ctx, input_sin).last().unwrap();
 

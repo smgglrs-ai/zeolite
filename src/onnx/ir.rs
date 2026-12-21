@@ -1387,8 +1387,8 @@ mod tests {
         input: &str,
         output: &str,
         w: &str,
-        o: i64,
-        i: i64,
+        _o: i64,
+        _i: i64,
     ) -> crate::onnx::proto::NodeProto {
         crate::onnx::proto::NodeProto {
             name: name.into(),

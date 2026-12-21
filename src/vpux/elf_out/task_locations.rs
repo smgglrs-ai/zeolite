@@ -269,12 +269,12 @@ impl TaskLocations {
     pub fn group_start(
         &self,
         ctx: &IrContext,
-        executor: &str,
+        _executor: &str,
         group_idx: usize,
         kind: TaskListKind,
     ) -> Option<u64> {
         // the group's tasks in FIFO order, resolved through the model
-        let tasks = tasks_of_kind(ctx, kind);
+        let _tasks = tasks_of_kind(ctx, kind);
         let groups = execution_groups(ctx, kind);
         let group = groups.get(group_idx)?;
         let first = *group.first()?;
@@ -313,7 +313,7 @@ impl TaskLocations {
         kind: TaskListKind,
     ) -> Option<u64> {
         let _ = executor;
-        let tasks = tasks_of_kind(ctx, kind);
+        let _tasks = tasks_of_kind(ctx, kind);
         let groups = execution_groups(ctx, kind);
         Some(groups.get(group_idx)?.len() as u64)
     }

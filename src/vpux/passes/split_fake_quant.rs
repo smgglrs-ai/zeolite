@@ -27,7 +27,7 @@
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{
-    DimsOrder, ElemType, MemoryKind, NdType, QuantStorage, QuantizedType, QUANT_FLAG_SIGNED,
+    DimsOrder, ElemType, NdType, QuantStorage, QuantizedType, QUANT_FLAG_SIGNED,
 };
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::convert_const_dynamic_dequantize_to_dequantize::read_const_as_doubles;
@@ -68,7 +68,7 @@ pub(crate) fn unpack_storage_values(bytes: &[u8], elem: ElemType) -> Option<Vec<
                 for shift in [0u8, 4] {
                     let v = (b >> shift) & 0xF;
                     out.push(if signed {
-                        ((((v as i8) << 4) >> 4) as i64)
+                        (((v as i8) << 4) >> 4) as i64
                     } else {
                         v as i64
                     });
@@ -80,7 +80,7 @@ pub(crate) fn unpack_storage_values(bytes: &[u8], elem: ElemType) -> Option<Vec<
                 for shift in [0u8, 2, 4, 6] {
                     let v = (b >> shift) & 0x3;
                     out.push(if signed {
-                        ((((v as i8) << 6) >> 6) as i64)
+                        (((v as i8) << 6) >> 6) as i64
                     } else {
                         v as i64
                     });
@@ -490,7 +490,7 @@ impl RewritePattern for UseConstDequant {
         // bounds must be consts; the without-zero-range + non-scalar
         // decline; both quantized types derivable (ignoreZPCheck —
         // const input)
-        let (Some(in_const), Some(in_low), Some(in_high), Some(out_low), Some(out_high)) = (
+        let (Some(in_const), Some(_in_low), Some(_in_high), Some(_out_low), Some(_out_high)) = (
             const_def(rw.ctx, operands[0]),
             const_def(rw.ctx, operands[1]),
             const_def(rw.ctx, operands[2]),
@@ -667,7 +667,7 @@ impl RewritePattern for UseConstDequant {
                  failed (the out bounds form is outside the translated subset)"
                     .to_string()
             })?;
-            let (scales_q, zps_q, quant_dim) = match &q_elem_type {
+            let (_scales_q, _zps_q, _quant_dim) = match &q_elem_type {
                 QuantizedType::Quantile { .. } => {
                     return Err("SplitFakeQuant: a standalone quantile dst".into())
                 }
@@ -945,6 +945,7 @@ impl Pass for SplitFakeQuantPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::MemoryKind;
     use crate::vpux::ir::{create_op_at, InsertPos};
 
     fn const_f32(

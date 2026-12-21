@@ -61,10 +61,17 @@ fn dump_words(name: &str, ours: &[u8], golden: &[u8], at: usize, ctx_bytes: usiz
 
 /// Word-level dump of every differing section between our emitted blob
 /// and the golden, around the first-divergent payload offsets.
+///
+/// Reads mnist3's emitted artifact — the parallel-suite RACE means it
+/// may run before mnist3 has written it; a missing artifact SKIPS with
+/// a loud note (a dbg harness, not a gate; re-run with
+/// `cargo test --test mnist4_dbg` after mnist3).
 #[test]
 fn mnist4_section_word_dumps() {
-    let ours = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob")
-        .expect("run mnist3_vpu_pipeline_error_ledger first");
+    let Ok(ours) = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob") else {
+        eprintln!("SKIP: /tmp/opencode/mnist-dumps/mnist3-ours.blob absent — run mnist3_vpu_pipeline_error_ledger first");
+        return;
+    };
     let golden = std::fs::read(corpus_dir().join("mnist-12.blob")).unwrap();
     let ea = ElfFile::parse(&ours).unwrap();
     let eb = ElfFile::parse(&golden).unwrap();
@@ -109,8 +116,10 @@ fn mnist4_section_word_dumps() {
 /// the +64 barrier masks).
 #[test]
 fn mnist4_dma_descriptor_decode() {
-    let ours = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob")
-        .expect("run mnist3_vpu_pipeline_error_ledger first");
+    let Ok(ours) = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob") else {
+        eprintln!("SKIP: mnist3-ours.blob absent — run mnist3_vpu_pipeline_error_ledger first");
+        return;
+    };
     let golden = std::fs::read(corpus_dir().join("mnist-12.blob")).unwrap();
     let ea = ElfFile::parse(&ours).unwrap();
     let eb = ElfFile::parse(&golden).unwrap();
@@ -148,8 +157,10 @@ fn mnist4_dma_descriptor_decode() {
 /// in both blobs.
 #[test]
 fn mnist4_dpu_variant_chain_decode() {
-    let ours = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob")
-        .expect("run mnist3_vpu_pipeline_error_ledger first");
+    let Ok(ours) = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob") else {
+        eprintln!("SKIP: mnist3-ours.blob absent — run mnist3_vpu_pipeline_error_ledger first");
+        return;
+    };
     let golden = std::fs::read(corpus_dir().join("mnist-12.blob")).unwrap();
     let ea = ElfFile::parse(&ours).unwrap();
     let eb = ElfFile::parse(&golden).unwrap();
@@ -280,6 +291,7 @@ fn build_stages_pub() -> Vec<Box<dyn zeolite::vpux::passes::Pass>> {
 /// Print the defining-op chain of every NCEClusterTask's input/output
 /// slot-0/slot-20 operands (the nce_operand_addr walk).
 #[test]
+#[allow(unused_assignments)]
 fn mnist4_nce_operand_chains() {
     let dir = corpus_dir().join("corpus");
     let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
@@ -292,7 +304,7 @@ fn mnist4_nce_operand_chains() {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -314,7 +326,6 @@ fn mnist4_nce_operand_chains() {
             .map(|a| a.to_vec())
             .unwrap_or_default();
         let mut op_idx = 0usize;
-        let mut slot = 0usize;
         let operands = ctx.op(t).operands.clone();
         for (i, &sz) in seg.iter().enumerate() {
             if i == 0 || i == 20 {
@@ -351,7 +362,6 @@ fn mnist4_nce_operand_chains() {
                 }
             }
             op_idx += sz as usize;
-            slot += 1;
         }
     }
 }
@@ -442,7 +452,7 @@ fn mnist4_tail_task_order_trace() {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -565,8 +575,10 @@ fn mnist4_tail_task_order_trace() {
 #[test]
 fn mnist4_dump_named_section() {
     let which = std::env::var("MNIST4_SEC").unwrap_or_else(|_| ".strtab".to_string());
-    let ours = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob")
-        .expect("run mnist3_vpu_pipeline_error_ledger first");
+    let Ok(ours) = std::fs::read("/tmp/opencode/mnist-dumps/mnist3-ours.blob") else {
+        eprintln!("SKIP: mnist3-ours.blob absent — run mnist3_vpu_pipeline_error_ledger first");
+        return;
+    };
     let golden = std::fs::read(corpus_dir().join("mnist-12.blob")).unwrap();
     let ea = ElfFile::parse(&ours).unwrap();
     let eb = ElfFile::parse(&golden).unwrap();
@@ -617,7 +629,7 @@ fn mnist4_compile_perf() {
         for mut s in stages.drain(..) {
             s.run(&mut ctx, &pc).unwrap();
         }
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let _ = e.run(&mut ctx, &pc);
         }
         OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

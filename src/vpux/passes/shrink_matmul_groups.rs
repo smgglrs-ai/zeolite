@@ -23,7 +23,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
 
 fn shape_of(ctx: &IrContext, v: ValueId) -> Vec<i64> {
@@ -332,6 +332,7 @@ impl Pass for ShrinkMatmulGroupsPass {
 mod tests {
     use super::*;
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::Attribute;
     use crate::vpux::ir::OpBuilder;
 
     fn f32(shape: Vec<i64>) -> NdType {

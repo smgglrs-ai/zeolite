@@ -27,7 +27,7 @@
 //! unrolled task; pinned by the reference's own tree dumps:
 //! 5619 NCE tasks before, 5675 after).
 
-use crate::vpux::ir::types::{Dim, DimsOrder, NdType, Strides};
+use crate::vpux::ir::types::{Dim, DimsOrder, NdType};
 use crate::vpux::ir::{create_op_at, Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 use std::collections::HashMap;
@@ -523,7 +523,7 @@ impl Pass for BatchMatMulToMatMulPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape, Strides};
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
 
     fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
         NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::CMX_NN)

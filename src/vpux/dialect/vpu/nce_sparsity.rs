@@ -284,7 +284,7 @@ pub fn get_mult_shift(
 pub fn get_bias_words(
     in_elem: &ElemType,
     in_quant: Option<&QuantizedType>,
-    out_elem: &ElemType,
+    _out_elem: &ElemType,
     out_quant: Option<&QuantizedType>,
     weights_ty: Option<&NdType>,
     bias: Option<&[f64]>,
@@ -791,7 +791,7 @@ pub fn align_depth_wise_weights_tensor(
     }
     let padding = alignment - remainder;
     let flat_weight_channels_count = filters_per_in_chan * ky * kx;
-    let flat_shape = vec![oc, flat_weight_channels_count, 1, 1];
+    let _flat_shape = vec![oc, flat_weight_channels_count, 1, 1];
     let aligned_shape = vec![oc, flat_weight_channels_count + padding, 1, 1];
 
     let def = ctx.defining_op(orig_filter);

@@ -396,7 +396,7 @@ fn apply_c_tiling(
 /// form (VPU.ApplyTiling, tiling_general_algorithm.cpp:15-34 — the
 /// attr is REMOVED from the original before the clones are built, so
 /// no tile carries it and the pattern cannot re-fire).
-pub fn apply_tiling(
+fn apply_tiling(
     ctx: &mut IrContext,
     op: OpId,
     dim: usize,

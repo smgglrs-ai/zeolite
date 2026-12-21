@@ -195,6 +195,7 @@ impl ScheduledOpTraits {
     pub fn same_interval_access(a: &ScheduledOpOneResource, b: &ScheduledOpOneResource) -> bool {
         !a.can_overlap(b)
     }
+    #[allow(dead_code)]
     fn set_interval(i: &mut ScheduledOpOneResource, beg: usize, end: usize) {
         i.address_start = beg;
         i.address_end = end;
@@ -247,6 +248,7 @@ impl IntervalUsers {
 
 /// Partial order on ScheduledOpOneResource (feasible_scheduler_utils.hpp
 /// :59-64 operator<) — the set-element order.
+#[allow(dead_code)]
 fn op_res_less(a: &ScheduledOpOneResource, b: &ScheduledOpOneResource) -> std::cmp::Ordering {
     if a.address_start == b.address_start && a.address_end == b.address_end {
         a.op.cmp(&b.op)

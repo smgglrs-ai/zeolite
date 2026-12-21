@@ -6,7 +6,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use crate::l0::context::Context;
 use crate::l0::device::Device;
@@ -17,8 +16,6 @@ use crate::log_e;
 use crate::log_m;
 use crate::vpu::buffer_object::BoType;
 use crate::vpu::command::get_fw_data_cache_align;
-use crate::vpu::command::query_command::VpuQueryCommand;
-use crate::vpu::device::CounterInfo;
 use crate::vpu::log::{LOGM_DEVICE, LOGM_METRIC};
 
 // ---------------------------------------------------------------------------

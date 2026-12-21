@@ -34,6 +34,7 @@ pub fn is_buf_alloc_op(ctx: &IrContext, op: OpId) -> bool {
 #[derive(Clone)]
 pub struct MemLiveRangeInfo {
     /// _memKind — the optional target-memory filter.
+    #[allow(dead_code)]
     mem_kind: Option<MemoryKind>,
     /// _opBuffersMap: user-ancestor op -> the buffers it uses.
     op_buffers_map: HashMap<OpId, OrderedSet<ValueId>>,
@@ -76,7 +77,7 @@ pub fn get_inputs_sanitized(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
     match ctx.op(layer).name.op.as_str() {
         // the DMA task ops: [input, (dynamic_seq_len), output_buff] —
         // inputs are the leading operand(s), output is the LAST
-        op if is_dma_task(ctx, layer) => {
+        _op if is_dma_task(ctx, layer) => {
             let n = operands.len();
             operands[..n - 1].to_vec()
         }
@@ -145,7 +146,7 @@ fn nce_segment_offsets(ctx: &IrContext, layer: OpId) -> Vec<usize> {
 pub fn get_layer_outputs(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
     let operands = ctx.op(layer).operands.clone();
     match ctx.op(layer).name.op.as_str() {
-        op if is_dma_task(ctx, layer) => {
+        _op if is_dma_task(ctx, layer) => {
             vec![*operands.last().expect("DMA with no output operand")]
         }
         "SW.Kernel" => {
@@ -182,7 +183,6 @@ fn is_dma_task(ctx: &IrContext, op: OpId) -> bool {
             | "SyncDMA"
             | "PerAxisTileDMA"
             | "ReadOnlyDMA"
-            | "PerAxisTileDMA"
     )
 }
 

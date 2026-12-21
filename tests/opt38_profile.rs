@@ -23,7 +23,6 @@ use zeolite::vpux::elf_out::blob::{emit_blob, PerfInput};
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
-use zeolite::vpux::ir::IrContext;
 use zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass;
 use zeolite::vpux::passes::adjust_input_shape::AdjustInputShapePass;
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
@@ -84,7 +83,7 @@ fn opt38_complete_pass_profile() {
     for run in 0..2 {
         let t_total = std::time::Instant::now();
         let mut t = std::time::Instant::now();
-        let mut mark = |out: &mut String, t: &mut std::time::Instant, name: &str| {
+        let mark = |out: &mut String, t: &mut std::time::Instant, name: &str| {
             let el = t.elapsed().as_secs_f64();
             out.push_str(&format!("  {name}: {el:.4}\n"));
             *t = std::time::Instant::now();
@@ -166,7 +165,7 @@ fn opt38_complete_pass_profile() {
             s.run(&mut ctx, &pc).unwrap();
             mark(&mut out, &mut t, &name);
         }
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let name = format!("hw {}", e.name());
             let _ = e.run(&mut ctx, &pc);
             mark(&mut out, &mut t, &name);

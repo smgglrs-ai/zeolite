@@ -10,15 +10,15 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::{Arc, Mutex};
 
 use crate::elf_parser::{
-    BlobContainer, DriverBufferManager, ElfParser, ElfParserError, GraphArgumentProperties,
-    HostParsedInferenceFactory, ZeGraphArgumentMetadata, ZeGraphArgumentType,
+    BlobContainer, ElfParser, ElfParserError, GraphArgumentProperties, HostParsedInferenceFactory,
+    ZeGraphArgumentMetadata, ZeGraphArgumentType,
 };
 use crate::l0::cmdlist::CommandList;
 use crate::l0::compiler::{self, CompilerHwInfo};
 use crate::l0::context::Context;
 use crate::l0::device::Device;
 use crate::l0::disk_cache::DiskCache;
-use crate::l0::driver::{get_instance, Driver};
+use crate::l0::driver::get_instance;
 use crate::l0::handles::*;
 use crate::l0::types::*;
 use crate::log_e;
@@ -1634,6 +1634,7 @@ impl Graph {
     }
 
     /// graph.cpp:905-954 getSupportedOptions (compiler-info variant).
+    #[allow(unused_assignments)]
     pub unsafe fn get_supported_options(
         h_device: ze_device_handle_t,
         type_: u32,

@@ -30,7 +30,7 @@
 
 use crate::vpux::dialect::ie::{take_op_loc, MULTIPLY, RESHAPE, TRANSPOSE};
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{ElemType, NdType, Shape};
+use crate::vpux::ir::types::{ElemType, Shape};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers::apply_patterns_greedily;
 use crate::vpux::passes::ie::func_bodies;

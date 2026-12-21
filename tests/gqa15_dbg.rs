@@ -38,7 +38,7 @@ fn vf_entry_ctx(entry: &str) -> zeolite::vpux::ir::IrContext {
         .run(&mut ctx, &pc)
         .unwrap();
     let mut hit_unroll = false;
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
         if e.name() == "VPU.UnrollUnusedVerticalFusionRegion" {
             hit_unroll = true;
@@ -141,7 +141,7 @@ fn wrap_ctx() -> zeolite::vpux::ir::IrContext {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass

@@ -352,6 +352,7 @@ fn the_m4_barrier_config_matches_the_golden_table() {
     assert_eq!((wi, enq), (2, 1));
 }
 
+#[allow(dead_code)]
 fn task_segments(
     ctx: &IrContext,
     task: OpId,

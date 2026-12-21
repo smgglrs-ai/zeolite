@@ -47,7 +47,7 @@ fn expected_status(key: &str) -> Status {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Status {
+pub enum Status {
     Pass,
     Finding(&'static str),
     Unrecorded,

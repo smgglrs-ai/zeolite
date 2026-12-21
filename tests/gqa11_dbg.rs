@@ -8,9 +8,7 @@
 use std::path::PathBuf;
 
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
-use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
-use zeolite::vpux::passes::Pass;
 
 mod gqa_stages {
     include!("gqa_stage_list.rs");

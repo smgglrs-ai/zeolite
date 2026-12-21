@@ -13,7 +13,6 @@ use zeolite::vpux::backend::lower_vpu2_vpuip::{
 };
 use zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx;
 use zeolite::vpux::backend::npu40xx::tail::classify_member;
-use zeolite::vpux::backend::npu40xx::FireClass;
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
@@ -311,7 +310,7 @@ fn gqa4_dbg_compile_perf() {
             s.run(&mut ctx, &pc).unwrap();
         }
         ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let _ = e.run(&mut ctx, &pc);
         }
         OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

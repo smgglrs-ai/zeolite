@@ -19,7 +19,6 @@ use crate::vpu::buffer_object::{BoType, VpuBufferObject};
 use crate::vpu::command::barrier_command::VpuBarrierCommand;
 use crate::vpu::command::command::Command;
 use crate::vpu::command::copy_command::VpuCopyCommand;
-use crate::vpu::command::event_command::VpuEventCommand;
 use crate::vpu::command::fill_command::VpuFillCommand;
 use crate::vpu::command::job::VpuJob;
 use crate::vpu::command::ts_command::VpuTimestampCommand;
@@ -562,6 +561,7 @@ impl CommandList {
     }
 
     /// cmdlist.cpp:281-343 appendMemoryFillCmd.
+    #[allow(unused_assignments)]
     fn append_memory_fill_cmd(
         &self,
         ptr: *mut c_void,
@@ -1332,7 +1332,7 @@ impl CommandList {
                         return None;
                     }
                     let arg_index = desc.argIndex;
-                    let command = inferences[command_id as usize];
+                    let _command = inferences[command_id as usize];
 
                     let update = updates_map.entry(arg_index).or_default();
                     if update.ptr.is_some() {

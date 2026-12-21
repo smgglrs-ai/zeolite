@@ -1026,6 +1026,7 @@ enum GateKind {
     /// common.cpp:145-161): the operand is an AffineReshape whose input
     /// is a single-use Transpose — the shared first gate of every
     /// check*Inputs form of MoveTransposeAffineReshapeThroughAdd.
+    #[allow(dead_code)]
     AffineReshapeOfTranspose,
 }
 

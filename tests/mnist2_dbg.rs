@@ -218,6 +218,7 @@ fn dump_op(ctx: &IrContext, op: OpId, depth: usize, out: &mut String) {
 
 #[test]
 fn mnist2_dbg_dump_our_forms() {
+    std::fs::create_dir_all("/tmp/opencode/mnist-dumps").unwrap();
     let dir = corpus_dir().join("corpus");
     let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
     let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
@@ -229,7 +230,7 @@ fn mnist2_dbg_dump_our_forms() {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     std::fs::write(

@@ -175,7 +175,7 @@ impl GoldenCompiler {
         let get_blob: PfnVclExecutableGetSerializableBlob =
             unsafe { sym_or_err(self.handle, "vclExecutableGetSerializableBlob")? };
 
-        let mut edesc = vcl_executable_desc_t {
+        let edesc = vcl_executable_desc_t {
             model_ir_data: ir.as_ptr(),
             model_ir_size: ir.len() as u64,
             options: c_options.as_ptr(),
@@ -221,7 +221,7 @@ impl Drop for GoldenCompiler {
             if p.is_null() {
                 None
             } else {
-                Some(unsafe { std::mem::transmute_copy::<*mut c_void, PfnVclCompilerDestroy>(&p) })
+                Some(std::mem::transmute_copy::<*mut c_void, PfnVclCompilerDestroy>(&p))
             }
         };
         if let Some(destroy) = destroy {

@@ -51,7 +51,7 @@ pub fn get_instance() -> &'static std::sync::Mutex<Driver> {
     // driver.cpp:32-33 — the C++ constructs the singleton (and runs
     // initializeLogging, driver.hpp:40) on first static initialization.
     DRIVER.get_or_init(|| {
-        let mut d = Driver {
+        let d = Driver {
             env_variables: L0EnvVariables {
                 affinity_mask: String::new(),
                 metrics: false,

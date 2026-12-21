@@ -780,7 +780,7 @@ fn is_maintain_pattern(ctx: &IrContext, reorder: OpId) -> bool {
     let out_order = ctx.value(ctx.op(reorder).results[0]).ty.order;
     let mem_perm = ie::get_permutation_from_orders(&in_order, &out_order);
     let concat_axis_mem_dim = dim_order.dim_pos(concat_axis).unwrap() as i64;
-    let mut mem_perm_vec: Vec<i64> = mem_perm
+    let mem_perm_vec: Vec<i64> = mem_perm
         .into_iter()
         .filter(|&p| p != concat_axis_mem_dim)
         .collect();
@@ -2301,7 +2301,7 @@ fn does_reorder_with_group_conv_pattern_match(ctx: &IrContext, conv: OpId) -> bo
         return false;
     }
     let input = ctx.op(conv).operands[0];
-    let Some(in_reorder) = reorder_def(ctx, input) else {
+    let Some(_in_reorder) = reorder_def(ctx, input) else {
         return false;
     };
     if !single_use(ctx, input) {
@@ -3280,6 +3280,7 @@ mod tests {
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
     use crate::vpux::ir::OpBuilder;
 
+    #[allow(dead_code)]
     fn f16(shape: Vec<i64>) -> NdType {
         let rank = shape.len();
         NdType::new(

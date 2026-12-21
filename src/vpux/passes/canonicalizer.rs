@@ -2499,7 +2499,7 @@ pub(crate) fn infer_elem_type_affine_reshape(
     mapping: &[Vec<i64>],
     out_shape: &[i64],
 ) -> Option<crate::vpux::ir::types::QuantizedType> {
-    use crate::vpux::ir::types::{QuantStorage, QuantizedType};
+    use crate::vpux::ir::types::QuantizedType;
     let q = in_ty.quant.as_deref()?;
     let QuantizedType::UniformPerAxis {
         flags,
@@ -3183,7 +3183,7 @@ pub fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<V
             || (in_shape[in_idx] == out_shape[out_idx] && next_dim_is_one(in_shape, in_idx));
         // the MinDimension: which index advances + its shape + the large
         // dim quotient
-        let (mut in_side, shape, mut large) = if is_input_smaller {
+        let (in_side, shape, mut large) = if is_input_smaller {
             (true, in_shape.to_vec(), out_shape[out_idx])
         } else {
             (false, out_shape.to_vec(), in_shape[in_idx])
@@ -3801,7 +3801,7 @@ fn transpose_content_bytes(
     if elem_bytes == 0 || bytes.len() % elem_bytes != 0 {
         return None;
     }
-    let in_shape = in_ty.shape.raw();
+    let _in_shape = in_ty.shape.raw();
     let out_shape = out_ty.shape.raw();
     // element strides per MEMORY position, for one order+shape pair
     let mem_strides = |order: &DimsOrder, shape: &crate::vpux::ir::types::Shape| -> Vec<i64> {
@@ -6005,7 +6005,7 @@ impl RewritePattern for FuseConcat {
         if rw.ctx.get_attr(op, "per_axis").is_some() {
             return Ok(false);
         }
-        let out_shape = rw
+        let _out_shape = rw
             .ctx
             .value(rw.ctx.op(op).results[0])
             .ty
@@ -6190,7 +6190,7 @@ impl RewritePattern for VpuFuseConcat {
         if rw.ctx.get_attr(op, "per_axis").is_some() {
             return Ok(false);
         }
-        let out_shape = rw
+        let _out_shape = rw
             .ctx
             .value(rw.ctx.op(op).results[0])
             .ty
@@ -6300,7 +6300,7 @@ impl RewritePattern for VpuFuseConcatsWithDifferentAxes {
         // static_offsets VPU.Concat whose consumers are ALL
         // Concat/Slice (the E#75133 guard — fusing a multi-consumer
         // concat breaks scheduling)
-        let has_concat_producer = |ctx: &IrContext, v: ValueId| -> bool {
+        let has_concat_producer = |_ctx: &IrContext, v: ValueId| -> bool {
             let Some(prod) = rw.ctx.defining_op(v) else {
                 return false;
             };
@@ -6522,7 +6522,7 @@ impl RewritePattern for FuseSliceConcat {
         let mut new_inputs: Vec<ValueId> = Vec::new();
         let mut group: Vec<OpId> = Vec::new();
         let mut parent: Option<ValueId> = None;
-        let mut handle_last = |new_inputs: &mut Vec<ValueId>, group: &mut Vec<OpId>| {
+        let handle_last = |new_inputs: &mut Vec<ValueId>, group: &mut Vec<OpId>| {
             if group.is_empty() {
                 return;
             }
@@ -6929,7 +6929,7 @@ pub(crate) fn folder_insert_known_constants(
     if debug_cse && !dbg_seen.is_empty() {
         let mut rows: Vec<String> = dbg_seen
             .iter()
-            .map(|((k, s, e), c)| format!("shape={:?} fnv={:x} x{}", s, k, c))
+            .map(|((k, s, _e), c)| format!("shape={:?} fnv={:x} x{}", s, k, c))
             .collect();
         rows.sort();
         eprintln!("cse-tables: {}", rows.join(" | "));

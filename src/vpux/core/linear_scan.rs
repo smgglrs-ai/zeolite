@@ -299,6 +299,7 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
     }
 
     /// linear_scan.hpp:562-601 allocDynamicRange.
+    #[allow(unused_assignments)]
     fn alloc_dynamic_range(
         &mut self,
         new_range: &L,
@@ -582,7 +583,7 @@ impl ScanHandler<ValueId> for LinearScanHandler {
         LinearScanHandler::is_alive(self, *r)
     }
 
-    fn is_fixed_alloc(&self, r: &ValueId) -> bool {
+    fn is_fixed_alloc(&self, _r: &ValueId) -> bool {
         false // filled by the ctx-aware wrapper below; see ScanHandlerCtx
     }
 
@@ -748,7 +749,7 @@ mod tests {
         for &v in &bufs2 {
             h2.register_size(v, &ctx2);
         }
-        let mut scan2: LinearScan<ValueId, LinearScanHandler> = LinearScan::new(512, h2);
+        let scan2: LinearScan<ValueId, LinearScanHandler> = LinearScan::new(512, h2);
         assert!(!scan2.can_alloc(&bufs2, Direction::Up));
         let _ = &mut ctx2;
     }

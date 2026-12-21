@@ -19,7 +19,7 @@ use crate::vpux::dialect::ie;
 use crate::vpux::dialect::ie::{apply_perm, order_attr_str, take_op_loc};
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{Dim, DimsOrder, NdType, Shape};
-use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName};
 use crate::vpux::passes::drivers::apply_patterns_greedily;
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};

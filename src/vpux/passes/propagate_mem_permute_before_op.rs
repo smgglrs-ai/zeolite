@@ -55,8 +55,8 @@ use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{Dim, DimsOrder, NdType};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::canonicalizer::{
-    infer_affine_reshape_output_layout, is_trivial_permute, FuseMemPermuteAndPermuteQuantize,
-    FuseMemPermutes, FusePermCastAndMemPerm, MemPermuteConvertToPermuteCast,
+    FuseMemPermuteAndPermuteQuantize, FuseMemPermutes, FusePermCastAndMemPerm,
+    MemPermuteConvertToPermuteCast,
 };
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;

@@ -122,6 +122,7 @@ fn all_options() -> Vec<&'static str> {
 
 /// vcl_compiler.hpp — VPUXCompilerL0.
 pub struct VpuCompilerL0 {
+    #[allow(dead_code)]
     pub(crate) compiler_desc: vcl_compiler_desc_t,
     pub(crate) device_desc: vcl_device_desc_t,
     pub(crate) is_device_desc_empty: bool,

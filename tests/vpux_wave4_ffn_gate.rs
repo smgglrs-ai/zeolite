@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use zeolite::vpux::core::barrier_info::{BarrierInfo, BarrierInfoMaps, TaskSet};
+use zeolite::vpux::core::barrier_info::{BarrierInfo, BarrierInfoMaps};
 use zeolite::vpux::core::execution_group_analysis::{ExecutorKind, TaskQueueType};
 use zeolite::vpux::core::feasible_memory_scheduler::{
     DepsGraph, FeasibleMemoryScheduler, SchedulerOpModel,
@@ -55,6 +55,7 @@ enum OpKind {
 
 struct Op {
     kind: OpKind,
+    #[allow(dead_code)]
     chunk: usize,
 }
 
@@ -84,7 +85,7 @@ struct FfnModel {
 
 fn build_ops() -> (FfnModel, DepsGraph, Vec<(usize, usize)>) {
     let mut ops = vec![];
-    let mut idx = |kind: OpKind, chunk: usize, ops: &mut Vec<Op>| -> usize {
+    let idx = |kind: OpKind, chunk: usize, ops: &mut Vec<Op>| -> usize {
         ops.push(Op { kind, chunk });
         ops.len() - 1
     };
@@ -467,11 +468,11 @@ fn simulate_ring(
     // counts distinct consumer tasks)
     let mut consumers_left: Vec<i64> = barriers
         .iter()
-        .map(|&(_, c)| (vec![c].len() as i64))
+        .map(|&(_, c)| vec![c].len() as i64)
         .collect();
     let mut producers_left: Vec<i64> = barriers
         .iter()
-        .map(|&(p, _)| (vec![p].len() as i64))
+        .map(|&(p, _)| vec![p].len() as i64)
         .collect();
     // per-op wait/update barrier lists
     let mut wait: Vec<Vec<usize>> = vec![vec![]; num_ops];
@@ -551,7 +552,7 @@ fn simulate_ring(
 #[test]
 fn ffn_region_scheduler_geometry() {
     let (model, deps, edges) = build_ops();
-    let num_ops = model.ops.len();
+    let _num_ops = model.ops.len();
 
     // --- (a) the list scheduler on the FFN region ---
     let deps_copy = DepsGraph {
@@ -685,8 +686,8 @@ fn ffn_region_scheduler_geometry() {
         // recompute the occupancy at the moment the first real returns
         let mut ring: VecDeque<usize> = (0..NUM_BARRIERS_HW).collect();
         let mut mapped2 = vec![false; raw_virtual];
-        let mut producers_left: Vec<i64> = barriers.iter().map(|&(p, _)| 1).collect();
-        let mut consumers_left: Vec<i64> = barriers.iter().map(|&(_, c)| 1).collect();
+        let mut producers_left: Vec<i64> = barriers.iter().map(|&(_p, _)| 1).collect();
+        let mut consumers_left: Vec<i64> = barriers.iter().map(|&(_, _c)| 1).collect();
         let mut wait: Vec<Vec<usize>> = vec![vec![]; num_ops];
         let mut update: Vec<Vec<usize>> = vec![vec![]; num_ops];
         for (vid, &(p, c)) in barriers.iter().enumerate() {
@@ -786,7 +787,7 @@ fn ffn_region_scheduler_geometry() {
 #[test]
 fn ffn_span_grows_with_chunks() {
     for chunks in [88usize, 104, 120] {
-        let mut build = || -> Vec<(usize, usize)> {
+        let build = || -> Vec<(usize, usize)> {
             // per-chunk 4 ops + out
             let mut edges = vec![];
             for i in 0..chunks {
