@@ -59,8 +59,9 @@ members appear only as ABSENT below).
 ## 4. THE VERDICT — every supply pass classified (533 unique)
 
 > **STAGE54 REFRESH (2026-12-21):** the committed census files are the
-> current machine state — supply-matched translated **143 (26.8%)**,
-> translated-emitter 10, proven no-ops 61, **gap 165 (loud)**,
+> current machine state — supply-matched translated **146 (27.4%)**
+> (round 1: the AdjustForVU pad family; round 2: the resize family),
+> translated-emitter 10, proven no-ops 61, **gap 162 (loud)**,
 > ABSENT **150** (the silently-absent class; 53 of those gated-dead →
 > 97 unconditionally reachable). The stage38 numbers below are the
 > point-in-time original (the doc's audit trail; the tables in §4.5-4.7

@@ -119,8 +119,8 @@ OpenVINO IR / ONNX
    against Intel's UMD — every call, struct and payload)
 ```
 
-- **Compiler:** 143 of the reference's 533 supply passes translated
-  (26.8%; 40.9% covered in some form incl. no-op proofs — the ones real
+- **Compiler:** 146 of the reference's 533 supply passes translated
+  (27.4%; 41.5% covered in some form incl. no-op proofs — the ones real
   models demand; the rest are loud, census-classified gaps), 972 dialect
   ops, all 42 serializer forms covered.
 - **Verification-first:** every claim above is a gate in the test suite —
@@ -177,7 +177,7 @@ Where each workstream stands:
 | Driver, Level Zero, loader — translated & hardware-proven (l0diff) | **DONE** — closed seams: NPU firmware; SHAVE kernel sources (prebuilt binaries are Apache-2.0) |
 | Qwen2.5-1.5B byte-identity | **DONE** — [a landed CI gate](tests/vpux_qwen_full_blob_gate.rs) |
 | DeepSeek-R1-1.5B byte-identity | **HALTED** (regulatory, 2026-12-08) — 21 differing sections remained at the stop; the state + ranked ladder preserved in [STOPNOTE.md](STOPNOTE.md) on the stage52-ds51 branch; the ds_* gates left dormant (`--ignored`, not run). The byte-equivalence method carried over to the compliant Qwen target (closed) |
-| Pass coverage | 143 of the pipeline's 533 supply passes translated (26.8%; 40.9% covered in some form incl. no-op proofs) — the pad family (AdjustForVU) lit-arbitrated; the machine-derived audit: [docs/vpux-coverage-census.md](docs/vpux-coverage-census.md) |
+| Pass coverage | 146 of the pipeline's 533 supply passes translated (27.4%; 41.5% covered in some form incl. no-op proofs) — the pad + resize families (AdjustForVU) lit-arbitrated; the machine-derived audit: [docs/vpux-coverage-census.md](docs/vpux-coverage-census.md) |
 | Lit-test portability | 51.6% parse-ok on the 13,950-case lit corpus — the climb: [docs/vpux-lit-round6-report.md](docs/vpux-lit-round6-report.md) |
 
 The live, ranked next-steps ladder is the `NEXT:` entries at the tail

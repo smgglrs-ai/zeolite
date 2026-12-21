@@ -39,7 +39,7 @@ IE.broadcast-input-for-add	translated	False	IE::buildConvertToEfficientOpsPipeli
 IE.chunk-gated-delta-rule-loop	gap	False	IE::buildInitialTransformationsPipeline	dialect/IE/transforms/pipelines.cpp	170
 IE.consolidate-nf4-weights-pattern	gap	False	IE::arch37xx::buildInitialLowPrecisionTransformationsPipeline	NPU37XX/dialect/IE/transforms/pipelines.cpp	27
 IE.convert-batched-layer-to-1n	translated	False	IE::buildBatchTransformationPipeline	dialect/IE/transforms/pipelines.cpp	67
-IE.convert-bilinear-to-strided-concat-and-conv	gap	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	385
+IE.convert-bilinear-to-strided-concat-and-conv	translated	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	385
 IE.convert-branches-concat-to-conv	translated	False	IE::buildBatchTransformationPipeline	dialect/IE/transforms/pipelines.cpp	73
 IE.convert-broadcast-to-tile	translated	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	386
 IE.convert-const-dynamic-dequantize-to-dequantize	ABSENT	False	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	48
@@ -65,7 +65,7 @@ IE.convert-mem-permute-to-op	translated	False	IE::buildMemPermuteProcessingPipel
 IE.convert-min-max-to-clamp	gap	False	IE::arch37xx::buildInitialLowPrecisionTransformationsPipeline	NPU37XX/dialect/IE/transforms/pipelines.cpp	30
 IE.convert-mvn6-to-mvn1	gap	False	IE::buildInitialTransformationsPipeline	dialect/IE/transforms/pipelines.cpp	189
 IE.convert-nce-ops-to-4d	translated	False	IE::buildAdjustShapePipeline	dialect/IE/transforms/pipelines.cpp	202
-IE.convert-nearest-to-broadcast-or-strided-concat	gap	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	384
+IE.convert-nearest-to-broadcast-or-strided-concat	translated	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	384
 IE.convert-negative-pad-to-slice	translated	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	395
 IE.convert-non-constant-pad-to-slice-and-concat	translated	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	396
 IE.convert-pad-to-concat	translated	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	402
@@ -95,7 +95,7 @@ IE.convert-to-quantized-ops	gap	False	IE::arch40xx::buildLowPrecisionPipeline	NP
 IE.convert-to-scale-shift	translated	False	IE::buildConvertToEfficientOpsPipeline	dialect/IE/transforms/pipelines.cpp	495
 IE.convert-to-spatial-op	gap	False	IE::buildConvertToEfficientOpsPipeline	dialect/IE/transforms/pipelines.cpp	481
 IE.convert-transposed-conv-to-conv	gap	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	388
-IE.convert-upsampling-to-strided-concat	gap	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	394
+IE.convert-upsampling-to-strided-concat	translated	False	IE::buildAdjustForVPUPipeline	dialect/IE/transforms/pipelines.cpp	394
 IE.convert-variadic-split-to-strided-slice	translated	False	IE::buildPostImportPipeline	dialect/IE/transforms/pipelines.cpp	353
 IE.convert-weights-to-i4	ABSENT	True	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	79
 IE.convert-weights-to-i8	translated	True	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	68
