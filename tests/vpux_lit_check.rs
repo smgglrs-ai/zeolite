@@ -332,6 +332,20 @@ include!("lit/convert_to_scale_shift_table.rs");
 include!("lit/propagate_affine_reshape_table.rs");
 include!("lit/propagate_affine_reshape_transpose_table.rs");
 include!("lit/fuse_rms_norm_table.rs");
+include!("lit/convert_paddings_to_floor_mode_table.rs");
+
+#[test]
+fn convert_paddings_to_floor_mode_family() {
+    // the reference RUN line: --convert-paddings-to-floor-mode
+    family_gate_min(
+        "convert-paddings-to-floor-mode",
+        CONVERT_PADDINGS_TO_FLOOR_MODE_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_paddings_to_floor_mode::ConvertPaddingsToFloorModePass,
+        ],
+        6,
+    );
+}
 
 #[test]
 fn convert_to_scale_shift_family() {

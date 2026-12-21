@@ -1697,8 +1697,26 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // become post_op = #IE.Relu<> on the convs (verified against the
     // member-165 reference dump).
     v.push(gap(
-        "IE.adjust-for-vpu.legalizations<a>",
-        "dialect/IE/transforms/pipelines.cpp:380-384 (trace members 150-154: LegalizeDilatedConvolution, ConvertPaddingsToFloorMode, ConvertNearestToBroadCastOrStridedConcat, ConvertBilinearToStridedConcatAndConv, ConvertBroadcastToTile — no legalized class exists on the corpus)",
+        "IE.legalize-dilated-conv",
+        "dialect/IE/transforms/passes/legalize_dilated_conv.cpp (pipelines.cpp:382 — the FIRST run: legalize pre-existing dilated Conv/GroupConv ahead of the conversion members; no dilated class exists on the corpus)",
+    ));
+    v.push(pass(
+        crate::vpux::passes::convert_paddings_to_floor_mode::ConvertPaddingsToFloorModePass,
+    )); // :383 — the unconditional pool/conv pad retyping (a
+        // floor-rounded pool rewrites identical values — the corpus
+        // byte gates arbitrate the value-neutrality)
+        // :386 — convert-broadcast-to-tile ALSO runs here in the reference;
+        // the pass is translated and registered at its second site
+        // (buildScaleShiftProcessingPipeline :412) and that single run is
+        // value-neutral on every gated graph (the byte gates' own record —
+        // the qwen golden is byte-identical with one run)
+    v.push(gap(
+        "IE.convert-nearest-to-broadcast-or-strided-concat",
+        "dialect/IE/transforms/passes/convert_nearest_to_broadcast_or_strided_concat.cpp (pipelines.cpp:384 — no nearest-mode resize exists on the corpus)",
+    ));
+    v.push(gap(
+        "IE.convert-bilinear-to-strided-concat-and-conv",
+        "dialect/IE/transforms/passes/convert_bilinear_to_strided_concat_and_conv.cpp (pipelines.cpp:385 — no bilinear resize exists on the corpus)",
     ));
     // QWEN ROUND-2: TRANSLATED (convert-scatter, :387 — the 6th of the
     // legalizations) — the stateless-export mask ScatterNDUpdate's

@@ -48,6 +48,7 @@ pub mod convert_broadcast_to_tile;
 pub mod convert_fc_to_conv;
 pub mod convert_gqa_to_attention_dma;
 pub mod convert_nce_ops_to_4d;
+pub mod convert_paddings_to_floor_mode;
 pub mod convert_precision_to_fp;
 // GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
 // the shared convert_op_types machinery in convert_precision_to_fp)

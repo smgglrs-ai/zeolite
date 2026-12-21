@@ -24,9 +24,11 @@
 //! RECORDED UNSUPPORTED FORMS (parse_form returns them by name — the
 //! test is recorded, never weakened):
 //!   - `!quant.uniform<...>` element types and `!alias` elem types
-//!   - ops with regions (scf/loop), multiple results (`%a, %b =`)
+//!   - ops with regions (scf/loop)
 //!   - attr values with nested dicts / string attrs with commas
 //!   - non-tensor types (memref, !vpux.*)
+//!   (multi-result ops `%a, %b = Op(..)` parse on the generic path —
+//!   the MaxPool8 form)
 //!
 //! The printer mirrors the vpux pretty printers' output form: SSA ids
 //! renumbered in walk order (MLIR printer semantics), attrs sorted
@@ -603,25 +605,41 @@ fn parse_stmt(
         b.create(OpName::new("func", "return"), vals, vec![], body);
         return Ok(());
     }
-    // %res = ...
-    let (results, rest) = if let Some(r) = stmt.strip_prefix('%') {
+    // %res = ... | %a, %b = ... — the multi-result op form (mlir's
+    // MaxPool8 prints `%out, %out_index = IE.MaxPool8(..)`)
+    let (all_results, rest) = if let Some(r) = stmt.strip_prefix('%') {
         let (name, r) = r
             .split_once('=')
             .ok_or_else(|| LitError::Malformed(format!("stmt: {stmt}")))?;
-        let names: Vec<&str> = name.split(',').map(|s| s.trim()).collect();
-        if names.len() != 1 {
-            return Err(LitError::Unsupported(format!(
-                "multiple results: {}",
-                names.len()
+        let names: Vec<String> = name
+            .split(',')
+            .map(|s| s.trim().trim_start_matches('%').to_string())
+            .collect();
+        (names, r.trim_start())
+    } else {
+        (Vec::new(), stmt)
+    };
+    let results = all_results.first().cloned();
+    // the custom assemblies below are single-result by construction
+    // (const.Declare / IE.Slice / IE.ShapeCast / the space forms) — a
+    // multi-name result list only rides the generic op form
+    let multi_result = all_results.len() > 1;
+    if multi_result {
+        let op_tok = rest
+            .split(|c: char| c == '(' || c == ' ')
+            .next()
+            .unwrap_or("?");
+        if rest.starts_with("const.Declare")
+            || rest.starts_with("IE.Slice ")
+            || rest.starts_with("IE.ShapeCast {")
+            || rest.starts_with("VPU.ShapeCast {")
+            || !rest.contains('(')
+        {
+            return Err(LitError::Malformed(format!(
+                "multi-result custom assembly: {op_tok}"
             )));
         }
-        (
-            Some(names[0].trim_start_matches('%').to_string()),
-            r.trim_start(),
-        )
-    } else {
-        (None, stmt)
-    };
+    }
 
     if rest.starts_with("const.Declare") {
         let after = rest["const.Declare".len()..].trim_start();
@@ -747,7 +765,7 @@ fn parse_stmt(
             tys.push(parse_type_with_aliases(t.trim(), aliases, elem_aliases)?);
         }
         tys
-    } else if results.is_some() {
+    } else if !all_results.is_empty() {
         // result-only custom assemblies (`tensor.empty() : ty`,
         // `VPU.Empty(...) : ty`) — the sig types are the RESULTS
         let mut tys = Vec::new();
@@ -758,7 +776,7 @@ fn parse_stmt(
     } else {
         Vec::new()
     };
-    if results.is_some() && result_tys.is_empty() {
+    if !all_results.is_empty() && result_tys.is_empty() {
         return Err(LitError::Malformed(format!(
             "op has results but no -> types: {stmt}"
         )));
@@ -913,9 +931,13 @@ fn parse_stmt(
             }
         }
     }
-    if let Some(r) = results {
-        let vid = ctx.op(created).results[0];
-        ssa_map.insert(r, vid);
+    for (i, r) in all_results.iter().enumerate() {
+        let vid = *ctx
+            .op(created)
+            .results
+            .get(i)
+            .ok_or_else(|| LitError::Malformed(format!("result #{i} missing: {stmt}")))?;
+        ssa_map.insert(r.clone(), vid);
     }
     Ok(())
 }
@@ -2540,6 +2562,8 @@ fn split_kv(part: &str) -> Option<(String, String)> {
 
 fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> Option<String> {
     Some(match a {
+        // mlir's UnitAttr — the caller prints the bare key
+        Attribute::Unit => String::new(),
         Attribute::Bool(b) => b.to_string(),
         Attribute::Str(s) => s.clone(),
         Attribute::Int { value, width } => format!("{value} : i{width}"),
