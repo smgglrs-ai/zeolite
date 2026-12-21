@@ -1247,7 +1247,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // to-slice (:395) and IE.convert-non-constant-pad-to-slice-and-
     // concat (:396) — the grouped markers SPLIT into per-member
     // entries at their supply names = 132
-    assert_eq!(translated, 132, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 1 (2): + IE.convert-pad-to-concat (:402 —
+    // the CONSTANT-mode pad unwrap into per-axis consts + concats,
+    // the last AdjustForVU pad member; the round's tail-gap split
+    // also names IE.convert-depthToSpace/:403, IE.convert-spaceToDepth
+    // /:404 and IE.optimize-op-slice/:406) = 133
+    assert_eq!(translated, 133, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

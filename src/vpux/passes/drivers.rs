@@ -219,7 +219,7 @@ pub fn apply_patterns_greedily(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false, false)
 }
 
 /// The OperationFolder-carrying variant (GreedyPatternRewriteDriver's
@@ -233,7 +233,31 @@ pub fn apply_patterns_greedily_cse_consts(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, true)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, true, false)
+}
+
+/// The FULL OperationFolder-population variant (GreedyPatternRewrite
+/// Driver.cpp:834-874): EVERY fixpoint iteration repopulates the
+/// worklist through the folder, which CSEs duplicate constants AND
+/// hoists every registered constant to the block front (FoldUtils.cpp
+/// :113-166 insertKnownConstant — moveBefore(&insertBlock->front())
+/// unless the constant already sits at the block front or directly
+/// behind another folder-uniqued constant; the moves take effect
+/// during the walk). The reference's convert-pad-to-concat runs on
+/// exactly this population: its own lit output pins BOTH behaviors —
+/// the per-tensor quant case reuses ONE const on both sides of the
+/// concat (the CSE), and every multi-axis case's CHECK-DAG const
+/// block completes before the first concat's CHECK (the hoist — a
+/// creation-order print puts the second axis's consts after the
+/// first concat and FileCheck's DAG-set end-of-block cursor rejects
+/// it).
+pub fn apply_patterns_greedily_const_folder(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+) -> Result<bool, String> {
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false, true)
 }
 
 /// MILE-5 DSIE (A): the fold-on-entry variant for rewriter executors
@@ -253,7 +277,7 @@ pub fn apply_patterns_greedily_fold_on_change(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false, false)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false, false, false)
 }
 
 fn apply_patterns_greedily_impl(
@@ -263,6 +287,7 @@ fn apply_patterns_greedily_impl(
     max_iterations: usize,
     fold_on_entry: bool,
     const_cse: bool,
+    const_hoist: bool,
 ) -> Result<bool, String> {
     let mut changed_any = false;
     let debug_rounds = std::env::var("ZEOLITE_DEBUG_GREEDY_ROUNDS").is_ok();
@@ -279,6 +304,14 @@ fn apply_patterns_greedily_impl(
         // reference driver demonstrably merges pass const_cse=true
         if const_cse {
             changed_any |= cse_constants(ctx, block);
+        }
+        // the FULL population behavior (insertKnownConstant's hoist
+        // arm included — FoldUtils.cpp:155-166): also SITE-SCOPED,
+        // pinned by the sites whose reference lit output shows the
+        // hoisted const block (convert-pad-to-concat's multi-axis
+        // CHECK-DAG sets)
+        if const_hoist {
+            changed_any |= const_folder_population(ctx, block);
         }
         let relevant = collect_ops_for_patterns(ctx, block, &patterns);
         let changed = apply_patterns(ctx, &patterns, &relevant)?;
@@ -447,6 +480,69 @@ fn cse_constants(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) -> bool {
         run_local_dce(ctx, block);
     }
     changed
+}
+
+/// OperationFolder::insertKnownConstant over one worklist-population
+/// walk (FoldUtils.cpp:113-166): pre-order; a const.Declare EQUIVALENT
+/// to an already-uniqued one (same content + result type — the CSE key
+/// is dialect/value/type) has its uses replaced with the existing one
+/// and dies; otherwise the const is REGISTERED and — when it does not
+/// already sit at the block front directly behind another registered
+/// constant — MOVED to the block front (the folder's constant-hoist;
+/// mlir's moves take effect immediately, so later walk elements see
+/// the updated order — this walk keeps the pre-move snapshot order
+/// and evaluates each element's position in the CURRENT block).
+fn const_folder_population(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let ops = ctx.walk_block(block);
+    let mut uniqued: HashMap<String, OpId> = HashMap::new();
+    let mut registered: HashSet<OpId> = HashSet::new();
+    let mut replaced = false;
+    let mut moved = false;
+    for op in ops {
+        if ctx.op(op).name != OpName::new("const", "Declare") {
+            continue;
+        }
+        if !op_is_live(ctx, op) {
+            continue;
+        }
+        let key = cse_key(ctx, op);
+        if let Some(&first) = uniqued.get(&key) {
+            if ops_equivalent(ctx, first, op) {
+                // FoldUtils.cpp:148-152 — replaceOp(op, folderConstOp's
+                // results); the duplicate dies via the DCE sweep below
+                let pairs: Vec<(crate::vpux::ir::ValueId, crate::vpux::ir::ValueId)> = ctx
+                    .op(op)
+                    .results
+                    .iter()
+                    .zip(ctx.op(first).results.iter())
+                    .map(|(a, b)| (*a, *b))
+                    .collect();
+                for (old, new) in pairs {
+                    ctx.replace_all_uses_with(old, new);
+                }
+                replaced = true;
+                continue;
+            }
+        }
+        uniqued.insert(key, op);
+        registered.insert(op);
+        // FoldUtils.cpp:155-166 — the hoist arm: a registered constant
+        // not at the insertion block's front with a
+        // non-folder-registered predecessor moves to the front
+        let ops_vec = &ctx.blocks[block.0 as usize].ops;
+        if let Some(pos) = ops_vec.iter().position(|&o| o == op) {
+            if pos > 0 && !registered.contains(&ops_vec[pos - 1]) {
+                ctx.blocks[block.0 as usize].ops.remove(pos);
+                ctx.blocks[block.0 as usize].ops.insert(0, op);
+                moved = true;
+            }
+        }
+    }
+    if replaced {
+        run_local_dce(ctx, block);
+    }
+    replaced || moved
 }
 
 /// mlir::CSEPass::runOnOperation for the single-block function body: walk

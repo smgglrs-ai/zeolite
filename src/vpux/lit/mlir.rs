@@ -3208,11 +3208,25 @@ pub fn print_split(split: &LitSplit) -> String {
     }
     // alias declarations at top (the reference pretty printers emit the
     // DimsOrderAttr aliases before the first use)
-    let mut out = if !used_aliases.is_empty() {
-        let mut header = String::new();
-        for (name, text) in &used_aliases {
-            let _ = writeln!(header, "{name} = {text}");
-        }
+    // the GENERATED element-type alias declarations (mlir's AsmState
+    // prints the type alias table at the top of the output — the IE
+    // Asm hooks name every quant type, IE/IR/dialect.cpp:72-84): one
+    // `!qElemTypeN = !quant.uniform<...>` line per generated alias, in
+    // first-visit order. The declaration spelling is the quant
+    // dialect's own ASSEMBLY form (QuantTypes.cpp print: params
+    // comma-separated without spaces, scales in the AsmPrinter %.6e
+    // float form, the zero point appended per-entry only when
+    // non-zero) — NOT the substrate's to_mlir_string (whose Rust
+    // float spelling never round-trips the reference's own CHECK
+    // text).
+    let mut header = String::new();
+    for (name, text) in &used_aliases {
+        let _ = writeln!(header, "{name} = {text}");
+    }
+    for (name, q) in &elem_aliases {
+        let _ = writeln!(header, "{name} = {}", quant_asm_declaration(q));
+    }
+    let mut out = if !header.is_empty() {
         format!("{header}\n{out}")
     } else {
         out
@@ -3340,6 +3354,76 @@ fn generate_elem_aliases(
         }
     }
     table
+}
+
+/// The quant type's ASSEMBLY spelling for the generated alias
+/// DECLARATION lines (mlir/lib/Dialect/Quant/IR/QuantTypes.cpp's
+/// print: per-axis params comma-separated WITHOUT spaces, each scale
+/// in the AsmPrinter %.6e float form with the zero point appended
+/// per-entry only when non-zero; the per-tensor `scale[:zp]` form
+/// after `, `; explicit storage bounds `<min:max>` when they differ
+/// from the storage class's nominal range). The reference's own lit
+/// CHECKs pin this spelling (`!quant.uniform<i8:f16:1,
+/// {9.060000e-03,8.190000e-03}>`).
+fn quant_asm_declaration(q: &crate::vpux::ir::types::QuantizedType) -> String {
+    use crate::vpux::ir::types::QuantizedType;
+    // the standalone quantile form keeps the substrate's own spelling
+    // (no lit case declares one)
+    if matches!(q, QuantizedType::Quantile { .. }) {
+        return q.to_mlir_string();
+    }
+    let mut storage = q.storage().to_string_form();
+    if q.has_storage_bounds() {
+        storage = format!("{}<{}:{}>", storage, q.storage_min(), q.storage_max());
+    }
+    match q {
+        QuantizedType::Uniform {
+            expressed,
+            scale,
+            zero_point,
+            ..
+        } => {
+            if *zero_point == 0 {
+                format!(
+                    "!quant.uniform<{storage}:{}, {}>",
+                    expressed.name(),
+                    mlir_print_float(*scale, 53)
+                )
+            } else {
+                format!(
+                    "!quant.uniform<{storage}:{}, {}:{zero_point}>",
+                    expressed.name(),
+                    mlir_print_float(*scale, 53)
+                )
+            }
+        }
+        QuantizedType::UniformPerAxis {
+            expressed,
+            scales,
+            zero_points,
+            quantized_dim,
+            ..
+        } => {
+            let params: Vec<String> = scales
+                .iter()
+                .zip(zero_points.iter())
+                .map(|(s, z)| {
+                    if *z == 0 {
+                        mlir_print_float(*s, 53)
+                    } else {
+                        format!("{}:{z}", mlir_print_float(*s, 53))
+                    }
+                })
+                .collect();
+            format!(
+                "!quant.uniform<{storage}:{expr}:{quantized_dim}, {{{}}}>",
+                params.join(","),
+                expr = expressed.name(),
+            )
+        }
+        // returned early above
+        QuantizedType::Quantile { .. } => unreachable!(),
+    }
 }
 
 fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {

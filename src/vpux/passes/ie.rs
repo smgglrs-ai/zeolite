@@ -1762,12 +1762,23 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,
     )); // member 165 — the AdjustForVU rewriter executor's
         // fuse-activation-ops set
+    v.push(pass(
+        crate::vpux::passes::convert_pad_to_concat::ConvertPadToConcatPass,
+    )); // :402 — the CONSTANT-mode pad unwrap: per-axis consts + concats
     v.push(gap(
-        "IE.adjust-for-vpu.tail",
-        "dialect/IE/transforms/pipelines.cpp:397-405 (trace members 166-168+170: ConvertPadToConcat, ConvertDepth2SpaceLayer, ConvertSpace2DepthLayer, OptimizeOpSlice — no Pad/Depth2Space/Space2Depth on the corpus)",
+        "IE.convert-depthToSpace",
+        "dialect/IE/transforms/passes/convert_depth2space.cpp (pipelines.cpp:403 — createConvertDepth2SpaceLayerPass; no DepthToSpace on the corpus)",
     ));
-    v.push(pass(CanonicalizerPass)); // member 169 — the AdjustForVU tail canonicalizer
-    v.push(pass(CanonicalizerPass)); // member 171 — the second tail canonicalizer
+    v.push(gap(
+        "IE.convert-spaceToDepth",
+        "dialect/IE/transforms/passes/convert_space2depth.cpp (pipelines.cpp:404 — createConvertSpace2DepthLayerPass)",
+    ));
+    v.push(pass(CanonicalizerPass)); // member 169 — the AdjustForVU tail canonicalizer (:405)
+    v.push(gap(
+        "IE.optimize-op-slice",
+        "dialect/IE/transforms/passes/optimize_op_slice.cpp (pipelines.cpp:406 — createOptimizeOpSlicePass)",
+    ));
+    v.push(pass(CanonicalizerPass)); // member 171 — the second tail canonicalizer (:407)
                                      // :259 — CSE between the stages
     v.push(pass(CsePass));
     // buildHandleHyperParametersPipeline (:509-518) — the six members in
