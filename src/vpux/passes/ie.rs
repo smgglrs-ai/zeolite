@@ -1726,8 +1726,38 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::convert_scatter::ConvertScatterPass,
     ));
     v.push(gap(
-        "IE.adjust-for-vpu.legalizations<b>",
-        "dialect/IE/transforms/pipelines.cpp:388-393 (trace members 156-164: ConvertTransposedConv2DToConv2D, LegalizeDilatedConvolution-2nd, ConvertGroupTransposedConvToGroupConv, ConvertGroupConvToConv, ConvertUpsamplingToStridedConcat, ConvertNegativePadToSlice, ConvertNonConstantPadToSliceAndConcat — no legalized class exists on the corpus)",
+        "IE.convert-transposed-conv-to-conv",
+        "dialect/IE/transforms/passes/convert_transposedconv_to_conv.cpp (pipelines.cpp:388 — no transposed conv exists on the corpus)",
+    ));
+    v.push(gap(
+        "IE.convert-group-transposed-conv-to-groupconv",
+        "dialect/IE/transforms/passes/convert_grouptransposedconv_to_groupconv.cpp (pipelines.cpp:389)",
+    ));
+    v.push(gap(
+        "IE.legalize-dilated-conv<b>",
+        "dialect/IE/transforms/passes/legalize_dilated_conv.cpp (pipelines.cpp:391 — the SECOND run: legalize the dilated Convs/GroupConvs the two conversion passes above introduce, E#222712)",
+    ));
+    v.push(gap(
+        "IE.convert-group-transposed-conv-to-transposed-conv",
+        "dialect/IE/transforms/passes/convert_grouptransposedconv_to_transposedconv.cpp (pipelines.cpp:392)",
+    ));
+    // :393 — convert-groupconv-to-conv (the AdjustForVU site) — the
+    // standalone gap above sits at the buildConvertToEfficientOps site;
+    // this second mention rides the same untranslated pass
+    v.push(gap(
+        "IE.convert-groupconv-to-conv<b>",
+        "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp (pipelines.cpp:393 — the AdjustForVU site)",
+    ));
+    v.push(gap(
+        "IE.convert-upsampling-to-strided-concat",
+        "dialect/IE/transforms/passes/convert_upsampling_to_strided_concat.cpp (pipelines.cpp:394)",
+    ));
+    v.push(pass(
+        crate::vpux::passes::convert_negative_pad_to_slice::ConvertNegativePadToSlicePass,
+    )); // :395 — the negative-pad Slice split
+    v.push(gap(
+        "IE.convert-non-constant-pad-to-slice-and-concat",
+        "dialect/IE/transforms/passes/convert_non_constant_pad_to_slice_and_concat.cpp (pipelines.cpp:396 — no EDGE/REFLECT pad exists on the corpus)",
     ));
     v.push(pass(
         crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,
