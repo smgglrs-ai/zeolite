@@ -43,6 +43,7 @@ pub mod broadcast_input_for_add;
 pub mod canonicalizer;
 pub mod conversion;
 pub mod convert_batched_layer_to_1n;
+pub mod convert_bilinear_to_strided_concat_and_conv;
 pub mod convert_branches_concat_to_conv;
 pub mod convert_broadcast_to_tile;
 pub mod convert_fc_to_conv;

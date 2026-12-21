@@ -337,6 +337,7 @@ include!("lit/convert_negative_pad_to_slice_table.rs");
 include!("lit/convert_non_constant_pad_to_slice_and_concat_table.rs");
 include!("lit/convert_pad_to_concat_table.rs");
 include!("lit/convert_nearest_to_broadcast_or_strided_concat_table.rs");
+include!("lit/convert_bilinear_to_strided_concat_and_conv_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -399,6 +400,21 @@ fn convert_nearest_to_broadcast_or_strided_concat_family() {
             &mut zeolite::vpux::passes::convert_nearest_to_broadcast_or_strided_concat::ConvertNearestToBroadcastOrStridedConcatPass,
         ],
         16,
+    );
+}
+
+#[test]
+fn convert_bilinear_to_strided_concat_and_conv_family() {
+    // the reference RUN line:
+    // --convert-bilinear-to-strided-concat-and-conv --canonicalize
+    family_gate_min(
+        "convert-bilinear-to-strided-concat-and-conv",
+        CONVERT_BILINEAR_TO_STRIDED_CONCAT_AND_CONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_bilinear_to_strided_concat_and_conv::ConvertBilinearToStridedConcatAndConvPass,
+            &mut CanonicalizerPass,
+        ],
+        19,
     );
 }
 

@@ -1716,14 +1716,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         // form becomes IE.Broadcast over an out_shape const, the
         // N-times ASYMMETRIC form becomes the strided-concat pair
         // (the SEPtrs-enabled decline rides the config option)
-    v.push(gap(
-        "IE.convert-bilinear-to-strided-concat-and-conv",
-        "dialect/IE/transforms/passes/convert_bilinear_to_strided_concat_and_conv.cpp (pipelines.cpp:385 — no bilinear resize exists on the corpus)",
-    ));
-    // QWEN ROUND-2: TRANSLATED (convert-scatter, :387 — the 6th of the
-    // legalizations) — the stateless-export mask ScatterNDUpdate's
-    // full-coverage identity passthrough (the round-1 ledger's
-    // ScatterNDUpdate +1 row; probe q2-scatter-{before,after})
+    v.push(pass(
+        crate::vpux::passes::convert_bilinear_to_strided_concat_and_conv::ConvertBilinearToStridedConcatAndConvPass,
+    )); // :385 — the bilinear resize unwrap: the strided-concat
+        // nearest core + the depthwise average conv (the 2x2
+        // ASYMMETRIC V2 fast path, the small-channel Reorder/MemPermute
+        // split)
+        // QWEN ROUND-2: TRANSLATED (convert-scatter, :387 — the 6th of the
+        // legalizations) — the stateless-export mask ScatterNDUpdate's
+        // full-coverage identity passthrough (the round-1 ledger's
+        // ScatterNDUpdate +1 row; probe q2-scatter-{before,after})
     v.push(pass(
         crate::vpux::passes::convert_scatter::ConvertScatterPass,
     ));

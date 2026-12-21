@@ -257,6 +257,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         QuantizeCast,
         LayoutCast,
         IeSwish,
+        FakeQuantize,
         VpuCopy,
         Other,
     }
@@ -296,6 +297,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             // stamps beta_value = 1.0 (the dump pin: every builtin_Swish
             // run carries attrs = [1.000000e+00], ds27-bufferize.ir)
             ("IE", "Swish") => FoldKind::IeSwish,
+            ("IE", "FakeQuantize") => FoldKind::FakeQuantize,
             // VPU::CopyOp::fold (VPU/IR/ops/copy.cpp:155-161) — the
             // identity fold; the FuseCopies/EliminateCopyPairs
             // canonicalization patterns are registered in the pattern
@@ -877,6 +879,41 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             // CMXConcat bypasses of member 66)
             let input = ctx.op(op).operands[0];
             if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // fake_quantize.cpp:81-97 FakeQuantizeOp::fold — an FQ over
+        // another FQ with the SAME low/high bounds folds to the inner
+        // FQ's result (the bilinear V2 cmx arm's double wrap — the
+        // lambda's fq_{suffix}_out wrap under the block's fq_w0/fq_w1
+        // wrap — collapses to the lambda's form, the reference's own
+        // lit CHECK pins the single wrap)
+        FoldKind::FakeQuantize => {
+            if ctx.op(op).operands.is_empty() {
+                return Ok(false);
+            }
+            let input = ctx.op(op).operands[0];
+            let Some(inner) = ctx.defining_op(input) else {
+                return Ok(false);
+            };
+            // the five-operand form is the verifier-guaranteed FQ (the
+            // operand-less fixture sources decline)
+            if ctx.op(inner).name != OpName::new("IE", "FakeQuantize")
+                || ctx.op(op).operands.len() < 5
+                || ctx.op(inner).operands.len() < 5
+            {
+                return Ok(false);
+            }
+            let od = ctx.op(op);
+            let id = ctx.op(inner);
+            if od.operands[1] == id.operands[1]
+                && od.operands[2] == id.operands[2]
+                && od.operands[3] == id.operands[3]
+                && od.operands[4] == id.operands[4]
+            {
                 ctx.replace_all_uses_with(results[0], input);
                 ctx.erase_op(op);
                 return Ok(true);
@@ -5980,6 +6017,107 @@ fn get_concat_axes_from_offsets(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, S
     Ok(axes)
 }
 
+/// IE.InterpolateOp::getCanonicalizationPatterns' ConvertToNearest
+/// (dialect/IE/IR/ops/interpolate.cpp:306-356): a broadcast-like or
+/// nearest-equivalent interpolate re-stamps its attr to the
+/// NEAREST/ASYMMETRIC form (the input form
+/// ConvertNearestToBroadcastOrStridedConcat and the SE paths prefer —
+/// the bilinear lit family's declined 1x1 case pins the reprint).
+pub struct ConvertToNearest;
+impl RewritePattern for ConvertToNearest {
+    fn name(&self) -> &'static str {
+        "ConvertToNearest"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/interpolate.cpp:306-356 (registered interpolate.cpp:269-274)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Interpolate"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        use crate::vpux::passes::convert_nearest_to_broadcast_or_strided_concat as nearest;
+        if rw.ctx.op(op).name != OpName::new("IE", "Interpolate") {
+            return Ok(false);
+        }
+        let Some(attrs) = nearest::InterpAttrs::parse(rw.ctx, op) else {
+            return Ok(false);
+        };
+        // (:320-322) — the two equivalence gates
+        let equivalent_nearest =
+            nearest::is_equivalent_to_nearest_asymmetric_interpolate(rw.ctx, op, &attrs);
+        if !nearest::is_broadcast_interpolate(rw.ctx, op, &attrs)? && !equivalent_nearest {
+            return Ok(false);
+        }
+        // (:324-327) — already the target form
+        if attrs.mode == "NEAREST" && attrs.coord_mode == "ASYMMETRIC" {
+            return Ok(false);
+        }
+        // (:329-333) — the nearest-mode override (an equivalent form
+        // takes FLOOR — the values an ASYMMETRIC FLOOR interpolate
+        // computes)
+        let nearest_mode = if equivalent_nearest {
+            "FLOOR".to_string()
+        } else {
+            attrs.nearest_mode.clone()
+        };
+        // (:335-340) — the new attr, the .td struct(params) field order
+        // (image.td IE_InterpolateAttr; the optional fields only when
+        // the original carries them)
+        let raw = match rw.ctx.get_attr(op, "attr") {
+            Some(crate::vpux::ir::Attribute::Opaque(t)) => t.clone(),
+            _ => return Ok(false),
+        };
+        let body = raw
+            .trim()
+            .strip_prefix("#IE.Interpolate<")
+            .and_then(|b| b.strip_suffix('>'))
+            .unwrap_or("");
+        let mut fields: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for part in nearest::split_depth0_commas(body) {
+            if let Some((k, v)) = part.split_once('=') {
+                fields.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        parts.push("mode = <NEAREST>".to_string());
+        if let Some(v) = fields.get("shape_calc_mode") {
+            parts.push(format!("shape_calc_mode = {v}"));
+        }
+        parts.push("coord_mode = <ASYMMETRIC>".to_string());
+        parts.push(format!("nearest_mode = <{nearest_mode}>"));
+        for key in ["antialias", "pads_begin", "pads_end", "cube_coeff"] {
+            if let Some(v) = fields.get(key) {
+                parts.push(format!("{key} = {v}"));
+            }
+        }
+        let new_attr = format!("#IE.Interpolate<{}>", parts.join(", "));
+        // (:342-346) — replaceOpWithNewOp<IE::InterpolateOp>: the
+        // operands and the non-attr attrs carry over
+        let operands = rw.ctx.op(op).operands.clone();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let loc = rw.ctx.op(op).loc.clone();
+        let carried: Vec<(String, crate::vpux::ir::Attribute)> = rw
+            .ctx
+            .op(op)
+            .attrs
+            .iter()
+            .filter(|(k, _)| k.as_str() != "attr")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let new = rw.create_before(op, OpName::new("IE", "Interpolate"), operands, vec![out_ty]);
+        rw.ctx.op_mut(new).loc = loc;
+        for (k, v) in carried {
+            rw.ctx.set_attr(new, &k, v);
+        }
+        rw.ctx
+            .set_attr(new, "attr", crate::vpux::ir::Attribute::Opaque(new_attr));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
 /// concat.cpp:364-418 `FuseConcat` — a static_offsets Concat whose
 /// inputs include same-axis static_offsets Concats splices them flat
 /// (one Concat over the union). THE MILE-16 CANON-AFTER-CTMP ARM (with
@@ -7043,6 +7181,11 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FuseConcat));
             set.add(Box::new(FuseSliceConcat));
             set.add(Box::new(FuseConstConcat));
+            // IE.InterpolateOp::getCanonicalizationPatterns
+            // (interpolate.cpp:269-274) — ConvertToNearest, the resize
+            // family's attr re-stamp (the declined bilinear forms'
+            // reprint arm)
+            set.add(Box::new(ConvertToNearest));
             // VPU::ConcatOp::getCanonicalizationPatterns
             // (VPU/IR/ops/concat.cpp:795-798) — the VPU twins. MILE-24
             // (the tiling band): the FFN conv tiles' reassembly

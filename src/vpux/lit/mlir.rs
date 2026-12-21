@@ -896,6 +896,19 @@ fn parse_stmt(
                 // the per-input offset rows FLATTENED (the substrate
                 // form concat_offsets_attr re-rows by rank)
                 flatten_nested_int_array(&v).unwrap_or(v)
+            } else if let Attribute::Opaque(t) = &v {
+                // a BARE integer under a scalar-int .td key reprints
+                // typed (`256 : i64`) — the parsed form carries the
+                // typed Int the passes read (the bilinear fixtures'
+                // bare `levels_or_low_fp_type = 256` form)
+                if !t.contains(':') && t.parse::<i64>().is_ok() && is_scalar_int_attr(&name, &k) {
+                    Attribute::Int {
+                        value: t.trim().parse::<i64>().unwrap(),
+                        width: 64,
+                    }
+                } else {
+                    v
+                }
             } else if k == "operandSegmentSizes" {
                 // `array<i32: 1, 0, 1>` -> IntArray (the variadic
                 // segment encoding; the pass side reads the IntArray)
@@ -1743,10 +1756,14 @@ pub fn print_type_in(
             }
         }
     };
-    // rank-0 = the bare scalar class (`index`, `i32`) — no tensor
-    // wrapper, no order encoding
+    // rank-0 = the bare scalar class (`index`, `i32`) when the split
+    // itself uses the bare spelling; a rank-0 TENSOR keeps its
+    // tensor<> wrapper (the FQ scalar consts' `tensor<f32>` form)
     if dims.is_empty() {
-        return elem_part;
+        if let Some((_, s)) = scalar_spellings.iter().find(|(k, _)| *k == t.elem_type) {
+            return s.clone();
+        }
+        return format!("tensor<{elem_part}>");
     }
     let mut inner = format!("{}x{}", dims.join("x"), elem_part);
     // Core::BoundedTensorType's print: the bounds decoration carries
@@ -2476,7 +2493,27 @@ fn parse_attr_dict(s: &str) -> Result<Vec<(String, Attribute)>, LitError> {
             if all_ints {
                 Some(Attribute::IntArray(ints))
             } else {
-                Some(Attribute::Opaque(v.to_string()))
+                // the F64ArrayAttr form (Interpolate's scales_attr):
+                // mlir's printer normalizes float spellings, so the
+                // typed form round-trips through the mlir float
+                // printer (a source `32.000000e+00` reprints
+                // `3.200000e+01`)
+                let mut floats = Vec::new();
+                let mut all_floats = !items.is_empty();
+                for it in &items {
+                    match it.trim().parse::<f64>() {
+                        Ok(f) => floats.push(f),
+                        Err(_) => {
+                            all_floats = false;
+                            break;
+                        }
+                    }
+                }
+                if all_floats {
+                    Some(Attribute::FloatArray(floats))
+                } else {
+                    Some(Attribute::Opaque(v.to_string()))
+                }
             }
         } else {
             Some(Attribute::Opaque(v.to_string()))
@@ -2642,6 +2679,13 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
             "[{}]",
             v.iter()
                 .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Attribute::FloatArray(v) => format!(
+            "[{}]",
+            v.iter()
+                .map(|f| mlir_print_float(*f, 53))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),

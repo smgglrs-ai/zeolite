@@ -68,19 +68,19 @@ const FAKE_QUANTIZE: fn() -> OpName = || OpName::new("IE", "FakeQuantize");
 /// interpolate_utils.cpp's attrs.getMode()/getCoordMode()/
 /// getNearestMode()/getAntialias()/getPadsBegin()/getPadsEnd()/
 /// getShapeCalcMode().
-struct InterpAttrs {
-    mode: String,
-    coord_mode: String,
-    nearest_mode: String,
-    antialias: bool,
-    pads_begin: Option<Vec<i64>>,
-    pads_end: Option<Vec<i64>>,
-    shape_calc_mode: String,
+pub(crate) struct InterpAttrs {
+    pub(crate) mode: String,
+    pub(crate) coord_mode: String,
+    pub(crate) nearest_mode: String,
+    pub(crate) antialias: bool,
+    pub(crate) pads_begin: Option<Vec<i64>>,
+    pub(crate) pads_end: Option<Vec<i64>>,
+    pub(crate) shape_calc_mode: String,
 }
 
 /// Split on depth-0 commas (the `<>`/`[]`-nested enum/array bodies stay
 /// whole).
-fn split_depth0_commas(s: &str) -> Vec<&str> {
+pub(crate) fn split_depth0_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;
@@ -113,7 +113,7 @@ impl InterpAttrs {
     /// Interpolate attr (the verifier upstream guarantees one — a
     /// missing attr declines every gate below, and
     /// SEInterpolateOpModel's own null check does the same).
-    fn parse(ctx: &IrContext, op: OpId) -> Option<InterpAttrs> {
+    pub(crate) fn parse(ctx: &IrContext, op: OpId) -> Option<InterpAttrs> {
         let raw = match ctx.get_attr(op, "attr") {
             Some(Attribute::Opaque(t)) => t,
             _ => return None,
@@ -161,6 +161,37 @@ fn extract_int_attr(ctx: &IrContext, op: OpId, key: &str) -> Option<Vec<i64>> {
         .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
 }
 
+/// isEquivalentToNearestAsymmetricInterpolate
+/// (IE/utils/interpolate_utils.cpp:260-288): a NEAREST 2x
+/// HALF_PIXEL/PYTORCH_HALF_PIXEL interpolate with the rounded nearest
+/// modes — the form an ASYMMETRIC FLOOR interpolate computes the same
+/// values for (ConvertToNearest's second gate).
+pub(crate) fn is_equivalent_to_nearest_asymmetric_interpolate(
+    ctx: &IrContext,
+    op: OpId,
+    attrs: &InterpAttrs,
+) -> bool {
+    // (:262-264)
+    if attrs.mode != "NEAREST" {
+        return false;
+    }
+    // (:266-275)
+    let input_shape = ctx.value(ctx.op(op).operands[0]).ty.shape.raw().to_vec();
+    let output_shape = ctx.value(ctx.op(op).results[0]).ty.shape.raw().to_vec();
+    if input_shape.len() != 4 || output_shape.len() != 4 {
+        return false;
+    }
+    if input_shape[3] * 2 != output_shape[3] || input_shape[2] * 2 != output_shape[2] {
+        return false;
+    }
+    // (:277-282)
+    if attrs.coord_mode != "HALF_PIXEL" && attrs.coord_mode != "PYTORCH_HALF_PIXEL" {
+        return false;
+    }
+    // (:284-287)
+    attrs.nearest_mode == "ROUND_PREFER_CEIL" || attrs.nearest_mode == "ROUND_PREFER_FLOOR"
+}
+
 /// extractFPVector over the ATTR arm (:86-105): the scales float list
 /// (the Opaque form the lit grammar keeps).
 fn extract_fp_attr(ctx: &IrContext, op: OpId, key: &str) -> Option<Vec<f64>> {
@@ -173,6 +204,8 @@ fn extract_fp_attr(ctx: &IrContext, op: OpId, key: &str) -> Option<Vec<f64>> {
             }
             Some(out)
         }
+        // the typed F64ArrayAttr form the parser produces
+        Some(Attribute::FloatArray(v)) => Some(v.clone()),
         _ => None,
     }
 }
@@ -217,7 +250,7 @@ fn should_convert_to_stride_concat(
 /// input dim of 1 (SIZES over the sizes attr, SCALES over the scales
 /// attr — the operand-carried forms decline, isSizesAsParameter/
 /// isScalesAsParameter's value==nullptr arm).
-fn is_broadcast_interpolate(
+pub(crate) fn is_broadcast_interpolate(
     ctx: &IrContext,
     op: OpId,
     attrs: &InterpAttrs,
@@ -379,7 +412,7 @@ fn get_nce_interpolate_kernel_size(scales: &[f64], mode: &str, coord_mode: &str)
 /// SEInterpolateOpModel<IE::InterpolateOp>::isSupported
 /// (se_op_models.hpp:53-190) at the three-false overload
 /// shouldConvertInterpolateOp calls (:47-52).
-fn se_interpolate_is_supported(
+pub(crate) fn se_interpolate_is_supported(
     ctx: &IrContext,
     op: OpId,
     attrs: &InterpAttrs,
@@ -483,7 +516,7 @@ fn should_convert_interpolate_op(
 /// config::hasEnableSEPtrsOperations
 /// (config/utils/config_option_utils.cpp:71) on the lit-substrate
 /// form: the config.PipelineOptions op's option attr.
-fn has_enable_se_ptrs_operations(ctx: &IrContext) -> bool {
+pub(crate) fn has_enable_se_ptrs_operations(ctx: &IrContext) -> bool {
     ctx.get_ops_by_name(ctx.module_block(), "config", "PipelineOptions")
         .into_iter()
         .any(|op| ctx.get_attr(op, "EnableSEPtrsOperations") == Some(&Attribute::Bool(true)))
@@ -492,7 +525,7 @@ fn has_enable_se_ptrs_operations(ctx: &IrContext) -> bool {
 /// config::getNPUConstraints(ctx).maxKernelSize — arch37xx's
 /// DPU_MAX_KERNEL_SIZE = 11 (NPU3720/NPU4000), arch50xx's = 15
 /// (NPU5010/NPU6010); the substrate's default platform is NPU4000.
-fn max_kernel_size_for(platform: Option<&str>) -> i64 {
+pub(crate) fn max_kernel_size_for(platform: Option<&str>) -> i64 {
     match platform {
         Some("NPU5010") | Some("NPU6010") => 15,
         _ => 11,
@@ -501,7 +534,7 @@ fn max_kernel_size_for(platform: Option<&str>) -> i64 {
 
 /// IE::SliceOp::create's inferred result type (the input's frame with
 /// the slice sizes).
-fn create_slice(
+pub(crate) fn create_slice(
     rw: &mut PatternRewriter,
     anchor: OpId,
     loc: &str,
@@ -553,7 +586,7 @@ fn concat_per_axis_attr(axis: usize, offset: i64, stride: i64) -> Attribute {
 /// — the inferred result type (data_movement.cpp:231-303 — the first
 /// input's frame, the axis dim grown to the operand sum) + the
 /// per_axis attr.
-fn create_concat(
+pub(crate) fn create_concat(
     rw: &mut PatternRewriter,
     anchor: OpId,
     loc: &str,
@@ -578,7 +611,7 @@ fn create_concat(
 /// boundary row slices + the plain concat that recovers the CEIL /
 /// ROUND_PREFER offset windows.
 #[allow(clippy::too_many_arguments)]
-fn create_padding(
+pub(crate) fn create_padding(
     rw: &mut PatternRewriter,
     interp_op: OpId,
     input: ValueId,
@@ -656,7 +689,7 @@ fn create_padding(
 /// IE::createFQ (IE/utils/quantization.cpp:854-861): the output FQ
 /// re-stamped over `input` — the same low/high consts and attrs, the
 /// output type reshaped to the input's shape.
-fn create_fq(
+pub(crate) fn create_fq(
     rw: &mut PatternRewriter,
     anchor: OpId,
     input: ValueId,

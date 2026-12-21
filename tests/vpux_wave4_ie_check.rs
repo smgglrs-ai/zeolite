@@ -1257,7 +1257,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // the broadcast form becomes IE.Broadcast over an out_shape
     // const, the N-times ASYMMETRIC form the strided-concat pair +
     // the CEIL/ROUND_PREFER boundary-slice padding) = 134
-    assert_eq!(translated, 134, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 2 (RESIZE 2): + IE.convert-bilinear-to-
+    // strided-concat-and-conv (:385 — the bilinear resize unwrap: the
+    // strided-concat nearest core + the depthwise average conv, the
+    // 2x2 ASYMMETRIC V2 fast path and the small-channel Reorder/
+    // MemPermute split) = 135
+    assert_eq!(translated, 135, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
