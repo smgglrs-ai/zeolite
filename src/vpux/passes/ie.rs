@@ -1710,10 +1710,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         // (buildScaleShiftProcessingPipeline :412) and that single run is
         // value-neutral on every gated graph (the byte gates' own record —
         // the qwen golden is byte-identical with one run)
-    v.push(gap(
-        "IE.convert-nearest-to-broadcast-or-strided-concat",
-        "dialect/IE/transforms/passes/convert_nearest_to_broadcast_or_strided_concat.cpp (pipelines.cpp:384 — no nearest-mode resize exists on the corpus)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::convert_nearest_to_broadcast_or_strided_concat::ConvertNearestToBroadcastOrStridedConcatPass,
+    )); // :384 — the NEAREST resize unwrap: the broadcast-equivalent
+        // form becomes IE.Broadcast over an out_shape const, the
+        // N-times ASYMMETRIC form becomes the strided-concat pair
+        // (the SEPtrs-enabled decline rides the config option)
     v.push(gap(
         "IE.convert-bilinear-to-strided-concat-and-conv",
         "dialect/IE/transforms/passes/convert_bilinear_to_strided_concat_and_conv.cpp (pipelines.cpp:385 — no bilinear resize exists on the corpus)",

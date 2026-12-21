@@ -377,7 +377,7 @@ fn add_padding_const_for_concat(
 /// scales/zero-points (concatScalesAndZP, utils/quantization.cpp
 /// :564-586 — getPerAxisTypeElem's frame from the FIRST type);
 /// otherwise the first input's element type.
-fn infer_concat_out_type(
+pub(crate) fn infer_concat_out_type(
     ctx: &IrContext,
     operands: &[ValueId],
     axis: usize,

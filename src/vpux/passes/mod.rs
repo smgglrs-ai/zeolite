@@ -48,6 +48,7 @@ pub mod convert_broadcast_to_tile;
 pub mod convert_fc_to_conv;
 pub mod convert_gqa_to_attention_dma;
 pub mod convert_nce_ops_to_4d;
+pub mod convert_nearest_to_broadcast_or_strided_concat;
 pub mod convert_negative_pad_to_slice;
 pub mod convert_non_constant_pad_to_slice_and_concat;
 pub mod convert_pad_to_concat;

@@ -234,6 +234,75 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
             }
             continue;
         }
+        // config.PipelineOptions @Sym { config.Option @config.K : V } —
+        // the config-dialect option block (config/IR/ops.td
+        // config_PipelineOptionsOp): a module-level item the passes
+        // read exactly as config::hasEnableSEPtrsOperations(moduleOp)
+        // does (config/utils/config_option_utils.cpp:71). Parsed onto
+        // the arena as a config.PipelineOptions op (each option one
+        // attr); the block's own source lines ride verbatim on
+        // lit_verbatim so the print re-emits them (the CHECK lines
+        // never pin the block's layout).
+        if line.starts_with("config.") {
+            let mut block_lines: Vec<String> = vec![line.to_string()];
+            while !balanced(&block_lines.join("\n")) {
+                match lines.next() {
+                    Some(cont) => {
+                        let cont = cont.trim();
+                        if cont.is_empty() || cont.starts_with("//") {
+                            continue;
+                        }
+                        block_lines.push(cont.to_string());
+                    }
+                    None => {
+                        return Err(LitError::Malformed(
+                            "unterminated config.PipelineOptions block".into(),
+                        ))
+                    }
+                }
+            }
+            let sym = line
+                .split_whitespace()
+                .nth(1)
+                .map(|s| s.trim_start_matches('@').to_string())
+                .unwrap_or_default();
+            let op = {
+                let mut b = OpBuilder::new(&mut ctx);
+                b.create(
+                    OpName::new("config", "PipelineOptions"),
+                    vec![],
+                    vec![],
+                    module_block,
+                )
+            };
+            ctx.set_attr(op, "sym_name", Attribute::Str(sym));
+            ctx.set_attr(
+                op,
+                "lit_verbatim",
+                Attribute::Opaque(block_lines.join("\n")),
+            );
+            // the option entries: `config.Option @config.NAME : VALUE`
+            for l in &block_lines[1..] {
+                let Some(rest) = l.trim().strip_prefix("config.Option") else {
+                    continue;
+                };
+                let rest = rest.trim().trim_start_matches('@');
+                let Some((name, value)) = rest.split_once(" : ") else {
+                    continue;
+                };
+                let key = name.trim().trim_start_matches("config.").trim().to_string();
+                let value = value.trim();
+                let attr = if value == "true" {
+                    Attribute::Bool(true)
+                } else if value == "false" {
+                    Attribute::Bool(false)
+                } else {
+                    Attribute::Opaque(value.to_string())
+                };
+                ctx.set_attr(op, &key, attr);
+            }
+            continue;
+        }
         if line.starts_with("func.func") {
             // the header can span lines (args on continuation lines,
             // an `attributes {...}` dict before the body brace) — join
@@ -2754,6 +2823,15 @@ pub fn print_split(split: &LitSplit) -> String {
     }
     let module_wrapped = split.module_header.is_some();
 
+    // the config.PipelineOptions blocks re-emit verbatim (module-level
+    // items between the wrapper and the funcs — the reference's own
+    // output keeps them; the pass reads the parsed option attrs)
+    for op in ctx.get_ops_by_name(ctx.module_block(), "config", "PipelineOptions") {
+        if let Some(Attribute::Opaque(t)) = ctx.get_attr(op, "lit_verbatim") {
+            let _ = writeln!(out, "{t}");
+        }
+    }
+
     for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
         let sym = match ctx.get_attr(f, "sym_name") {
             Some(Attribute::Str(s)) => s.clone(),
@@ -4058,6 +4136,49 @@ module @Convolution attributes {config.compilationMode = #config.compilation_mod
         let out = print_split(&split);
         assert!(
             out.contains("module @Convolution attributes {config.compilationMode"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn config_pipeline_options_block() {
+        // the SEPtrs lit form: the config.PipelineOptions item inside a
+        // module wrapper parses as a module-level op (the option an
+        // attr the passes read) and re-emits verbatim
+        let t = r#"
+module @ConvertNearestSEPtrsEnabled {
+
+config.PipelineOptions @Options {
+    config.Option @config.EnableSEPtrsOperations : true
+}
+
+func.func @main(%arg0: tensor<1x4x160x160xf32>) -> tensor<1x4x640x640xf32> {
+    return %arg0 : tensor<1x4x160x160xf32>
+}
+}
+"#;
+        let split = parse_split(t).unwrap();
+        assert_eq!(
+            split.module_header.as_deref(),
+            Some("module @ConvertNearestSEPtrsEnabled {")
+        );
+        let config_ops =
+            split
+                .ctx
+                .get_ops_by_name(split.ctx.module_block(), "config", "PipelineOptions");
+        assert_eq!(config_ops.len(), 1);
+        assert_eq!(
+            split.ctx.get_attr(config_ops[0], "EnableSEPtrsOperations"),
+            Some(&Attribute::Bool(true))
+        );
+        let out = print_split(&split);
+        assert!(out.contains("config.PipelineOptions @Options {"), "{out}");
+        assert!(
+            out.contains("config.Option @config.EnableSEPtrsOperations : true"),
+            "{out}"
+        );
+        assert!(
+            out.contains("func.func @main(%arg0: tensor<1x4x160x160xf32>)"),
             "{out}"
         );
     }

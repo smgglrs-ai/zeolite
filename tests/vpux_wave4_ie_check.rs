@@ -1252,7 +1252,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // the last AdjustForVU pad member; the round's tail-gap split
     // also names IE.convert-depthToSpace/:403, IE.convert-spaceToDepth
     // /:404 and IE.optimize-op-slice/:406) = 133
-    assert_eq!(translated, 133, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 2 (RESIZE 1): + IE.convert-nearest-to-
+    // broadcast-or-strided-concat (:384 — the NEAREST resize unwrap:
+    // the broadcast form becomes IE.Broadcast over an out_shape
+    // const, the N-times ASYMMETRIC form the strided-concat pair +
+    // the CEIL/ROUND_PREFER boundary-slice padding) = 134
+    assert_eq!(translated, 134, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

@@ -336,6 +336,7 @@ include!("lit/convert_paddings_to_floor_mode_table.rs");
 include!("lit/convert_negative_pad_to_slice_table.rs");
 include!("lit/convert_non_constant_pad_to_slice_and_concat_table.rs");
 include!("lit/convert_pad_to_concat_table.rs");
+include!("lit/convert_nearest_to_broadcast_or_strided_concat_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -384,6 +385,20 @@ fn convert_pad_to_concat_family() {
         CONVERT_PAD_TO_CONCAT_TABLE,
         &mut [&mut zeolite::vpux::passes::convert_pad_to_concat::ConvertPadToConcatPass],
         12,
+    );
+}
+
+#[test]
+fn convert_nearest_to_broadcast_or_strided_concat_family() {
+    // the reference RUN line:
+    // --convert-nearest-to-broadcast-or-strided-concat
+    family_gate_min(
+        "convert-nearest-to-broadcast-or-strided-concat",
+        CONVERT_NEAREST_TO_BROADCAST_OR_STRIDED_CONCAT_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_nearest_to_broadcast_or_strided_concat::ConvertNearestToBroadcastOrStridedConcatPass,
+        ],
+        16,
     );
 }
 
