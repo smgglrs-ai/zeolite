@@ -1076,7 +1076,10 @@ pub fn create_reorder(
 /// (specialized.td def IE_PermuteCastOp; result type from
 /// VPU::inferPermuteReturnTypes, dialect/VPU/utils/type_infer.cpp:139-165:
 /// outMemShape = applyPerm(inMemShape, memPerm); outShape =
-/// outOrder.toLogicalOrder(outMemShape)).
+/// outOrder.toLogicalOrder(outMemShape)). The mem_perm rides as the
+/// permutation ORDER (DimsOrder::fromAffineMap of the reference's
+/// AffineMapAttr) — canonical orders print their name, the rest print
+/// the affine_map alias the lit printer assigns.
 pub fn create_permute_cast(
     ctx: &mut IrContext,
     pos: crate::vpux::ir::InsertPos,
@@ -1086,16 +1089,13 @@ pub fn create_permute_cast(
     mem_perm: DimsOrder,
 ) -> Result<OpId, String> {
     let in_ty = ctx.value(input).ty.clone();
-    // applyPerm(inMemShape, memPerm) — the only memPerm this translation
-    // builds is the minor identity (transpose_to_permute_cast.cpp:71-73);
-    // a non-identity memPerm is a loud gap.
-    let out_mem = if mem_perm.is_identity() {
-        in_ty.mem_shape()
-    } else {
-        return Err(format!(
-            "applyPerm with a non-identity mem_perm ('{mem_perm}') is not translated"
-        ));
-    };
+    // applyPerm(inMemShape, memPerm) — outMem[i] = inMem[perm[i]]
+    let in_mem = in_ty.mem_shape();
+    let out_mem: crate::vpux::ir::types::MemShape = mem_perm
+        .to_permutation()
+        .iter()
+        .map(|d| in_mem[d.0 as usize])
+        .collect();
     let out_shape = dst_order.to_logical_order(&out_mem);
     let out_ty = NdType::new(out_shape, dst_order, in_ty.elem_type, in_ty.mem_kind);
     let op = crate::vpux::ir::create_op_at(
@@ -1106,12 +1106,35 @@ pub fn create_permute_cast(
         Some(loc.to_string()),
         pos,
     );
+    // the mem_perm spelling: the BARE canonical name (the
+    // parse_order_attr readers' form) or the perm-array spelling for
+    // non-canonical orders — the printer resolves both to the #NAME /
+    // #map alias forms
+    let mem_perm_text = {
+        let name = mem_perm.canonical_name();
+        if !name.is_empty() {
+            name.to_string()
+        } else {
+            let perm: Vec<i64> = mem_perm
+                .to_permutation()
+                .iter()
+                .map(|d| d.0 as i64)
+                .collect();
+            format!(
+                "[{}]",
+                perm.iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    ctx.set_attr(op, "mem_perm", Attribute::Opaque(mem_perm_text));
     ctx.set_attr(
         op,
         "dst_order",
         Attribute::Opaque(order_attr_str(&dst_order)),
     );
-    ctx.set_attr(op, "mem_perm", Attribute::Opaque(order_attr_str(&mem_perm)));
     // the resolved-permutation shadows (the parse stamps the same pair
     // — the patterns read the IntArray form)
     let perm_of = |o: &DimsOrder| {

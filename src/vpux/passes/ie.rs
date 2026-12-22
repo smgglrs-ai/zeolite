@@ -1782,19 +1782,27 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::convert_pad_to_concat::ConvertPadToConcatPass,
     )); // :402 — the CONSTANT-mode pad unwrap: per-axis consts + concats
-    v.push(gap(
-        "IE.convert-depthToSpace",
-        "dialect/IE/transforms/passes/convert_depth2space.cpp (pipelines.cpp:403 — createConvertDepth2SpaceLayerPass; no DepthToSpace on the corpus)",
-    ));
-    v.push(gap(
-        "IE.convert-spaceToDepth",
-        "dialect/IE/transforms/passes/convert_space2depth.cpp (pipelines.cpp:404 — createConvertSpace2DepthLayerPass)",
-    ));
+        // stage54-adjvpu FLIP: IE.convert-depthToSpace — TRANSLATED
+        // (the AdjustForVU member, pipelines.cpp:403; the DMA-able decline
+        // is the pass's entire behavior at the NPU4000 pin — the op stays
+        // for the DepthToSpaceDMA lowering)
+    v.push(pass(
+        crate::vpux::passes::convert_depth2space::ConvertDepth2SpaceLayerPass,
+    )); // :403
+        // stage54-adjvpu FLIP: IE.convert-spaceToDepth — TRANSLATED
+        // (pipelines.cpp:404; the block_size-vs-max-planes DMA gate
+        // declines on every lit form at the pin)
+    v.push(pass(
+        crate::vpux::passes::convert_space2depth::ConvertSpace2DepthLayerPass,
+    )); // :404
     v.push(pass(CanonicalizerPass)); // member 169 — the AdjustForVU tail canonicalizer (:405)
-    v.push(gap(
-        "IE.optimize-op-slice",
-        "dialect/IE/transforms/passes/optimize_op_slice.cpp (pipelines.cpp:406 — createOptimizeOpSlicePass)",
-    ));
+                                     // stage54-adjvpu FLIP: IE.optimize-op-slice — TRANSLATED (the
+                                     // AdjustForVU member, pipelines.cpp:406; the two
+                                     // collectOpsAndApplyPatterns sweeps — ConcatSlice/TileSlice/RMS
+                                     // then the SliceConcat fusion)
+    v.push(pass(
+        crate::vpux::passes::optimize_op_slice::OptimizeOpSlicePass,
+    )); // :406
     v.push(pass(CanonicalizerPass)); // member 171 — the second tail canonicalizer (:407)
                                      // :259 — CSE between the stages
     v.push(pass(CsePass));

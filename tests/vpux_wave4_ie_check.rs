@@ -1288,7 +1288,14 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // SingleConv/MultiConv benefit ladder over the canConvertGroupConv
     // gate; :498 the buildConvertToEfficientOps member — the same Pass
     // type twice, the CanonicalizerPass precedent) = 143
-    assert_eq!(translated, 143, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 3 (THE ADJUSTFORVU TAIL): + IE.convert-
+    // depthToSpace (:403 — the DMA-able decline is the pass's entire
+    // behavior at the pin; the R->T->R decomposition carried
+    // translated), + IE.convert-spaceToDepth (:404 — the block_size-
+    // vs-max-planes DMA gate declines on every lit form), + IE.optimize-
+    // op-slice (:406 — the ConcatSlice/TileSlice/RMS sweep then the
+    // SliceConcat fusion) = 146
+    assert_eq!(translated, 146, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

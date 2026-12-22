@@ -878,7 +878,9 @@ fn is_slice_and_expand_legal(ctx: &IrContext, slice: OpId, expand: OpId) -> Opti
 }
 
 /// getSingleDiffAxis — the single dim where the shapes differ.
-fn get_single_diff_axis(a: &[i64], b: &[i64]) -> Option<usize> {
+/// pub(crate): optimize_op_slice's TileSlice/ConcatSlice/SliceConcat
+/// rewriters share it.
+pub(crate) fn get_single_diff_axis(a: &[i64], b: &[i64]) -> Option<usize> {
     let mut diff = None;
     for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
         if x == y {

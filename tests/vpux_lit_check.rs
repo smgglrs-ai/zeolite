@@ -359,6 +359,9 @@ include!("lit/convert_transposedconv_to_conv_table.rs");
 include!("lit/convert_grouptransposedconv_to_groupconv_table.rs");
 include!("lit/convert_grouptransposedconv_to_transposedconv_table.rs");
 include!("lit/convert_groupconv_to_conv_table.rs");
+include!("lit/convert_depth2space_table.rs");
+include!("lit/convert_space2depth_table.rs");
+include!("lit/optimize_op_slice_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -529,6 +532,41 @@ fn convert_group_conv_to_conv_family() {
         CONVERT_GROUPCONV_TO_CONV_TABLE,
         &mut [&mut zeolite::vpux::passes::convert_groupconv_to_conv::ConvertGroupConvToConvPass],
         17,
+    );
+}
+
+#[test]
+fn convert_depth2space_family() {
+    // the reference RUN line: --convert-depthToSpace (the RUN line's
+    // compilation-mode=DefaultHW is inert — the substrate pins it)
+    family_gate_min(
+        "convert-depth2space",
+        CONVERT_DEPTH2SPACE_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_depth2space::ConvertDepth2SpaceLayerPass],
+        1,
+    );
+}
+
+#[test]
+fn convert_space2depth_family() {
+    // the reference RUN line: --convert-spaceToDepth (the 40XX+
+    // platform-variant file — the pass's lit coverage at the pin)
+    family_gate_min(
+        "convert-space2depth",
+        CONVERT_SPACE2DEPTH_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_space2depth::ConvertSpace2DepthLayerPass],
+        4,
+    );
+}
+
+#[test]
+fn optimize_op_slice_family() {
+    // the reference RUN line: --optimize-op-slice
+    family_gate_min(
+        "optimize-op-slice",
+        OPTIMIZE_OP_SLICE_TABLE,
+        &mut [&mut zeolite::vpux::passes::optimize_op_slice::OptimizeOpSlicePass],
+        31,
     );
 }
 

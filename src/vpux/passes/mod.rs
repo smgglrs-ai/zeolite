@@ -62,6 +62,7 @@ pub mod convert_precision_to_fp;
 // GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
 // the shared convert_op_types machinery in convert_precision_to_fp)
 pub mod convert_const_dynamic_dequantize_to_dequantize;
+pub mod convert_depth2space;
 pub mod convert_dq_raw_data_type_to_quantized;
 pub mod convert_dynamic_dequantize_to_fakequantize;
 pub mod convert_precision_to_i32;
@@ -70,6 +71,7 @@ pub mod dequantize_const;
 // LUT (:70) + the MixedFloatInQuantWeights mixed-precision arm (:72)
 pub mod convert_scaleshift_to_depthwise;
 pub mod convert_scatter;
+pub mod convert_space2depth;
 pub mod convert_to_mixed_precision;
 pub mod convert_to_palletization_lut;
 pub mod convert_transposedconv_to_conv;
@@ -110,6 +112,7 @@ pub mod legalize_nd_mempermute;
 pub mod mem_permute_processing;
 pub mod merge_parallel_fully_connected;
 pub mod move_permute_post_eltwise;
+pub mod optimize_op_slice;
 pub mod optimize_reduce_ops_with_mem_permute;
 pub mod optimize_reorders;
 pub mod optimize_slice_expand;

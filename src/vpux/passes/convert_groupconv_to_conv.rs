@@ -358,6 +358,11 @@ pub(crate) fn create_slice_or_fold(
     offsets: &[i64],
     sizes: &[i64],
 ) -> Result<ValueId, String> {
+    // (:85-88) — the identity fold first: a slice covering its input
+    // whole IS the input
+    if slice_fold_identity(rw.ctx, input, sizes) {
+        return Ok(input);
+    }
     let folded = rw
         .ctx
         .defining_op(input)
@@ -386,6 +391,14 @@ pub(crate) fn create_slice_or_fold(
         return Ok(rw.ctx.op(clone).results[0]);
     }
     Ok(create_slice_op(rw, anchor, loc, input, offsets, sizes))
+}
+
+/// IE::SliceOp::fold's IDENTITY arm (slice.cpp:85-88): a slice
+/// covering its input whole IS the input.
+fn slice_fold_identity(ctx: &IrContext, input: ValueId, sizes: &[i64]) -> bool {
+    let mut expected = ctx.value(input).ty.clone();
+    expected.shape = Shape(sizes.to_vec());
+    ctx.value(input).ty == expected
 }
 
 /// createConstantOpForPadding (:157-162): the padValue const at the

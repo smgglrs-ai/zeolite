@@ -178,6 +178,20 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         if !line.starts_with('#') {
             continue;
         }
+        // an alias DECLARATION names a bare identifier (`#map =
+        // affine_map<...>`); a '#'-leading CONTINUATION line (a
+        // multi-line const's transform list — `#const.Reorder<#NHWC>]`)
+        // is a statement fragment, not an alias
+        let is_alias_decl = line
+            .split_once('=')
+            .map(|(n, _)| {
+                let n = n.trim();
+                !n.is_empty() && !n.contains('<') && n.split_whitespace().count() == 1
+            })
+            .unwrap_or(false);
+        if !is_alias_decl {
+            continue;
+        }
         let (name, rest) = line
             .split_once('=')
             .ok_or_else(|| LitError::Malformed(format!("alias line: {line}")))?;
@@ -477,7 +491,12 @@ fn parse_func(
             if !p.is_empty()
                 && !p.starts_with("//")
                 && p != "}"
-                && (p.starts_with('{') || p.starts_with(':') || p.starts_with("->"))
+                && (p.starts_with('{')
+                    || p.starts_with(':')
+                    || p.starts_with("->")
+                    // the pretty-printed const.Declare splits the
+                    // `= dense<...> : ...` onto its own line
+                    || p.starts_with('='))
             {
                 cont = true;
             }
@@ -3172,15 +3191,32 @@ pub fn print_split(split: &LitSplit) -> String {
                 // IE.PermuteCast's order attrs print as DimsOrderAttr
                 // aliases (`#NCHW`) — a created op's canonical-name
                 // value gains the '#'; the parsed verbatim forms
-                // already carry it
+                // already carry it; a created op's NON-canonical
+                // mem_perm carries the perm-array spelling and gains
+                // the printer-assigned #map alias (the Transpose
+                // order arm's twin)
                 if ctx.op(op).name == OpName::new("IE", "PermuteCast")
                     && (k == "dst_order" || k == "mem_perm")
                 {
                     if let Attribute::Opaque(s) = v {
-                        let txt = if s.trim().starts_with('#') {
-                            s.trim().to_string()
+                        let t = s.trim();
+                        let txt = if t.starts_with('#') {
+                            t.to_string()
+                        } else if t.starts_with('[') {
+                            // the created-op perm-array spelling ->
+                            // the #map alias
+                            let nums: Vec<i64> = t
+                                .trim_matches(|c| c == '[' || c == ']')
+                                .split(',')
+                                .filter_map(|p| p.trim().parse::<i64>().ok())
+                                .collect();
+                            alias_name_for(
+                                &perm_to_affine_map(&nums),
+                                &split.aliases,
+                                &mut used_aliases,
+                            )
                         } else {
-                            format!("#{s}")
+                            format!("#{t}")
                         };
                         attr_parts.push(format!("{k} = {txt}"));
                         continue;
@@ -3231,6 +3267,17 @@ pub fn print_split(split: &LitSplit) -> String {
                     if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
                         attr_parts.push(format!("axis_value = {txt}"));
                         continue;
+                    }
+                }
+                // IE.Tile prints its repeats attr as `repeats_values`
+                // (the .td pretty name — data_movement.td:IE_TileOp);
+                // the parsed verbatim spelling rides along
+                if k == "repeats_value" && ctx.op(op).name == OpName::new("IE", "Tile") {
+                    if ctx.get_attr(op, "repeats_values").is_none() {
+                        if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+                            attr_parts.push(format!("repeats_values = {txt}"));
+                            continue;
+                        }
                     }
                 }
                 // IE.Reshape prints its shape attr as `shape_value` (the
@@ -3674,6 +3721,9 @@ pub(crate) fn normalize_transforms(list: &str) -> String {
     format!("[{}]", parts.join(", "))
 }
 
+/// The affine_map spelling of a permutation — the Transpose order and
+/// the created PermuteCast's perm-array mem_perm print arms share it
+/// (both resolve to a printer-assigned #map alias).
 fn perm_to_affine_map(perm: &[i64]) -> String {
     let ds: Vec<String> = perm.iter().map(|&d| format!("d{d}")).collect();
     let vars: Vec<String> = (0..perm.len()).map(|i| format!("d{i}")).collect();
