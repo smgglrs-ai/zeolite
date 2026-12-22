@@ -1436,22 +1436,24 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::unroll_fully_connected::UnrollFullyConnectedPass,
     ));
-    for (id, cite) in [
-        (
-            "IE.move-multiply-divide-post-op",
-            "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
-        ),
-        (
-            "IE.swap-operations-with-gather-and-slice",
-            "dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp",
-        ),
-        (
-            "IE.merge-fully-connected",
-            "dialect/IE/transforms/passes/merge_fully_connected.cpp",
-        ),
-    ] {
+    for (id, cite) in [(
+        "IE.move-multiply-divide-post-op",
+        "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
+    )] {
         v.push(gap(id, cite));
     }
+    v.push(pass(
+        crate::vpux::passes::swap_operations_with_gather_and_slice::SwapOperationsWithGatherAndSlicePass,
+    )); // OperationConversion:21 — MILE-51 DSIE: TRANSLATED
+        // (MoveConvertBeforeGather — the attention-mask chain's f16->i8
+        // bridge sinks below the Gather at Reshape_12.pre_gather, the
+        // reference's own pre-[93] mask-chain form; MoveConvertAfterGather
+        // translated alongside; the Slice-rooted hoists are recorded
+        // no-fires on every gated graph — the pass's module doc)
+    v.push(gap(
+        "IE.merge-fully-connected",
+        "dialect/IE/transforms/passes/merge_fully_connected.cpp",
+    ));
     v.push(pass(ConvertMatMulToConvPass)); // OperationConversion:20 — corpus no-op (matcher)
                                            // OperationConversion:21-23 (pipelines.cpp:447-448) — ConvertFCToConv,
                                            // gated by enableConvertFCToConv (passes.td:1337-1339, default TRUE).
@@ -1943,10 +1945,15 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.swap-fake-quant-with-reshape-and-strided-slice",
         "dialect/IE/transforms/passes/swap_fq_with_reshape_and_strided_slice.cpp (:30)",
     ));
-    v.push(gap(
-        "IE.swap-convert-with-reshape-kind-ops",
-        "dialect/IE/transforms/passes/swap_convert_with_reshape_kind_ops.cpp (:31)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::swap_convert_with_reshape_kind_ops::SwapConvertWithReshapeKindOpsPass,
+    )); // :31 — MILE-51 DSIE: TRANSLATED
+        // (PropagateConvertToFuseConverter — the attention-mask chain's
+        // Convert(si64->f16) + Convert(f16->i8) pair fuses FORWARD through
+        // the reshape pair into the single Convert(si64->i8)@.forward head
+        // with the middle retyped i8, the reference's own IE-exit mask
+        // chain; OpSwapConverter + EliminateConvertRoundTrip translated
+        // alongside)
     v.push(gap(
         "IE.align-scales",
         "dialect/IE/transforms/passes/align_scales.cpp (:33, enableAlignScales default TRUE)",
