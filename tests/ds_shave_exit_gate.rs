@@ -602,11 +602,12 @@ fn shave_exit_census_gate() {
     // materialize more const windows) — the gate's walk budget
     // 16G/18G -> 19G/24G.
     assert!(
-        stdout2.contains("BLOB EMITTED 1530471000 bytes"),
-        "the LLM blob emission changed — expected 1530471000 bytes (the \
-         recorded mile-45 state: the \
-         15 kind mismatches closed + the cost vector applies + the \
-         placement cascade converges + the pallet gap closed — see (j.50))"
+        stdout2.contains("BLOB EMITTED 1530478744 bytes"),
+        "the LLM blob emission changed — expected 1530478744 bytes (the \
+         round-5 state: the mask chain's two GAP passes translated — \
+         MoveConvertBeforeGather + PropagateConvertToFuseConverter — the \
+         IE-exit census gate PASSES and the blob is the golden's exact \
+         size; see docs/data/census/ds51-run2-blob-diff.txt)"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -635,7 +636,7 @@ fn shave_exit_census_gate() {
          (docs/data/census/ds43-blob-diff.txt)"
     );
     assert!(
-        stdout3.contains("a=1530471000 bytes b=1530478744 bytes"),
+        stdout3.contains("a=1530478744 bytes b=1530478744 bytes"),
         "the blob diff byte counts changed"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference
@@ -686,6 +687,24 @@ fn shave_exit_census_gate() {
     // chains where ours carried ['present.0.key'] alone; the section
     // is now byte-identical, first divergence at +616976 GONE — see
     // docs/data/census/ds42-blob-diff.txt + (j.47))
+    // MILE-51 RE-PIN: the blob 1530471000 -> 1530478744 (THE MASK
+    // CHAIN'S TWO GAP PASSES TRANSLATED — member 82
+    // IE.swap-operations-with-gather-and-slice's MoveConvertBeforeGather
+    // sinks the f16->i8 bridge below the Gather at Reshape_12.pre_gather;
+    // member 145 IE.swap-convert-with-reshape-kind-ops's
+    // PropagateConvertToFuseConverter fuses the si64->f16 + f16->i8 pair
+    // FORWARD into the single si64->i8 head with the middle retyped i8
+    // — the reference's own IE-exit mask chain; the IE-EXIT CENSUS GATE
+    // FLIPS TO PASS (the +1 IE.Convert closed), the +131 spill DMAs +
+    // +132 spill barriers + the shave.params/range/invocation +
+    // workItem/mapped_inference/bootstrap deltas are ALL GONE, the
+    // blob is the golden's exact size, and the ledger 13 -> 7
+    // size-exact content deltas: buffer.Constant @+176960,
+    // managedBarrier @+1396, task.dma.0.0 @+39496, task.dma.0.1
+    // @+4096 + their rela symtabs — the FeasibleMemoryScheduler's
+    // step-2 order + scan free-list surface, with the mask DMA now at
+    // the reference's own [101376,102527] — see
+    // docs/data/census/ds51-run2-blob-diff.txt)
     assert!(
         stdout3
             .lines()
@@ -693,15 +712,13 @@ fn shave_exit_census_gate() {
         "MetadataSection diverged — the Result tensor-name union regressed"
     );
     assert_eq!(
-        diff_sections, 13,
-        "the staged-diff section ledger changed — expected 13 diverging \
-         sections of 158 (the mile-49 state: the sin/cos twin order fixed \
-         — MoveReorderBeforeEltwiseOp's clone emission advances its \
-         insertion point, the FA-entry exec table EXACT at [58..62] = \
-         [cat, cat, sin-DMA, sin-SW, cos-SW], shave.text + \
-         task.shave.range.0.0 + rela.shave.params now OK; the remainder = \
-         the layer-0 attention-mask chain + the two barrier +1 deficits); \
-         an owner closed or a new divergence opened"
+        diff_sections, 7,
+        "the staged-diff section ledger changed — expected 7 diverging \
+         sections of 158 (the round-5 state: all size-equal payload-only \
+         deltas — buffer.Constant + managedBarrier + the two task.dma \
+         sections + their rela symtabs; the FeasibleMemoryScheduler's \
+         step-2 list-schedule order and the scan's free-list reuse own \
+         the remainder); an owner closed or a new divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

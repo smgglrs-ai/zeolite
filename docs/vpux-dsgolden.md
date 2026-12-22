@@ -6210,3 +6210,66 @@ blob-visible path); the LLM walk deterministic (two fresh runs, sha256
 3eecd224734233d609550f4992f670e60d2d88f74ea06e50046fc8f91bda6486);
 `zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
 clean. The blob: 1530529552 (ref 1530478744).
+
+### (j.54) MILE-51 / ROUND-5 — THE RESUMPTION: the STOPNOTE's cpfp theory RETIRED by the reference's own boundary dump; the mask chain's TWO GAP PASSES translated (MoveConvertBeforeGather + PropagateConvertToFuseConverter); the IE-exit census gate FLIPS TO PASS, the blob reaches the golden's EXACT size, and the ledger collapses 21 -> 7 size-equal sections
+
+**(a) THE THEORY RETIRED**: the halt's named root — our
+convert-precision-to-fp legality for IE.Convert — is disproven by the
+reference's own boundaries (ds51-probe1-BEFORE_AFTER.ir, 44.3 GB over
+60 canonicalizer/i32/UseUserPrecision boundaries,
+scripts/ds46-ref-ir.sh): the reference's post-cpfp mask chain is
+BYTE-IDENTICAL to ours (the si64->i8 + materialized i8->f16 pair, the
+f16 detour through the Gather, the f16->i8 bridge after the reshape),
+and its member-73 canonicalizer fuses the head to si64->f16 exactly as
+ours does. The legality reading missed that the reference ALSO marks
+IE.Convert legal — inside runConvertPrecision
+(IE/utils/convert_op_types.cpp:196-198), the shared helper every
+conversion run goes through.
+
+**(b) THE REAL ROOT — two GAP passes** (commit 8081c7c, both 1:1):
+member 82 IE.swap-operations-with-gather-and-slice's
+MoveConvertBeforeGather (:246-352) sinks the f16->i8 bridge below the
+Gather at `.pre_gather` (pinned at the probe's member-93 boundary);
+member 145 IE.swap-convert-with-reshape-kind-ops's
+PropagateConvertToFuseConverter (:152-345) fuses the si64->f16 +
+f16->i8 pair FORWARD through the reshape pair (Gather is a propagation
+hop, `canPropagateThroughOp` :57-62) into the single si64->i8 head at
+`.forward` with the middle retyped i8 (pinned at the member-150
+boundary — the printed `to/Convert_…{dst=i8}` first-NameLoc matching).
+Translated alongside: MoveConvertAfterGather (:177-244) + the pass's
+thirteen Slice-rooted hoists RECORDED as evidenced no-fires (the
+corpus byte gates and the qwen full-blob gate are green with the pass
+ABSENT — the reference's own runs of those patterns changed nothing on
+any gated graph), and OpSwapConverter (:104-149) +
+EliminateConvertRoundTripThroughReshapeAndSlice (:359-457).
+
+**(c) THE CONVERGENCE**: IE-EXIT CENSUS GATE PASS (the +1 IE.Convert
+closed); blob 1530529552 -> **1530478744 — the golden's EXACT size**;
+the ledger 21 -> **7 sections, ALL size-equal payload-only**
+(buffer.Constant @+176960, managedBarrier @+1396, task.dma.0.0
+@+39496, task.dma.0.1 @+4096 + their rela symtabs;
+docs/data/census/ds51-run2-blob-diff.txt); the +131 spill DMA / +132
+spill barrier population GONE (task.dma/shave/params/range/invocation/
+workItem/mapped_inference/bootstrap all SIZE-EXACT or OK); the mask
+DMA at the reference's own **[101376,102527]**; every walk census gate
+PASSES (IE/NCE/SHAVE/DHW-ENTRY/DHW-EXIT/BUFFERIZE).
+
+**(d) THE REMAINDER — the ds50 NEXT ladder, now with a clean oracle**:
+the addr-join deltas 170 -> 113, one uniform class (every layer's MLP
+Swish/Multiply [17920-B] at the high CMX region vs the ref's low
+per-layer reuse) + the rotary Sin's 256-B placement gap — the step-2
+list-schedule order + the scan's free-list
+(compareHeapOrderWhenCycleMatch feasible_memory_scheduler.cpp:116-143,
+insertMemoryControlEdges :827-835). The oracle regenerated this
+session (ds50-catb-BEFORE.ir, 744 MB, 11,575 DeclareBuffers — the
+Dec-8 copy had been pruned); instruments: ds51-run2's ce/sched traces
++ scripts/ds51-{addr-join,first-div}.py + scripts/ds50-sched-diff.py
+(needs our BT49 dump — one more walk).
+
+GATES: cargo test --release --test vpux_gate_check 10/10 (the five
+corpus byte gates GREEN); `zeolite blob` sha256 795525b2…c96 EXACT
+(fresh path); the qwen full-blob gate IDENTICAL (1530556736 bytes,
+--ignored); the ds_* boundary gates re-pinned to the round-5 state
+(ds_shave_exit_gate: BLOB EMITTED 1530478744 + the 7-section ledger)
+and run --ignored; 26/26 new unit tests; fmt clean. Report:
+docs/vpux-ds51-report.md.
