@@ -59,8 +59,10 @@ members appear only as ABSENT below).
 ## 4. THE VERDICT — every supply pass classified (533 unique)
 
 > **STAGE54 REFRESH (2026-12-22):** the committed census files are the
-> current machine state — supply-matched translated **154 (28.9%)**,
-> translated-emitter 10, proven no-ops 61, **gap 154 (loud)**,
+> current machine state — supply-matched translated **166 (31.1%)** (rounds
+> 1-4: two reference builders fully closed — buildAdjustForVU +
+> buildConvertToEfficientOps),
+> translated-emitter 10, proven no-ops 61, **gap 144 (loud)**,
 > ABSENT **150** (the silently-absent class; 53 of those gated-dead →
 > 97 unconditionally reachable). **buildAdjustForVPUPipeline is FULLY
 > translated** — the first reference builder at complete coverage
