@@ -1278,7 +1278,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // transposed-conv-to-groupconv (:389 — the 5D filter's 4D
     // reshape + the DIRECT depthwise path + the stride-1 GroupConv
     // carrying the groups) = 140
-    assert_eq!(translated, 140, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 4): + IE.convert-group-
+    // transposed-conv-to-transposed-conv (:392 — the SE-path
+    // splitter: per-group TransposedConvs + the C-axis Concat, or the
+    // block-diagonal depthwise form; no-op without the SEPtrs
+    // option) = 141
+    assert_eq!(translated, 141, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

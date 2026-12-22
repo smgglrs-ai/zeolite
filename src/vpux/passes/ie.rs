@@ -1748,13 +1748,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     )); // :391 — the SECOND legalize-dilated-conv run: legalize the
         // dilated Convs/GroupConvs the two conversion passes above
         // introduce (E#222712; the same Pass type as :382)
-    v.push(gap(
-        "IE.convert-group-transposed-conv-to-transposed-conv",
-        "dialect/IE/transforms/passes/convert_grouptransposedconv_to_transposedconv.cpp (pipelines.cpp:392)",
-    ));
-    // :393 — convert-groupconv-to-conv (the AdjustForVU site) — the
-    // standalone gap above sits at the buildConvertToEfficientOps site;
-    // this second mention rides the same untranslated pass
+    v.push(pass(
+        crate::vpux::passes::convert_grouptransposedconv_to_transposedconv::ConvertGroupTransposedConvToTransposedConvPass,
+    )); // :392 — the SE-path splitter: a GroupTransposedConv the SE
+        // model CLAIMS (the REVERSE gate of :388/:389) becomes
+        // per-group TransposedConvs + the C-axis Concat (the
+        // non-depthwise arm) or the block-diagonal weights const +
+        // ONE TransposedConv (the depthwise arm); with the option off
+        // (the corpus form) the pass is a no-op
     v.push(gap(
         "IE.convert-groupconv-to-conv<b>",
         "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp (pipelines.cpp:393 — the AdjustForVU site)",

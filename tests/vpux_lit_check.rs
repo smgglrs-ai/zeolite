@@ -357,6 +357,7 @@ include!("lit/convert_upsampling_to_strided_concat_table.rs");
 include!("lit/legalize_dilated_conv_table.rs");
 include!("lit/convert_transposedconv_to_conv_table.rs");
 include!("lit/convert_grouptransposedconv_to_groupconv_table.rs");
+include!("lit/convert_grouptransposedconv_to_transposedconv_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -498,6 +499,24 @@ fn convert_group_transposed_conv_to_groupconv_family() {
             &mut zeolite::vpux::passes::convert_grouptransposedconv_to_groupconv::ConvertGroupTransposedConvToGroupConvPass,
         ],
         6,
+    );
+}
+
+#[test]
+fn convert_group_transposed_conv_to_transposed_conv_family() {
+    // the reference RUN line (the 37XX_40XX_50XX_60XX file — the
+    // pass's only lit coverage): --init-compiler="...
+    // enable-se-ptrs-operations=true"
+    // --convert-group-transposed-conv-to-transposed-conv --canonicalize
+    family_gate_opts(
+        "convert-group-transposed-conv-to-transposed-conv",
+        CONVERT_GROUPTRANSPOSEDCONV_TO_TRANSPOSEDCONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_grouptransposedconv_to_transposedconv::ConvertGroupTransposedConvToTransposedConvPass,
+            &mut CanonicalizerPass,
+        ],
+        5,
+        &|_| vec![("EnableSEPtrsOperations", "true")],
     );
 }
 

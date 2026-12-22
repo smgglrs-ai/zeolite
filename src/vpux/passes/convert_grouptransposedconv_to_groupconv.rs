@@ -35,11 +35,10 @@
 
 use crate::vpux::dialect::ie::{create_or_fold_reshape, take_op_loc};
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::convert_nearest_to_broadcast_or_strided_concat::has_enable_se_ptrs_operations;
 use crate::vpux::passes::convert_transposedconv_to_conv::{
-    create_upsampling, nce_is_attrs_supported, se_transposed_conv_is_supported,
+    create_upsampling, se_transposed_conv_is_supported,
 };
 use crate::vpux::passes::drivers::walk_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
@@ -52,8 +51,8 @@ const GROUP_TRANSPOSED_CONVOLUTION: fn() -> OpName =
 /// (transposed_convolution_utils.hpp:30-34): [G, C_OUT, C_IN, KY, KX].
 const GROUPS_DIM: usize = 0;
 const C_OUT_DIM: usize = 1;
-const KY_DIM: usize = 3;
-const KX_DIM: usize = 4;
+const _KY_DIM: usize = 3;
+const _KX_DIM: usize = 4;
 
 /// int-array attr read; the op's attrs are required.
 fn int_array(ctx: &IrContext, op: OpId, key: &str) -> Result<Vec<i64>, String> {
@@ -342,7 +341,7 @@ impl RewritePattern for GroupTransposedConvConverter {
             // generic path
         }
         // (:162-166) — the generic path's upsampling (the GROUP form)
-        let mut padding_output = create_upsampling(
+        let padding_output = create_upsampling(
             rw,
             op,
             &take_op_loc(rw.ctx, op, "upscale_in"),
@@ -432,7 +431,7 @@ impl Pass for ConvertGroupTransposedConvToGroupConvPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
     use crate::vpux::ir::{BlockId, OpBuilder};
 
     fn ty(shape: Vec<i64>, elem: ElemType) -> NdType {

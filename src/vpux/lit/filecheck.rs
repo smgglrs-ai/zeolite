@@ -319,6 +319,25 @@ pub struct MiniRegex {
 }
 
 impl MiniRegex {
+    /// The ANCHORED capture form (`%.+` — FileCheck's `[[NAME:%.+]]`
+    /// regex bodies): a run of fixed chars followed by ONE any-char
+    /// repeat. Some((prefix, min, max)) — the prefix matches
+    /// literally, the remainder window is the repeat; no per-end
+    /// re-match needed.
+    fn anchored_any_repeat(&self) -> Option<(Vec<char>, u32, Option<u32>)> {
+        let mut prefix = Vec::new();
+        for p in &self.pieces[..self.pieces.len().saturating_sub(1)] {
+            match p {
+                Piece::Atom(Atom::Char(c)) => prefix.push(*c),
+                _ => return None,
+            }
+        }
+        match self.pieces.last()? {
+            Piece::Repeat(Atom::Any, min, max) => Some((prefix, *min, *max)),
+            _ => None,
+        }
+    }
+
     pub fn parse(s: &str) -> Result<MiniRegex, String> {
         let chars: Vec<char> = s.chars().collect();
         let (pieces, i) = Self::parse_seq(&chars, 0)?;
@@ -516,6 +535,38 @@ fn match_at(
                 rec(&segs[1..], line, p, vars, out)
             }
             Segment::Regex(r, name) => {
+                // fast path: the ANCHORED capture form (`%.+` —
+                // FileCheck's `[[NAME:%.+]]` bodies): the char prefix
+                // matches literally, the remainder window is the
+                // Any-repeat — no re-match per end (the general loop
+                // below is quadratic on the huge single-line dense
+                // literals the reference's own mlir prints — a
+                // 64x64x4x4 f16 const is one ~800 KB line)
+                if let Some((prefix, min, max)) = r.anchored_any_repeat() {
+                    let min = min as usize;
+                    if line.len() >= pos + prefix.len()
+                        && line[pos..pos + prefix.len()] == prefix[..]
+                    {
+                        let body = pos + prefix.len();
+                        for end in (body..=line.len()).rev() {
+                            let n = end - body;
+                            if n < min {
+                                break;
+                            }
+                            if max.map(|m| n > m as usize).unwrap_or(false) {
+                                continue;
+                            }
+                            if let Some(next) = rec(&segs[1..], line, end, vars, out) {
+                                if let Some(name) = name {
+                                    let text: String = line[pos..end].iter().collect();
+                                    out.push((name.clone(), text));
+                                }
+                                return Some(next);
+                            }
+                        }
+                    }
+                    return None;
+                }
                 // greedy backtracking over the regex prefix match
                 // (bounded: try the longest match first up to line end)
                 for end in (pos..=line.len()).rev() {
@@ -564,6 +615,38 @@ fn search_in_line_from(
     from: usize,
     vars: &HashMap<String, String>,
 ) -> Option<(usize, Vec<(String, String)>)> {
+    // a LEADING anchored capture (`%.+` — the `[[NAME:%.+]]` bodies)
+    // only needs trying at the columns its char PREFIX matches: any
+    // later match position is subsumed by an earlier prefix
+    // occurrence (the Any-repeat window absorbs the gap), and every
+    // candidate attempt is linear in the line — the per-column
+    // rescan is quadratic on the reference's own ~800 KB dense
+    // lines.
+    if let Some(Segment::Regex(r, _)) = pat.segments.first() {
+        if let Some((prefix, min, _)) = r.anchored_any_repeat() {
+            if min >= 1 && !prefix.is_empty() && from + prefix.len() <= line.len() {
+                let mut start = from;
+                while start + prefix.len() <= line.len() {
+                    if line[start..start + prefix.len()] == prefix[..] {
+                        if let Some((end, new_vars)) = match_at(pat, &line[start..], vars) {
+                            return Some((start + end, new_vars));
+                        }
+                    }
+                    start += 1;
+                }
+                return None;
+            }
+            if min >= 1 && prefix.is_empty() {
+                // a bare leading `.+` subsumes every later start
+                // column (the leftmost match IS at `from`)
+                if from <= line.len() {
+                    return match_at(pat, &line[from..], vars)
+                        .map(|(end, new_vars)| (from + end, new_vars));
+                }
+                return None;
+            }
+        }
+    }
     for start in from..=line.len() {
         if let Some(r) = match_at(pat, &line[start..], vars) {
             return Some((start + r.0, r.1));

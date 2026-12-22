@@ -1103,11 +1103,8 @@ mod tests {
                 crate::vpux::ir::types::MemoryKind::DDR,
             );
             let ro = b.create(N::new("IE", "Reorder"), vec![arg], vec![out_ty], body);
-            b.ctx().set_attr(
-                ro,
-                "dst_order",
-                Attribute::Opaque("#NHWC".into()),
-            );
+            b.ctx()
+                .set_attr(ro, "dst_order", Attribute::Opaque("#NHWC".into()));
             let rv = b.ctx().op(ro).results[0];
             b.create(N::new("func", "return"), vec![rv], vec![], body);
         }
