@@ -1554,7 +1554,9 @@ fn lit_add_biases(transforms: &Attribute) -> Vec<f64> {
 // through the reshape.
 // ---------------------------------------------------------------------------
 
-mod swap_ar_subview {
+// pub(crate): the const_transforms compose engine's AffineReshape
+// swap arm (prepareAffineReshapeSwap) is this same algorithm.
+pub(crate) mod swap_ar_subview {
     /// affine_reshape.cpp:204-207 sub2ind (row-major linear index).
     fn sub2ind(shape: &[i64], sub: &[i64]) -> i64 {
         let mut idx = 0i64;

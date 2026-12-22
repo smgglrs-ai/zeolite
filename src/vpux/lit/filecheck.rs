@@ -605,7 +605,7 @@ fn search_in_line(
     pat: &CompiledPattern,
     line: &[char],
     vars: &HashMap<String, String>,
-) -> Option<(usize, Vec<(String, String)>)> {
+) -> Option<(usize, usize, Vec<(String, String)>)> {
     search_in_line_from(pat, line, 0, vars)
 }
 
@@ -614,7 +614,7 @@ fn search_in_line_from(
     line: &[char],
     from: usize,
     vars: &HashMap<String, String>,
-) -> Option<(usize, Vec<(String, String)>)> {
+) -> Option<(usize, usize, Vec<(String, String)>)> {
     // a LEADING anchored capture (`%.+` — the `[[NAME:%.+]]` bodies)
     // only needs trying at the columns its char PREFIX matches: any
     // later match position is subsumed by an earlier prefix
@@ -629,7 +629,7 @@ fn search_in_line_from(
                 while start + prefix.len() <= line.len() {
                     if line[start..start + prefix.len()] == prefix[..] {
                         if let Some((end, new_vars)) = match_at(pat, &line[start..], vars) {
-                            return Some((start + end, new_vars));
+                            return Some((start, start + end, new_vars));
                         }
                     }
                     start += 1;
@@ -641,7 +641,7 @@ fn search_in_line_from(
                 // column (the leftmost match IS at `from`)
                 if from <= line.len() {
                     return match_at(pat, &line[from..], vars)
-                        .map(|(end, new_vars)| (from + end, new_vars));
+                        .map(|(end, new_vars)| (from, from + end, new_vars));
                 }
                 return None;
             }
@@ -649,7 +649,7 @@ fn search_in_line_from(
     }
     for start in from..=line.len() {
         if let Some(r) = match_at(pat, &line[start..], vars) {
-            return Some((start + r.0, r.1));
+            return Some((start, start + r.0, r.1));
         }
     }
     None
@@ -808,7 +808,7 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                         lines
                             .get(start)
                             .and_then(|l| search_in_line_from(&c, l, from_col, &vars))
-                            .map(|(end, new_vars)| (start, end, new_vars))
+                            .map(|(_s, end, new_vars)| (start, end, new_vars))
                     } else if let (Some(pl), pc) = (prev_end_line, prev_end_col) {
                         // FileCheck's plain CHECK continues right after
                         // the previous match (same line allowed)
@@ -906,8 +906,42 @@ fn find_from(
     vars: &HashMap<String, String>,
 ) -> Option<(usize, usize, Vec<(String, String)>)> {
     for li in from..lines.len() {
-        if let Some((end, new_vars)) = search_in_line(pat, &lines[li], vars) {
+        if let Some((_start, end, new_vars)) = search_in_line(pat, &lines[li], vars) {
             return Some((li, end, new_vars));
+        }
+    }
+    None
+}
+
+/// find_from with the FileCheck DAG non-overlap rule: a CHECK-DAG
+/// group's matches "may not overlap" (two identical DAG patterns bind
+/// DISTINCT occurrences — the later one keeps scanning past the
+/// earlier match's end). `consumed` carries the group's matched
+/// (line, start, end) ranges so far.
+fn find_from_excl(
+    pat: &CompiledPattern,
+    lines: &[Vec<char>],
+    from: usize,
+    vars: &HashMap<String, String>,
+    consumed: &[(usize, usize, usize)],
+) -> Option<(usize, usize, usize, Vec<(String, String)>)> {
+    for li in from..lines.len() {
+        let mut from_col = 0usize;
+        loop {
+            let line = &lines[li];
+            let Some((start, end, new_vars)) = search_in_line_from(pat, line, from_col, vars)
+            else {
+                break;
+            };
+            let overlaps = consumed
+                .iter()
+                .any(|&(cl, cs, ce)| cl == li && start < ce && cs < end);
+            if !overlaps {
+                return Some((li, start, end, new_vars));
+            }
+            // the next candidate starts at/after the rejected match's
+            // end (any earlier start overlaps it)
+            from_col = end;
         }
     }
     None
@@ -926,12 +960,14 @@ fn find_from_pos(
     vars: &HashMap<String, String>,
 ) -> Option<(usize, usize, Vec<(String, String)>)> {
     if from_line < lines.len() {
-        if let Some((end, new_vars)) = search_in_line_from(pat, &lines[from_line], from_col, vars) {
+        if let Some((_start, end, new_vars)) =
+            search_in_line_from(pat, &lines[from_line], from_col, vars)
+        {
             return Some((from_line, end, new_vars));
         }
     }
     for li in from_line + 1..lines.len() {
-        if let Some((end, new_vars)) = search_in_line(pat, &lines[li], vars) {
+        if let Some((_start, end, new_vars)) = search_in_line(pat, &lines[li], vars) {
             return Some((li, end, new_vars));
         }
     }
@@ -953,6 +989,8 @@ fn run_dag(
     let mut vars = vars.clone();
     let mut last = from;
     let mut anchor: Option<(usize, usize)> = None;
+    // the group's matched ranges — FileCheck's DAG non-overlap rule
+    let mut consumed: Vec<(usize, usize, usize)> = Vec::new();
     let mut remaining: Vec<(usize, CompiledPattern)> =
         group.iter().map(|(i, c)| (*i, clone_pat(c))).collect();
     while !remaining.is_empty() {
@@ -960,8 +998,11 @@ fn run_dag(
         let mut next = Vec::new();
         for (idx, (di, pat)) in remaining.drain(..).enumerate() {
             let _ = idx;
-            if let Some((li, end, new_vars)) = find_from(&pat, lines, from, &vars) {
+            if let Some((li, _start, end, new_vars)) =
+                find_from_excl(&pat, lines, from, &vars, &consumed)
+            {
                 vars.extend(new_vars);
+                consumed.push((li, _start, end));
                 last = last.max(li + 1);
                 if anchor.map(|(al, _)| li >= al).unwrap_or(true) {
                     anchor = Some((li, end));
@@ -1119,6 +1160,35 @@ mod tests {
         assert!(run("b\na\nc\n", &["CHECK-DAG: a", "CHECK-DAG: b", "CHECK: c"]).is_ok());
         assert!(run("a\nb\nc\n", &["CHECK-DAG: b", "CHECK-DAG: a", "CHECK: c"]).is_ok());
         assert!(run("a\nz\nc\n", &["CHECK-DAG: b", "CHECK-DAG: a", "CHECK: c"]).is_err());
+    }
+
+    #[test]
+    fn check_dag_no_overlap() {
+        // FileCheck's DAG groups: matches may not overlap — two
+        // identical patterns bind DISTINCT occurrences (the
+        // convert-groupconv-to-conv family's per-axis FQ bound consts)
+        assert!(run(
+            "%1 = const\n%2 = const\n%3 = FQ(%2)\n",
+            &[
+                "CHECK-DAG: [[A:%.+]] = const",
+                "CHECK-DAG: [[B:%.+]] = const",
+                "CHECK: FQ([[B]])"
+            ]
+        )
+        .is_ok());
+        // the SECOND capture must be the distinct second const, not a
+        // re-bind of the first
+        assert!(run(
+            "%1 = const\n%2 = const\n%3 = FQ(%1)\n",
+            &[
+                "CHECK-DAG: [[A:%.+]] = const",
+                "CHECK-DAG: [[B:%.+]] = const",
+                "CHECK: FQ([[B]])"
+            ]
+        )
+        .is_err());
+        // non-overlapping matches on ONE line stay legal
+        assert!(run("a b a b\n", &["CHECK-DAG: a", "CHECK-DAG: a"]).is_ok());
     }
 
     #[test]

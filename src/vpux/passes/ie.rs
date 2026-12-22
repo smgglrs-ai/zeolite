@@ -1662,12 +1662,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::resolve_scatter_update_by_transpose::ResolveScatterUpdateByTransposePass,
     ));
-    for (id, cite) in [(
-        "IE.convert-groupconv-to-conv",
-        "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp",
-    )] {
-        v.push(gap(id, cite));
-    }
+    // stage54-adjvpu FLIP: IE.convert-groupconv-to-conv — TRANSLATED
+    // (the buildConvertToEfficientOps member, pipelines.cpp:498; the
+    // reference runs the pass here AND at :393 below — the same Pass
+    // type at both, the CanonicalizerPass precedent)
+    v.push(pass(
+        crate::vpux::passes::convert_groupconv_to_conv::ConvertGroupConvToConvPass,
+    ));
     v.push(pass(
         crate::vpux::passes::swap_operations::SwapOperationsPass,
     )); // :500 — the third swap site ("Required to avoid performance
@@ -1756,10 +1757,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         // non-depthwise arm) or the block-diagonal weights const +
         // ONE TransposedConv (the depthwise arm); with the option off
         // (the corpus form) the pass is a no-op
-    v.push(gap(
-        "IE.convert-groupconv-to-conv<b>",
-        "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp (pipelines.cpp:393 — the AdjustForVU site)",
-    ));
+        // stage54-adjvpu FLIP: IE.convert-groupconv-to-conv<b> — TRANSLATED
+        // (the AdjustForVU member, pipelines.cpp:393; the same Pass type
+        // as the buildConvertToEfficientOps :498 site above — the reference
+        // runs the pass twice)
+    v.push(pass(
+        crate::vpux::passes::convert_groupconv_to_conv::ConvertGroupConvToConvPass,
+    )); // :393
     v.push(pass(
         crate::vpux::passes::convert_upsampling_to_strided_concat::ConvertUpsamplingToStridedConcatPass,
     )); // :394 — the upsampling unwrap: the per-axis [input, zeros]

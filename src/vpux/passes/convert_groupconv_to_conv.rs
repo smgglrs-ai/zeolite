@@ -1,24 +1,28 @@
 //! `IE::createConvertGroupConvToConvPass` — dialect/IE/transforms/
 //! passes/convert_groupconv_to_conv.cpp (733 l), 1:1.
 //!
-//! STATUS (round 3, session end): DRAFT — TRANSLATED BUT NOT YET
-//! REGISTERED (mod.rs), NOT WIRED (the :393 + buildConvertToEfficient
-//! Ops slots both still gap markers), and NOT LIT-ARBITRATED (the
-//! ported convert_groupconv_to_conv.mlir sits in tests/lit/data/
-//! convert-groupconv-to-conv/ with an empty bootstrap table). The
-//! three patterns are transcribed (the Multiply converter, the
-//! SingleConv const-transform arm with the FQ pad consts, the
-//! MultiConv slice arm) with the canConvertGroupConvToConv gate
-//! (incl. the NCEDepthConv support surface + the HandleLargePads
-//! projection); the unit tests cover the plain SingleConv, the DW
-//! decline, and the MultiConv fallback. REMAINING WORK: register in
-//! mod.rs, run the lit bootstrap (the FQ + AffineReshape composition
-//! cases may need the ContentAttr compose machinery the canonicalizer
-//! carries — try_swap_subview_before_affine_reshape), record Findings
-//! where the AR-wrapped transform composition diverges (never weaken
-//! a CHECK), wire BOTH pinned slots (:393 + the earlier
-//! IE.convert-groupconv-to-conv site), bump the wave4 pin +2, full
-//! suite + blob + fmt, commit.
+//! STATUS (stage54-adjvpu): COMPLETE — registered (mod.rs), wired at
+//! BOTH pinned slots (pipelines.cpp:393 the AdjustForVU member +
+//! :498 the buildConvertToEfficientOps member; ONE Pass type at both,
+//! the CanonicalizerPass precedent), lit-arbitrated 17/17 VERBATIM
+//! (the base file runs at the NPU4000 pin; the 50XX+ sibling does
+//! not), and the wave4 translated pin flipped 141 -> 143.
+//!
+//! THE COMPOSE ENGINE: the per-group weights windows ride
+//! `const_transforms` — the 1:1 model of the reference's ContentAttr
+//! LazyFolding optimization stack (addTransformation + the default
+//! optimization list: fuseConsecutiveTransformations,
+//! moveSubViewBefore with the prepareReshapeSwap/preparePadWithZero-
+//! Swap/prepareAffineReshapeSwap translations, moveReshapeBefore).
+//! The SingleConv arm composes through ContentSetup exactly as the
+//! reference does (the producer reshape, then the subview, then the
+//! padWithZero/const-pad split); the MultiConv arm's slices are
+//! createOrFold forms (IE::SliceOp::fold — Slice over a const clones
+//! the const with the composed SubView chain, everything else
+//! materializes the IE.Slice). The quant surface: getFQAxisIndex's
+//! output_low fallback (quantization.cpp:525-557) and the levels=255
+//! storage arm (utils/quantization.cpp:900-975 — the [-127, 127]
+//! signed interval) live in split_fake_quant.rs / here.
 //!
 //! The pipeline position: TWO sites — the AdjustForVU member
 //! (pipelines.cpp:393, after ConvertGroupTransposedConvToTransposed
@@ -56,7 +60,7 @@
 //! The driver: mlir::walkAndApplyPatterns — the walk driver, the
 //! substrate's drivers::walk_and_apply_patterns.
 
-use crate::vpux::dialect::ie::{take_op_loc};
+use crate::vpux::dialect::ie::take_op_loc;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
@@ -193,7 +197,12 @@ fn can_become_nce_depth_conv_after_handle_large_pads(
 /// canConvertGroupConvToConv calls: the shape/pad gates +
 /// isAttrsSupported over the dilated kernel + the alignment arms the
 /// alignment-mode flags enable inside isNCEDepthConvSupported.
-fn nce_depth_conv_is_supported(ctx: &IrContext, op: OpId, filter_shape: &[i64], input_shape: &[i64]) -> bool {
+fn nce_depth_conv_is_supported(
+    ctx: &IrContext,
+    op: OpId,
+    filter_shape: &[i64],
+    input_shape: &[i64],
+) -> bool {
     let output_shape = ctx.value(ctx.op(op).results[0]).ty.shape.raw().to_vec();
     if input_shape.len() != 4 || output_shape.len() != 4 {
         return false;
@@ -228,8 +237,8 @@ fn nce_depth_conv_is_supported(ctx: &IrContext, op: OpId, filter_shape: &[i64], 
     let output_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
     let input_alignment = nce_alignment(input_ty.elem_type);
     let output_alignment = nce_alignment(output_ty.elem_type);
-    let ic_aligned = filter_shape[FILTER_IC] == 1
-        && is_aligned_act_type(input_shape, input_alignment);
+    let ic_aligned =
+        filter_shape[FILTER_IC] == 1 && is_aligned_act_type(input_shape, input_alignment);
     let oc_aligned = output_shape[1] % output_alignment == 0 || output_shape[1] == 1;
     ic_aligned && oc_aligned
 }
@@ -275,8 +284,10 @@ fn conv_out_type(
 ) -> NdType {
     let input_shape = ctx.value(input).ty.shape.raw().to_vec();
     let filter_shape = ctx.value(filter).ty.shape.raw().to_vec();
-    let oh = (input_shape[2] + pads_begin[0] + pads_end[0] - filter_shape[2]).div_euclid(strides[0]) + 1;
-    let ow = (input_shape[3] + pads_begin[1] + pads_end[1] - filter_shape[3]).div_euclid(strides[1]) + 1;
+    let oh =
+        (input_shape[2] + pads_begin[0] + pads_end[0] - filter_shape[2]).div_euclid(strides[0]) + 1;
+    let ow =
+        (input_shape[3] + pads_begin[1] + pads_end[1] - filter_shape[3]).div_euclid(strides[1]) + 1;
     let mut out_ty = ctx.value(input).ty.clone();
     out_ty.shape = Shape(vec![input_shape[0], filter_shape[0], oh, ow]);
     out_ty
@@ -290,7 +301,8 @@ fn create_concat_op(
     inputs: Vec<ValueId>,
     axis: usize,
 ) -> Result<ValueId, String> {
-    let out_ty = crate::vpux::passes::convert_pad_to_concat::infer_concat_out_type(rw.ctx, &inputs, axis)?;
+    let out_ty =
+        crate::vpux::passes::convert_pad_to_concat::infer_concat_out_type(rw.ctx, &inputs, axis)?;
     let concat = rw.create_before(anchor, OpName::new("IE", "Concat"), inputs, vec![out_ty]);
     rw.ctx.op_mut(concat).loc = Some(loc.to_string());
     rw.ctx.set_attr(
@@ -315,13 +327,65 @@ fn create_slice_op(
 ) -> ValueId {
     let mut out_ty = rw.ctx.value(input).ty.clone();
     out_ty.shape = Shape(sizes.to_vec());
-    let slice = rw.create_before(anchor, OpName::new("IE", "Slice"), vec![input], vec![out_ty]);
+    let slice = rw.create_before(
+        anchor,
+        OpName::new("IE", "Slice"),
+        vec![input],
+        vec![out_ty],
+    );
     rw.ctx.op_mut(slice).loc = Some(loc.to_string());
-    rw.ctx
-        .set_attr(slice, "static_offsets", Attribute::IntArray(offsets.to_vec()));
+    rw.ctx.set_attr(
+        slice,
+        "static_offsets",
+        Attribute::IntArray(offsets.to_vec()),
+    );
     rw.ctx
         .set_attr(slice, "static_sizes", Attribute::IntArray(sizes.to_vec()));
     rw.ctx.op(slice).results[0]
+}
+
+/// IE::SliceOp::create (the createOrFold form) — IE/IR/ops/slice.cpp:
+/// 82-95: a Slice over a const folds into the const's ContentAttr
+/// subview (the clone carries the composed transform chain); every
+/// other input materializes the IE.Slice.
+/// pub(crate): optimize_op_slice's ConcatSlice rewriter is the same
+/// createOrFold call site.
+pub(crate) fn create_slice_or_fold(
+    rw: &mut PatternRewriter,
+    anchor: OpId,
+    loc: &str,
+    input: ValueId,
+    offsets: &[i64],
+    sizes: &[i64],
+) -> Result<ValueId, String> {
+    let folded = rw
+        .ctx
+        .defining_op(input)
+        .filter(|&d| rw.ctx.op(d).name == OpName::new("const", "Declare"))
+        .and_then(|def| {
+            let base_shape = crate::vpux::passes::const_transforms::base_shape_of(rw.ctx, def)?;
+            let chain = match rw.ctx.get_attr(def, "lit_transforms") {
+                Some(Attribute::Opaque(t)) => {
+                    crate::vpux::passes::const_transforms::parse_chain(&t)
+                }
+                _ => Vec::new(),
+            };
+            let chain = crate::vpux::passes::const_transforms::compose(
+                &base_shape,
+                chain,
+                crate::vpux::passes::const_transforms::Transform::SubView {
+                    offset: offsets.to_vec(),
+                    shape: sizes.to_vec(),
+                },
+            );
+            Some((def, chain))
+        });
+    if let Some((def, chain)) = folded {
+        let clone = clone_const_composed(rw, anchor, def, &chain)?;
+        rw.ctx.op_mut(clone).loc = Some(loc.to_string());
+        return Ok(rw.ctx.op(clone).results[0]);
+    }
+    Ok(create_slice_op(rw, anchor, loc, input, offsets, sizes))
 }
 
 /// createConstantOpForPadding (:157-162): the padValue const at the
@@ -341,15 +405,22 @@ fn create_constant_op_for_padding(
         elem,
         MemoryKind::DDR,
     );
-    let op = rw.create_before(anchor, OpName::new("const", "Declare"), vec![], vec![res_ty]);
+    let op = rw.create_before(
+        anchor,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![res_ty],
+    );
     rw.ctx.op_mut(op).loc = Some(loc.to_string());
     let total: i64 = pad_shape.iter().product::<i64>().max(0);
     let one = crate::vpux::lit::mlir::f64_to_elem_bytes(pad_value as f64, elem)
         .unwrap_or_else(|| vec![0; (elem.bit_width() / 8).max(1) as usize]);
     let bytes: Vec<u8> = one.repeat(total as usize);
     let shared: std::sync::Arc<[u8]> = bytes.into();
-    rw.ctx.set_attr(op, "content", Attribute::Bytes(shared.clone()));
-    rw.ctx.set_attr(op, "content_bytes", Attribute::Bytes(shared));
+    rw.ctx
+        .set_attr(op, "content", Attribute::Bytes(shared.clone()));
+    rw.ctx
+        .set_attr(op, "content_bytes", Attribute::Bytes(shared));
     rw.ctx.op(op).results[0]
 }
 
@@ -363,7 +434,7 @@ fn get_zero_point(ctx: &IrContext, fq_op: OpId) -> Option<i64> {
         return None;
     }
     let levels = match ctx.get_attr(fq_op, "levels_or_low_fp_type") {
-        Some(Attribute::Int { value, .. }) => value,
+        Some(Attribute::Int { value, .. }) => *value,
         _ => return None,
     };
     let numpy = matches!(
@@ -379,7 +450,10 @@ fn get_zero_point(ctx: &IrContext, fq_op: OpId) -> Option<i64> {
         let bytes = ctx
             .get_attr(def, "content_bytes")
             .and_then(|a| a.as_byte_slice().map(|b| b.to_vec()))
-            .or_else(|| ctx.get_attr(def, "content").and_then(|a| a.as_byte_slice().map(|b| b.to_vec())))?;
+            .or_else(|| {
+                ctx.get_attr(def, "content")
+                    .and_then(|a| a.as_byte_slice().map(|b| b.to_vec()))
+            })?;
         let ty = ctx.value(v).ty.clone();
         let width = (ty.elem_type.bit_width() / 8).max(1) as usize;
         if width == 0 || bytes.len() % width != 0 {
@@ -394,7 +468,8 @@ fn get_zero_point(ctx: &IrContext, fq_op: OpId) -> Option<i64> {
     let high_vals = read_f64(od.operands[2])?;
     // Const::hasNegativeValues(inLow)
     let is_signed = low_vals.iter().any(|&v| v < 0.0);
-    let (scales, zps) = get_scales_and_zero_points(&low_vals, &high_vals, levels, is_signed, numpy)?;
+    let (scales, zps) =
+        get_scales_and_zero_points(&low_vals, &high_vals, levels, is_signed, numpy)?;
     let _ = scales;
     // the per-axis arm: every zp equal
     if zps.windows(2).all(|w| w[0] == w[1]) {
@@ -604,11 +679,7 @@ impl RewritePattern for GroupConvToSingleConvConverter {
         // (:276-283) — the element/mass gates
         let weights_nd_type = rw.ctx.value(rw.ctx.op(weights_cst).results[0]).ty.clone();
         let weights_elem = weights_nd_type.elem_type;
-        let total_alloc: i64 = weights_nd_type
-            .shape
-            .raw()
-            .iter()
-            .product::<i64>()
+        let total_alloc: i64 = weights_nd_type.shape.raw().iter().product::<i64>()
             * (weights_elem.bit_width() / 8).max(1) as i64;
         let cmx_size = 1535 * 1024;
         if total_alloc > cmx_size {
@@ -642,7 +713,30 @@ impl RewritePattern for GroupConvToSingleConvConverter {
                 return Ok(false);
             }
         }
-        // (:308-354) — the per-group weights windows
+        // (:308-354) — the per-group weights windows; the producer
+        // reshape composed ahead of the subview when the weights come
+        // through an AffineReshape/Reshape
+        let producer_reshape_shape: Option<Vec<i64>> = if let Some(ar) = weights_affine_reshape {
+            Some(
+                rw.ctx
+                    .value(rw.ctx.op(ar).results[0])
+                    .ty
+                    .shape
+                    .raw()
+                    .to_vec(),
+            )
+        } else if let Some(rs) = weights_reshape {
+            Some(
+                rw.ctx
+                    .value(rw.ctx.op(rs).results[0])
+                    .ty
+                    .shape
+                    .raw()
+                    .to_vec(),
+            )
+        } else {
+            None
+        };
         let mut concat_inputs: Vec<ValueId> = Vec::new();
         for group_idx in 1..=groups {
             concat_inputs.push(reconstruct_group_weights(
@@ -656,9 +750,7 @@ impl RewritePattern for GroupConvToSingleConvConverter {
                 &weights_shape,
                 is_weights_has_fq,
                 pad_value,
-                per_axis_weights_fq,
-                weights_affine_reshape,
-                weights_reshape,
+                producer_reshape_shape.as_deref(),
             )?);
         }
         // (:356-358) — the OC-axis weights Concat
@@ -674,30 +766,64 @@ impl RewritePattern for GroupConvToSingleConvConverter {
         let mut new_weights = weights_concat;
         if is_weights_has_fq {
             let fq_op = weights_fq.unwrap();
-            let update_quant_params = |rw: &mut PatternRewriter, threshold: ValueId| -> ValueId {
-                let Some(axis) = per_axis_weights_fq else {
-                    return threshold;
+            let update_quant_params =
+                |rw: &mut PatternRewriter, threshold: ValueId| -> Result<ValueId, String> {
+                    let Some(axis) = per_axis_weights_fq else {
+                        return Ok(threshold);
+                    };
+                    if axis == FILTER_OC as i64 {
+                        return Ok(threshold);
+                    }
+                    let threshold_shape = rw.ctx.value(threshold).ty.shape.raw().to_vec();
+                    let axis_size = threshold_shape[axis as usize];
+                    if axis_size == 1 {
+                        return Ok(threshold);
+                    }
+                    let mut new_shape = vec![1i64; threshold_shape.len()];
+                    new_shape[FILTER_OC] = axis_size;
+                    // rewriter.createOrFold<IE::ReshapeOp> (IE/IR/ops/
+                    // reshape.cpp:120-131): the identity fold first, then
+                    // the const fold — Reshape(const) composes #const.
+                    // Reshape onto the const's ContentAttr
+                    if threshold_shape == new_shape {
+                        return Ok(threshold);
+                    }
+                    if let Some(def) = rw
+                        .ctx
+                        .defining_op(threshold)
+                        .filter(|&d| rw.ctx.op(d).name == OpName::new("const", "Declare"))
+                    {
+                        let base_shape =
+                            crate::vpux::passes::const_transforms::base_shape_of(rw.ctx, def)
+                                .ok_or("the FQ bound const's base type is unparsable")?;
+                        let chain = match rw.ctx.get_attr(def, "lit_transforms") {
+                            Some(Attribute::Opaque(t)) => {
+                                crate::vpux::passes::const_transforms::parse_chain(&t)
+                            }
+                            _ => Vec::new(),
+                        };
+                        let chain = crate::vpux::passes::const_transforms::compose(
+                            &base_shape,
+                            chain,
+                            crate::vpux::passes::const_transforms::Transform::Reshape(new_shape),
+                        );
+                        let clone = clone_const_composed(rw, op, def, &chain)?;
+                        return Ok(rw.ctx.op(clone).results[0]);
+                    }
+                    let loc = crate::vpux::dialect::ie::value_location(rw.ctx, threshold);
+                    Ok(create_reshape_op(rw, op, &loc, threshold, &new_shape))
                 };
-                if axis == FILTER_OC as i64 {
-                    return threshold;
+            let fq_params: Vec<ValueId> = {
+                let fq_od = rw.ctx.op(fq_op);
+                if fq_od.operands.len() < 5 {
+                    return Err("the weights FQ is malformed".to_string());
                 }
-                let axis_size = rw.ctx.value(threshold).ty.shape.raw()[axis as usize];
-                if axis_size == 1 {
-                    return threshold;
-                }
-                let mut new_shape = vec![1i64; rw.ctx.value(threshold).ty.shape.rank()];
-                new_shape[FILTER_OC] = axis_size;
-                let loc = crate::vpux::dialect::ie::value_location(rw.ctx, threshold);
-                create_reshape_op(rw, op, &loc, threshold, &new_shape)
+                fq_od.operands[..5].to_vec()
             };
-            let fq_od = rw.ctx.op(fq_op);
-            if fq_od.operands.len() < 5 {
-                return Err("the weights FQ is malformed".to_string());
-            }
-            let new_input_low = update_quant_params(rw, fq_od.operands[1]);
-            let new_input_high = update_quant_params(rw, fq_od.operands[2]);
-            let new_output_low = update_quant_params(rw, fq_od.operands[3]);
-            let new_output_high = update_quant_params(rw, fq_od.operands[4]);
+            let new_input_low = update_quant_params(rw, fq_params[1])?;
+            let new_input_high = update_quant_params(rw, fq_params[2])?;
+            let new_output_low = update_quant_params(rw, fq_params[3])?;
+            let new_output_high = update_quant_params(rw, fq_params[4])?;
             let fq_out_ty = {
                 let mut t = rw.ctx.value(new_weights).ty.clone();
                 t.quant = None;
@@ -706,11 +832,16 @@ impl RewritePattern for GroupConvToSingleConvConverter {
             let new_fq = rw.create_before(
                 op,
                 OpName::new("IE", "FakeQuantize"),
-                vec![new_weights, new_input_low, new_input_high, new_output_low, new_output_high],
+                vec![
+                    new_weights,
+                    new_input_low,
+                    new_input_high,
+                    new_output_low,
+                    new_output_high,
+                ],
                 vec![fq_out_ty],
             );
-            rw.ctx.op_mut(new_fq).loc =
-                Some(take_op_loc(rw.ctx, op, "weights_fq"));
+            rw.ctx.op_mut(new_fq).loc = Some(take_op_loc(rw.ctx, op, "weights_fq"));
             for key in ["levels_or_low_fp_type", "auto_broadcast"] {
                 if let Some(a) = rw.ctx.get_attr(fq_op, key).cloned() {
                     rw.ctx.set_attr(new_fq, key, a);
@@ -783,26 +914,39 @@ fn is_per_tensor_fq(ctx: &IrContext, fq: OpId) -> bool {
     get_fq_axis_index(ctx, fq).is_none()
 }
 
-/// IE::getFQAxisIndex (quantization.cpp): the quantized dim of the
-/// FQ's per-axis bounds.
+/// IE::getFQAxisIndex (quantization.cpp:525-557): the quantized dim of
+/// the FQ's per-axis bounds — input_low's axis, falling back to
+/// output_low's (both present but different throws in the reference;
+/// the mismatch is treated as unsupported here).
 fn get_fq_axis_index(ctx: &IrContext, fq: OpId) -> Option<i64> {
     let od = ctx.op(fq);
-    if od.operands.len() < 3 {
+    if od.operands.len() < 2 {
         return None;
     }
-    let low_ty = ctx.value(od.operands[1]).ty.clone();
-    // the per-axis form: the bounds' non-1 dims beyond the splat form
-    let low_shape = low_ty.shape.raw().to_vec();
-    let non_one: Vec<usize> = low_shape
-        .iter()
-        .enumerate()
-        .filter(|(_, &d)| d != 1)
-        .map(|(i, _)| i)
-        .collect();
-    if non_one.len() == 1 {
-        return Some(non_one[0] as i64);
+    // extractAxis (:526-543): exactly one >1 dim
+    let extract_axis = |v: ValueId| -> Option<i64> {
+        let shape = ctx.value(v).ty.shape.raw();
+        let gt: Vec<usize> = shape
+            .iter()
+            .enumerate()
+            .filter(|(_, &d)| d > 1)
+            .map(|(i, _)| i)
+            .collect();
+        if gt.len() > 1 {
+            return None;
+        }
+        gt.first().map(|&i| i as i64)
+    };
+    let input_low_axis = extract_axis(od.operands[1]);
+    let output_low_axis = od.operands.get(3).copied().and_then(extract_axis);
+    match (input_low_axis, output_low_axis) {
+        (None, None) => None,
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (Some(a), Some(b)) if a == b => Some(a),
+        // VPUX_THROW_UNLESS(*inputLowAxis == *outputLowAxis) — the
+        // mismatched form declines instead of aborting the pass
+        (Some(_), Some(_)) => None,
     }
-    None
 }
 
 fn create_reshape_op(
@@ -814,7 +958,12 @@ fn create_reshape_op(
 ) -> ValueId {
     let mut out_ty = rw.ctx.value(input).ty.clone();
     out_ty.shape = Shape(shape.to_vec());
-    let reshape = rw.create_before(anchor, OpName::new("IE", "Reshape"), vec![input], vec![out_ty]);
+    let reshape = rw.create_before(
+        anchor,
+        OpName::new("IE", "Reshape"),
+        vec![input],
+        vec![out_ty],
+    );
     rw.ctx.op_mut(reshape).loc = Some(loc.to_string());
     rw.ctx
         .set_attr(reshape, "shape", Attribute::IntArray(shape.to_vec()));
@@ -822,9 +971,12 @@ fn create_reshape_op(
 }
 
 /// reconstructGroupWeights (:308-354): the per-group weights window —
-/// the const's ContentAttr subview (+ the padWithZero transform on
-/// the plain arm; the SEPARATE pad consts + per-axis Concat on the
-/// FQ arm).
+/// the const's ContentAttr composition (transform().reshape() when the
+/// weights producer is an AffineReshape/Reshape, then .subview(), then
+/// .padWithZero() on the plain arm; the FQ arm's SEPARATE pad consts +
+/// per-axis Concat). Every ContentSetup call runs the compose engine
+/// (const_transforms — the reference's LazyFolding optimization stack)
+/// exactly as the reference's addTransformation does.
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_group_weights(
     rw: &mut PatternRewriter,
@@ -837,10 +989,9 @@ fn reconstruct_group_weights(
     weights_shape: &[i64],
     is_weights_has_fq: bool,
     pad_value: i64,
-    _per_axis_weights_fq: Option<i64>,
-    _weights_affine_reshape: Option<OpId>,
-    _weights_reshape: Option<OpId>,
+    producer_reshape_shape: Option<&[i64]>,
 ) -> Result<ValueId, String> {
+    use crate::vpux::passes::const_transforms::{self, Transform};
     let group_weights_shape = vec![
         group_out_size,
         weights_shape[FILTER_IC],
@@ -848,9 +999,31 @@ fn reconstruct_group_weights(
         weights_shape[3],
     ];
     let offsets = vec![(group_idx - 1) * group_out_size, 0, 0, 0];
+    // (:483-487) — groupWeightsSetup = weightsContentAttr.transform();
+    // the producer reshape composed in ahead of the subview
+    let base_shape = const_transforms::base_shape_of(rw.ctx, weights_cst)
+        .ok_or("the weights const's base type is unparsable")?;
+    let mut chain = match rw.ctx.get_attr(weights_cst, "lit_transforms") {
+        Some(Attribute::Opaque(t)) => const_transforms::parse_chain(&t),
+        _ => Vec::new(),
+    };
+    if let Some(rs) = producer_reshape_shape {
+        chain = const_transforms::compose(&base_shape, chain, Transform::Reshape(rs.to_vec()));
+    }
+    // (:489-495) — .subview(subviewOffsets, subviewStaticShape)
+    chain = const_transforms::compose(
+        &base_shape,
+        chain,
+        Transform::SubView {
+            offset: offsets,
+            shape: group_weights_shape.clone(),
+        },
+    );
     if is_weights_has_fq {
         // (:316-341) — the pad consts + the per-group const + the
         // IC-axis Concat
+        let weights_elem = rw.ctx.value(rw.ctx.op(weights_cst).results[0]).ty.elem_type;
+        let orig_loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
         let mut concat_inputs: Vec<ValueId> = Vec::new();
         if group_idx > 1 {
             let pad_before = vec![
@@ -862,23 +1035,13 @@ fn reconstruct_group_weights(
             concat_inputs.push(create_constant_op_for_padding(
                 rw,
                 op,
-                &rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                &orig_loc,
                 &pad_before,
-                rw.ctx.value(rw.ctx.op(weights_cst).results[0]).ty.elem_type,
+                weights_elem,
                 pad_value,
             ));
         }
-        let slice_const = clone_const_with_transforms(
-            rw,
-            op,
-            weights_cst,
-            &format!(
-                "#const.SubView<{}, {}>",
-                int_list_text(&offsets),
-                int_list_text(&group_weights_shape)
-            ),
-            &group_weights_shape,
-        )?;
+        let slice_const = clone_const_composed(rw, op, weights_cst, &chain)?;
         concat_inputs.push(rw.ctx.op(slice_const).results[0]);
         if group_idx < groups {
             let pad_after = vec![
@@ -890,9 +1053,9 @@ fn reconstruct_group_weights(
             concat_inputs.push(create_constant_op_for_padding(
                 rw,
                 op,
-                &rw.ctx.op(op).loc.clone().unwrap_or_default(),
+                &orig_loc,
                 &pad_after,
-                rw.ctx.value(rw.ctx.op(weights_cst).results[0]).ty.elem_type,
+                weights_elem,
                 pad_value,
             ));
         }
@@ -905,63 +1068,37 @@ fn reconstruct_group_weights(
         )?;
         return Ok(concat);
     }
-    // (:343-352) — the plain arm: the padWithZero transform
+    // (:343-352) — .padWithZero(paddingBefore, paddingAfter)
     let pad_before = vec![0, (group_idx - 1) * group_in_size, 0, 0];
     let pad_after = vec![0, (groups - group_idx) * group_in_size, 0, 0];
-    let full_shape = vec![
-        group_out_size,
-        groups * group_in_size,
-        weights_shape[2],
-        weights_shape[3],
-    ];
-    let slice_const = clone_const_with_transforms(
-        rw,
-        op,
-        weights_cst,
-        &format!(
-            "#const.SubView<{}, {}>",
-            int_list_text(&offsets),
-            int_list_text(&group_weights_shape)
-        ),
-        &group_weights_shape,
-    )?;
-    let padded = clone_const_with_transforms(
-        rw,
-        op,
-        slice_const,
-        &format!(
-            "#const.PadWithZero<{}, {}>",
-            int_list_text(&pad_before),
-            int_list_text(&pad_after)
-        ),
-        &full_shape,
-    )?;
+    chain = const_transforms::compose(
+        &base_shape,
+        chain,
+        Transform::PadWithZero {
+            pad_before,
+            pad_after,
+        },
+    );
+    let padded = clone_const_composed(rw, op, weights_cst, &chain)?;
     Ok(rw.ctx.op(padded).results[0])
 }
 
-fn int_list_text(vals: &[i64]) -> String {
-    format!(
-        "[{}]",
-        vals.iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
-
 /// The per-group const: the base const CLONED with the composed
-/// transform list (the ContentAttr transform().subview()/
-/// padWithZero() chain — the print keeps the base window/type + the
-/// transforms).
-fn clone_const_with_transforms(
+/// transform chain (the ContentAttr print keeps the base window/type +
+/// the transforms; `content_bytes` stays the base window — the
+/// substrate's parsed-const convention, see const_transforms).
+fn clone_const_composed(
     rw: &mut PatternRewriter,
     anchor: OpId,
     base: OpId,
-    transform: &str,
-    result_shape: &[i64],
+    chain: &[crate::vpux::passes::const_transforms::Transform],
 ) -> Result<OpId, String> {
+    let base_shape = crate::vpux::passes::const_transforms::base_shape_of(rw.ctx, base)
+        .ok_or("the weights const's base type is unparsable")?;
+    let out_shape = crate::vpux::passes::const_transforms::infer_output_shape(&base_shape, chain)
+        .ok_or("the composed transform chain's shape walk declined")?;
     let mut res_ty = rw.ctx.value(rw.ctx.op(base).results[0]).ty.clone();
-    res_ty.shape = Shape(result_shape.to_vec());
+    res_ty.shape = Shape(out_shape);
     let new_const = rw.create_before(
         anchor,
         OpName::new("const", "Declare"),
@@ -978,19 +1115,10 @@ fn clone_const_with_transforms(
             rw.ctx.set_attr(new_const, key, a);
         }
     }
-    crate::vpux::passes::canonicalizer::stamp_const_transform(
-        rw.ctx,
-        new_const,
-        base,
-        transform.to_string(),
-    );
-    // stamp_const_transform declines when the base carries no lit
-    // print metadata (a fixture const) — stamp the transform list
-    // directly so the composed form is visible either way
-    if rw.ctx.get_attr(new_const, "lit_transforms").is_none() {
-        rw.ctx
-            .set_attr(new_const, "lit_transforms", Attribute::Opaque(format!("[{transform}]")));
-    }
+    // the composed ContentAttr print metadata (lit_base_bytes = the
+    // pre-transform window the dense print shows)
+    crate::vpux::passes::const_transforms::stamp_chain(rw.ctx, new_const, base, chain)
+        .ok_or("the composed transform chain's shape walk declined")?;
     Ok(new_const)
 }
 
@@ -1049,14 +1177,14 @@ impl RewritePattern for GroupConvToMultiConvConverter {
             // (:448-454) — the input channel window
             let mut input_offsets = vec![0i64; input_shape.len()];
             input_offsets[1] = input_shape[1] / group * slice_idx;
-            let input_slice = create_slice_op(
+            let input_slice = create_slice_or_fold(
                 rw,
                 op,
                 &take_op_loc(rw.ctx, op, &format!("slice_in_{slice_idx}")),
                 input,
                 &input_offsets,
                 &new_in_shape,
-            );
+            )?;
             // (:456-502) — the weights window (the FQ arm's param
             // slicing rides the FQ re-stamp)
             let mut weights_offsets = vec![0i64; weights_shape.len()];
@@ -1068,29 +1196,46 @@ impl RewritePattern for GroupConvToMultiConvConverter {
                 .filter(|&d| rw.ctx.op(d).name == OpName::new("IE", "FakeQuantize"));
             if let Some(fq_op) = fake_quantize_op {
                 let new_fq_param_shape = vec![weights_shape[FILTER_OC] / group, 1, 1, 1];
-                let fq_od = rw.ctx.op(fq_op);
-                if fq_od.operands.len() < 5 {
-                    return Err("the weights FQ is malformed".to_string());
-                }
-                let slice_fq_param = |rw: &mut PatternRewriter, v: ValueId, suffix: &str| -> ValueId {
+                let fq_params: Vec<ValueId> = {
+                    let fq_od = rw.ctx.op(fq_op);
+                    if fq_od.operands.len() < 5 {
+                        return Err("the weights FQ is malformed".to_string());
+                    }
+                    fq_od.operands[..5].to_vec()
+                };
+                let slice_fq_param = |rw: &mut PatternRewriter,
+                                      v: ValueId,
+                                      suffix: &str|
+                 -> Result<ValueId, String> {
                     let ty = rw.ctx.value(v).ty.clone();
                     if ty.shape.raw().first() == Some(&1) || ty.shape.rank() != 4 {
-                        return v;
+                        return Ok(v);
                     }
-                    create_slice_op(rw, op, &take_op_loc(rw.ctx, fq_op, suffix), v, &weights_offsets, &new_fq_param_shape)
+                    create_slice_or_fold(
+                        rw,
+                        op,
+                        &take_op_loc(rw.ctx, fq_op, suffix),
+                        v,
+                        &weights_offsets,
+                        &new_fq_param_shape,
+                    )
                 };
-                let new_input = create_slice_op(
+                let new_input = create_slice_or_fold(
                     rw,
                     op,
                     &take_op_loc(rw.ctx, fq_op, &format!("slice_in_{slice_idx}")),
-                    fq_od.operands[0],
+                    fq_params[0],
                     &weights_offsets,
                     &new_weights_shape,
-                );
-                let input_low = slice_fq_param(rw, fq_od.operands[1], &format!("slice_in_low_{slice_idx}"));
-                let output_low = slice_fq_param(rw, fq_od.operands[3], &format!("slice_out_low_{slice_idx}"));
-                let input_high = slice_fq_param(rw, fq_od.operands[2], &format!("slice_in_high_{slice_idx}"));
-                let output_high = slice_fq_param(rw, fq_od.operands[4], &format!("slice_out_high_{slice_idx}"));
+                )?;
+                let input_low =
+                    slice_fq_param(rw, fq_params[1], &format!("slice_in_low_{slice_idx}"))?;
+                let output_low =
+                    slice_fq_param(rw, fq_params[3], &format!("slice_out_low_{slice_idx}"))?;
+                let input_high =
+                    slice_fq_param(rw, fq_params[2], &format!("slice_in_high_{slice_idx}"))?;
+                let output_high =
+                    slice_fq_param(rw, fq_params[4], &format!("slice_out_high_{slice_idx}"))?;
                 let fq_out_ty = {
                     let mut t = rw.ctx.value(new_input).ty.clone();
                     t.quant = None;
@@ -1102,8 +1247,11 @@ impl RewritePattern for GroupConvToMultiConvConverter {
                     vec![new_input, input_low, input_high, output_low, output_high],
                     vec![fq_out_ty],
                 );
-                rw.ctx.op_mut(new_fq).loc =
-                    Some(take_op_loc(rw.ctx, fq_op, &format!("weights_fq_{slice_idx}")));
+                rw.ctx.op_mut(new_fq).loc = Some(take_op_loc(
+                    rw.ctx,
+                    fq_op,
+                    &format!("weights_fq_{slice_idx}"),
+                ));
                 for key in ["levels_or_low_fp_type", "auto_broadcast"] {
                     if let Some(a) = rw.ctx.get_attr(fq_op, key).cloned() {
                         rw.ctx.set_attr(new_fq, key, a);
@@ -1111,14 +1259,14 @@ impl RewritePattern for GroupConvToMultiConvConverter {
                 }
                 weights_slice = rw.ctx.op(new_fq).results[0];
             } else {
-                weights_slice = create_slice_op(
+                weights_slice = create_slice_or_fold(
                     rw,
                     op,
                     &take_op_loc(rw.ctx, op, &format!("weights_slice_{slice_idx}")),
                     weights,
                     &weights_offsets,
                     &new_weights_shape,
-                );
+                )?;
             }
             // (:504-515) — the bias window
             let bias_slice: Option<ValueId> = match bias {
@@ -1132,14 +1280,14 @@ impl RewritePattern for GroupConvToMultiConvConverter {
                     ];
                     let mut bias_offsets = vec![0i64; bias_shape.len()];
                     bias_offsets[1] = new_bias_shape[1] * slice_idx;
-                    Some(create_slice_op(
+                    Some(create_slice_or_fold(
                         rw,
                         op,
                         &rw.ctx.op(op).loc.clone().unwrap_or_default(),
                         b,
                         &bias_offsets,
                         &new_bias_shape,
-                    ))
+                    )?)
                 }
                 None => None,
             };
@@ -1148,7 +1296,14 @@ impl RewritePattern for GroupConvToMultiConvConverter {
             if let Some(b) = bias_slice {
                 conv_operands.push(b);
             }
-            let conv_ty = conv_out_type(rw.ctx, input_slice, weights_slice, &pads_begin, &pads_end, &strides);
+            let conv_ty = conv_out_type(
+                rw.ctx,
+                input_slice,
+                weights_slice,
+                &pads_begin,
+                &pads_end,
+                &strides,
+            );
             let new_conv_loc = crate::vpux::dialect::ie::append_loc_str(
                 &rw.ctx.op(op).loc.clone().unwrap_or_default(),
                 &format!("ConvertGroupConv_{slice_idx}"),
@@ -1216,12 +1371,9 @@ impl RewritePattern for DepthwiseConvSinglePixelInputToMultiplyConverter {
         let (input, filter) = (operands[0], operands[1]);
         let input_ty = rw.ctx.value(input).ty.clone();
         let filter_ty = rw.ctx.value(filter).ty.clone();
-        let output_ty = rw
-            .ctx
-            .value(rw.ctx.op(op).results[0])
-            .ty
-            .clone();
-        if input_ty.shape.rank() != 4 || filter_ty.shape.rank() != 4 || output_ty.shape.rank() != 4 {
+        let output_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        if input_ty.shape.rank() != 4 || filter_ty.shape.rank() != 4 || output_ty.shape.rank() != 4
+        {
             return Ok(false);
         }
         let input_shape = input_ty.shape.raw().to_vec();
@@ -1282,14 +1434,11 @@ impl RewritePattern for DepthwiseConvSinglePixelInputToMultiplyConverter {
         };
         let orig_loc = rw.ctx.op(op).loc.clone().unwrap_or_default();
         let tiled_input = {
-            let tile = rw.create_before(
-                op,
-                OpName::new("IE", "Tile"),
-                vec![input],
-                vec![tile_ty],
-            );
-            rw.ctx.op_mut(tile).loc =
-                Some(crate::vpux::dialect::ie::append_loc_str(&orig_loc, "_tile_input"));
+            let tile = rw.create_before(op, OpName::new("IE", "Tile"), vec![input], vec![tile_ty]);
+            rw.ctx.op_mut(tile).loc = Some(crate::vpux::dialect::ie::append_loc_str(
+                &orig_loc,
+                "_tile_input",
+            ));
             rw.ctx.set_attr(
                 tile,
                 "repeats_value",
@@ -1325,7 +1474,8 @@ impl RewritePattern for DepthwiseConvSinglePixelInputToMultiplyConverter {
             concat_axis,
         )?;
         // (:192-196) — the reshape
-        let reshaped_weights = create_reshape_op(rw, op, &orig_loc, concat_weights, &final_weights_shape);
+        let reshaped_weights =
+            create_reshape_op(rw, op, &orig_loc, concat_weights, &final_weights_shape);
         // (:198-209) — the weights tile (the cross-axis broadcast)
         let weights_for_multiply = if is_y_dim_kernel && ow > 1 {
             let mut t = rw.ctx.value(reshaped_weights).ty.clone();
@@ -1338,9 +1488,15 @@ impl RewritePattern for DepthwiseConvSinglePixelInputToMultiplyConverter {
                 vec![reshaped_weights],
                 vec![t],
             );
-            rw.ctx.op_mut(tile).loc =
-                Some(crate::vpux::dialect::ie::append_loc_str(&orig_loc, "_tile_weights"));
-            rw.ctx.set_attr(tile, "repeats_value", Attribute::IntArray(vec![1, 1, 1, ow]));
+            rw.ctx.op_mut(tile).loc = Some(crate::vpux::dialect::ie::append_loc_str(
+                &orig_loc,
+                "_tile_weights",
+            ));
+            rw.ctx.set_attr(
+                tile,
+                "repeats_value",
+                Attribute::IntArray(vec![1, 1, 1, ow]),
+            );
             rw.ctx.op(tile).results[0]
         } else if is_x_dim_kernel && oh > 1 {
             let mut t = rw.ctx.value(reshaped_weights).ty.clone();
@@ -1353,9 +1509,15 @@ impl RewritePattern for DepthwiseConvSinglePixelInputToMultiplyConverter {
                 vec![reshaped_weights],
                 vec![t],
             );
-            rw.ctx.op_mut(tile).loc =
-                Some(crate::vpux::dialect::ie::append_loc_str(&orig_loc, "_tile_weights"));
-            rw.ctx.set_attr(tile, "repeats_value", Attribute::IntArray(vec![1, 1, oh, 1]));
+            rw.ctx.op_mut(tile).loc = Some(crate::vpux::dialect::ie::append_loc_str(
+                &orig_loc,
+                "_tile_weights",
+            ));
+            rw.ctx.set_attr(
+                tile,
+                "repeats_value",
+                Attribute::IntArray(vec![1, 1, oh, 1]),
+            );
             rw.ctx.op(tile).results[0]
         } else {
             reshaped_weights
@@ -1368,8 +1530,10 @@ impl RewritePattern for DepthwiseConvSinglePixelInputToMultiplyConverter {
             vec![tiled_input, weights_for_multiply],
             vec![multiply_ty],
         );
-        rw.ctx.op_mut(multiply).loc =
-            Some(crate::vpux::dialect::ie::append_loc_str(&orig_loc, "_multiply"));
+        rw.ctx.op_mut(multiply).loc = Some(crate::vpux::dialect::ie::append_loc_str(
+            &orig_loc,
+            "_multiply",
+        ));
         rw.ctx.set_attr(
             multiply,
             "auto_broadcast",
@@ -1465,7 +1629,13 @@ mod tests {
             ("pads_begin", Attribute::IntArray(vec![1, 1])),
             ("pads_end", Attribute::IntArray(vec![1, 1])),
             ("dilations", Attribute::IntArray(vec![1, 1])),
-            ("groups", Attribute::Int { value: groups, width: 64 }),
+            (
+                "groups",
+                Attribute::Int {
+                    value: groups,
+                    width: 64,
+                },
+            ),
         ] {
             ctx.set_attr(op, k, v);
         }
@@ -1544,6 +1714,137 @@ mod tests {
             ctx.value(ctx.op(convs[0]).operands[1]).ty.shape.raw(),
             &[64, 64, 3, 3]
         );
+    }
+
+    /// @ConvertQuantizedGroupConvToSingleConv — the levels=255 FQ arm:
+    /// the zp-derived pad consts (utils/quantization.cpp:917-925's
+    /// [-127, 127] storage interval — zp 0) + the per-axis (OC)
+    /// SubView consts + the IC-axis concats + the FQ re-stamp.
+    #[test]
+    fn test_single_conv_fq_levels_255() {
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        let input = build_val(
+            &mut ctx,
+            OpName::new("IE", "Negative"),
+            vec![],
+            ty(vec![1, 64, 80, 80], ElemType::F16),
+            body,
+        );
+        let splat_const = |ctx: &mut IrContext, shape: Vec<i64>, val: f64| -> ValueId {
+            let t = ty(shape, ElemType::F16);
+            let op = {
+                let mut b = OpBuilder::new(ctx);
+                b.create(
+                    OpName::new("const", "Declare"),
+                    vec![],
+                    vec![t.clone()],
+                    body,
+                )
+            };
+            let one = crate::vpux::lit::mlir::f64_to_elem_bytes(val, ElemType::F16).unwrap();
+            let total: usize = t.shape.raw().iter().product::<i64>().max(0) as usize;
+            let bytes: Vec<u8> = one.repeat(total);
+            let shared: std::sync::Arc<[u8]> = bytes.into();
+            ctx.set_attr(op, "content", Attribute::Bytes(shared.clone()));
+            ctx.set_attr(op, "content_bytes", Attribute::Bytes(shared));
+            ctx.set_attr(
+                op,
+                "lit_base_type",
+                Attribute::Opaque(crate::vpux::lit::mlir::print_type(&t)),
+            );
+            ctx.op(op).results[0]
+        };
+        let weights = splat_const(&mut ctx, vec![64, 16, 3, 3], 1.0);
+        let weights_low = splat_const(&mut ctx, vec![64, 1, 1, 1], -127.0);
+        let weights_high = splat_const(&mut ctx, vec![64, 1, 1, 1], 127.0);
+        let bias = splat_const(&mut ctx, vec![1, 64, 1, 1], 1.0);
+        let fq = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create(
+                OpName::new("IE", "FakeQuantize"),
+                vec![
+                    weights,
+                    weights_low,
+                    weights_high,
+                    weights_low,
+                    weights_high,
+                ],
+                vec![ty(vec![64, 16, 3, 3], ElemType::F16)],
+                body,
+            )
+        };
+        ctx.set_attr(
+            fq,
+            "levels_or_low_fp_type",
+            Attribute::Int {
+                value: 255,
+                width: 64,
+            },
+        );
+        ctx.set_attr(
+            fq,
+            "auto_broadcast",
+            Attribute::Opaque("#IE.auto_broadcast_type<NUMPY>".into()),
+        );
+        let fq_result = ctx.op(fq).results[0];
+        let op = gconv(
+            &mut ctx,
+            input,
+            fq_result,
+            Some(bias),
+            ty(vec![1, 64, 80, 80], ElemType::F16),
+            4,
+            body,
+        );
+        let out = ctx.op(op).results[0];
+        let mut b = OpBuilder::new(&mut ctx);
+        b.create(OpName::new("func", "return"), vec![out], vec![], body);
+        ConvertGroupConvToConvPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        assert!(!ops.iter().any(|&o| ctx.op(o).name == GROUP_CONVOLUTION()));
+        // the re-stamped FQ + the original weights FQ
+        let fqs: Vec<OpId> = ops
+            .iter()
+            .copied()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "FakeQuantize"))
+            .collect();
+        assert_eq!(fqs.len(), 2);
+        // one Convolution over the re-stamped FQ, carrying the bias
+        let convs: Vec<OpId> = ops
+            .iter()
+            .copied()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "Convolution"))
+            .collect();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(ctx.op(convs[0]).operands.len(), 3);
+        assert_eq!(
+            ctx.defining_op(ctx.op(convs[0]).operands[1]),
+            Some(fqs.iter().copied().find(|&f| f != fq).unwrap())
+        );
+        // the per-group SubView consts (4) and the zp-0 pad consts (6)
+        let subviews = ops
+            .iter()
+            .copied()
+            .filter(|&o| {
+                ctx.op(o).name == OpName::new("const", "Declare")
+                    && matches!(ctx.get_attr(o, "lit_transforms"),
+                        Some(Attribute::Opaque(t)) if t.contains("#const.SubView<") && t.contains(", [16, 16, 3, 3]>"))
+            })
+            .count();
+        assert_eq!(subviews, 4);
+        let pads = ops
+            .iter()
+            .copied()
+            .filter(|&o| {
+                ctx.op(o).name == OpName::new("const", "Declare")
+                    && ctx.get_attr(o, "lit_transforms").is_none()
+                    && ctx.value(ctx.op(o).results[0]).ty.shape.raw().first() == Some(&16)
+            })
+            .count();
+        assert_eq!(pads, 6);
     }
 
     /// @NotConvertForDWConv — the depthwise form NCE supports stays.

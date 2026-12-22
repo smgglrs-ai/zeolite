@@ -1283,7 +1283,12 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // splitter: per-group TransposedConvs + the C-axis Concat, or the
     // block-diagonal depthwise form; no-op without the SEPtrs
     // option) = 141
-    assert_eq!(translated, 141, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 3 (GROUPCONV): + IE.convert-groupconv-to-conv
+    // at BOTH pinned sites (:393 the AdjustForVU member — the Multiply/
+    // SingleConv/MultiConv benefit ladder over the canConvertGroupConv
+    // gate; :498 the buildConvertToEfficientOps member — the same Pass
+    // type twice, the CanonicalizerPass precedent) = 143
+    assert_eq!(translated, 143, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

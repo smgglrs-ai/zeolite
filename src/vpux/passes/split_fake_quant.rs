@@ -153,11 +153,17 @@ fn is_storage_form_elem(elem: ElemType) -> bool {
 /// triple for a levels count (utils/quantization.cpp:929-963): levels
 /// 4/16/256/65536 -> i2/i4/i8/i16 at the signedness.
 fn storage_params_for_levels(levels: i64, is_signed: bool) -> Option<(i64, i64, ElemType)> {
+    // utils/quantization.cpp:900-975 getStorageParams — the levels
+    // switch (255's signed arm is [-127, 127], NOT the storage type's
+    // [-128, 127]; 2 rides u8/i8 per E#24341)
     let (bits, mn, mx) = match levels {
         4 => (2u32, -2i64, 1i64),
         16 => (4, -8, 7),
+        15 => (4, -7, 7),
+        255 => (8, -127, 127),
         256 => (8, -128, 127),
         65536 => (16, -32768, 32767),
+        2 => (8, 0, 1),
         _ => return None,
     };
     let (elem, mn, mx) = if is_signed {
@@ -166,7 +172,7 @@ fn storage_params_for_levels(levels: i64, is_signed: bool) -> Option<(i64, i64, 
         (
             ElemType::from_name(&format!("u{bits}"))?,
             0,
-            (1 << bits) - 1,
+            (levels - 1).max(0),
         )
     };
     Some((mn, mx, elem))

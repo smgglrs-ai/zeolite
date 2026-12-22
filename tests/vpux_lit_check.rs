@@ -358,6 +358,7 @@ include!("lit/legalize_dilated_conv_table.rs");
 include!("lit/convert_transposedconv_to_conv_table.rs");
 include!("lit/convert_grouptransposedconv_to_groupconv_table.rs");
 include!("lit/convert_grouptransposedconv_to_transposedconv_table.rs");
+include!("lit/convert_groupconv_to_conv_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -517,6 +518,17 @@ fn convert_group_transposed_conv_to_transposed_conv_family() {
         ],
         5,
         &|_| vec![("EnableSEPtrsOperations", "true")],
+    );
+}
+
+#[test]
+fn convert_group_conv_to_conv_family() {
+    // the reference RUN line: --convert-groupconv-to-conv
+    family_gate_min(
+        "convert-groupconv-to-conv",
+        CONVERT_GROUPCONV_TO_CONV_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_groupconv_to_conv::ConvertGroupConvToConvPass],
+        17,
     );
 }
 
