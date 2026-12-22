@@ -119,8 +119,8 @@ OpenVINO IR / ONNX
    against Intel's UMD — every call, struct and payload)
 ```
 
-- **Compiler:** 166 of the reference's 533 supply passes translated
-  (31.1%; 45.2% covered in some form incl. no-op proofs — the ones real
+- **Compiler:** 168 of the reference's 533 supply passes translated
+  (31.5%; 45.6% covered in some form incl. no-op proofs — the ones real
   models demand; the rest are loud, census-classified gaps), 972 dialect
   ops, all 42 serializer forms covered.
 - **Verification-first:** every claim above is a gate in the test suite —
@@ -177,7 +177,7 @@ Where each workstream stands:
 | Driver, Level Zero, loader — translated & hardware-proven (l0diff) | **DONE** — closed seams: NPU firmware; SHAVE kernel sources (prebuilt binaries are Apache-2.0) |
 | Qwen2.5-1.5B byte-identity | **DONE** — [a landed CI gate](tests/vpux_qwen_full_blob_gate.rs) |
 | DeepSeek-R1-1.5B byte-identity | **RESUMED** (rule relaxed for compilation, 2026-12-22) — THE MASK-CHAIN ROOT CLOSED (the two GAP passes translated; the IE-exit census gate PASSES, the blob the golden's exact size, 21 → 7 size-equal payload sections); the remainder is the FeasibleMemoryScheduler's step-2 order + scan free-list; ledger: [docs/vpux-dsgolden.md](docs/vpux-dsgolden.md), report: [docs/vpux-ds51-report.md](docs/vpux-ds51-report.md) |
-| Pass coverage | 166 of the pipeline's 533 supply passes translated (31.1%; 45.2% covered in some form incl. no-op proofs) — buildAdjustForVU + buildConvertToEfficientOps FULLY closed, lit-arbitrated; the machine-derived audit: [docs/vpux-coverage-census.md](docs/vpux-coverage-census.md) |
+| Pass coverage | 168 of the pipeline's 533 supply passes translated (31.5%; 45.6% covered in some form incl. no-op proofs) — buildAdjustForVU + buildConvertToEfficientOps FULLY closed, lit-arbitrated; the machine-derived audit: [docs/vpux-coverage-census.md](docs/vpux-coverage-census.md) |
 | Lit-test portability | 51.6% parse-ok on the 13,950-case lit corpus — the climb: [docs/vpux-lit-round6-report.md](docs/vpux-lit-round6-report.md) |
 
 The live, ranked next-steps ladder is the `NEXT:` entries at the tail

@@ -81,7 +81,7 @@ IE	78	gap	IE.convert-dynamic-dequantize-to-dequantize	dialect/IE/transforms/pass
 IE	79	translated	IE.unroll-group-quantize	dialect/IE/transforms/passes/unroll_group_quantize.cpp:299-309
 IE	80	translated	IE.unroll-fully-connected	dialect/IE/transforms/passes/unroll_fully_connected.cpp:533-540 (safeRunOnFunc)
 IE	81	gap	IE.move-multiply-divide-post-op	dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp
-IE	82	gap	IE.swap-operations-with-gather-and-slice	dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp
+IE	82	translated	IE.swap-operations-with-gather-and-slice	dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp:1537-1560 (safeRunOnFunc)
 IE	83	gap	IE.merge-fully-connected	dialect/IE/transforms/passes/merge_fully_connected.cpp
 IE	84	translated	IE.convert-matmul-to-conv	dialect/IE/transforms/passes/convert_matmul_to_conv_and_permutecast.cpp:168-175
 IE	85	translated	IE.convert-fc-to-conv	dialect/IE/transforms/passes/convert_fc_to_conv.cpp:169-187
@@ -164,7 +164,7 @@ IE	161	translated	IE.convert-scaleshift-to-dw	dialect/IE/transforms/passes/conve
 IE	162	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
 IE	163	gap	IE.optimize-unaligned-qdq-seq	dialect/IE/transforms/passes/optimize_unaligned_qdq_seq.cpp (:29, the LowPrecision head)
 IE	164	gap	IE.swap-fake-quant-with-reshape-and-strided-slice	dialect/IE/transforms/passes/swap_fq_with_reshape_and_strided_slice.cpp (:30)
-IE	165	gap	IE.swap-convert-with-reshape-kind-ops	dialect/IE/transforms/passes/swap_convert_with_reshape_kind_ops.cpp (:31)
+IE	165	translated	IE.swap-convert-with-reshape-kind-ops	dialect/IE/transforms/passes/swap_convert_with_reshape_kind_ops.cpp:28-478 (safeRunOnFunc :459-472)
 IE	166	gap	IE.align-scales	dialect/IE/transforms/passes/align_scales.cpp (:33, enableAlignScales default TRUE)
 IE	167	gap	IE.adjust-non-zero-fake-quant	dialect/IE/transforms/passes/adjust_non_zero_fake_quant.cpp (:36, default TRUE)
 IE	168	translated	IE.process-asymmetric-zero-points-for-matmul	dialect/IE/transforms/passes/process_asymmetric_zero_points_for_matmul.cpp (NPU40XX pipelines.cpp:38-40)

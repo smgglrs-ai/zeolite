@@ -1,5 +1,5 @@
 {
- "covered_any_form_pct": 45.2,
+ "covered_any_form_pct": 45.6,
  "demand_names_not_in_supply": [
   "IE.arch37xx.initial-low-precision-transformations",
   "IE.fuse-quantization-multiply",
@@ -54,7 +54,7 @@
   "ranked": [],
   "types_not_importable": 0
  },
- "loud_gap_pct": 27.0,
+ "loud_gap_pct": 26.6,
  "ops_modeled_total": 178,
  "ops_per_dialect": {
   "Bytecode": {
@@ -167,12 +167,12 @@
  "ops_supply_total": 972,
  "pass_status_counts": {
   "ABSENT": 148,
-  "gap": 144,
+  "gap": 142,
   "implemented-unregistered": 4,
   "noop-analysis": 3,
   "noop-proven": 39,
   "noop-root-absent": 19,
-  "translated": 166,
+  "translated": 168,
   "translated-emitter": 10
  },
  "pass_status_counts_gated_mentions": {
@@ -194,5 +194,5 @@
  },
  "supply_pipeline_members_unique": 533,
  "translated_emitter_pct": 1.9,
- "translated_pct": 31.1
+ "translated_pct": 31.5
 }

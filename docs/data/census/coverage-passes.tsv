@@ -221,14 +221,14 @@ IE.split-bilinear-into-H-and-W	ABSENT	True	IE::buildSplitAndMapBilinearInterpola
 IE.split-conv-with-multiple-fq	ABSENT	False	IE::buildReorderFakeQuantizePipeline	dialect/IE/transforms/pipelines.cpp	525
 IE.split-fake-quant	translated	False	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	43
 IE.split-interpolate-axes	gap	False	IE::buildSplitLargeOpsPipeline	dialect/IE/transforms/pipelines.cpp	464
-IE.swap-convert-with-reshape-kind-ops	gap	False	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	31
+IE.swap-convert-with-reshape-kind-ops	translated	False	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	31
 IE.swap-convert-with-sw-op	ABSENT	True	IE::buildOptimizeActivationsPipeline	dialect/IE/transforms/pipelines.cpp	134
 IE.swap-d2s-and-scale-shift	translated	False	IE::buildConvertToEfficientOpsPipeline	dialect/IE/transforms/pipelines.cpp	505
 IE.swap-eltwise-and-reduce	gap	False	IE::buildOperationConversionPipeline	dialect/IE/transforms/pipelines.cpp	453
 IE.swap-fake-quant-with-reshape-and-strided-slice	gap	False	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	30
 IE.swap-mvn-with-transpose	gap	False	IE::buildAdjustLayoutPipeline	dialect/IE/transforms/pipelines.cpp	216
 IE.swap-operations	translated	False	IE::buildConvertToEfficientOpsPipeline	dialect/IE/transforms/pipelines.cpp	486
-IE.swap-operations-with-gather-and-slice	gap	False	IE::buildOperationConversionPipeline	dialect/IE/transforms/pipelines.cpp	443
+IE.swap-operations-with-gather-and-slice	translated	False	IE::buildOperationConversionPipeline	dialect/IE/transforms/pipelines.cpp	443
 IE.swap-pad-layer	translated	False	IE::buildConvertToEfficientOpsPipeline	dialect/IE/transforms/pipelines.cpp	488
 IE.swap-transpose-concat	translated	False	IE::buildAdjustLayoutPipeline	dialect/IE/transforms/pipelines.cpp	226
 IE.swap-transpose-with-fq	gap	True	IE::arch40xx::buildLowPrecisionPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	56
