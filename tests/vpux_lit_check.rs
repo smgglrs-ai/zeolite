@@ -361,6 +361,12 @@ include!("lit/convert_grouptransposedconv_to_transposedconv_table.rs");
 include!("lit/convert_groupconv_to_conv_table.rs");
 include!("lit/convert_depth2space_table.rs");
 include!("lit/convert_space2depth_table.rs");
+include!("lit/convert_split_concat_to_affinereshape_table.rs");
+include!("lit/reassociate_multiply_table.rs");
+include!("lit/swap_d2s_and_scale_shift_table.rs");
+include!("lit/swap_pad_table.rs");
+include!("lit/convert_grn_to_normalize_l2_table.rs");
+include!("lit/convert_subtract_to_negative_add_table.rs");
 include!("lit/optimize_op_slice_table.rs");
 
 #[test]
@@ -556,6 +562,77 @@ fn convert_space2depth_family() {
         CONVERT_SPACE2DEPTH_TABLE,
         &mut [&mut zeolite::vpux::passes::convert_space2depth::ConvertSpace2DepthLayerPass],
         4,
+    );
+}
+
+#[test]
+fn convert_split_concat_to_affinereshape_family() {
+    // the reference RUN line: --convert-split-concat-to-affinereshape
+    family_gate_min(
+        "convert-split-concat-to-affinereshape",
+        CONVERT_SPLIT_CONCAT_TO_AFFINERESHAPE_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_split_concat_to_affinereshape::ConvertSplitConcatToAffineReshapePass,
+        ],
+        1,
+    );
+}
+
+#[test]
+fn reassociate_multiply_family() {
+    // the reference RUN line: --reassociate-multiply
+    family_gate_min(
+        "reassociate-multiply",
+        REASSOCIATE_MULTIPLY_TABLE,
+        &mut [&mut zeolite::vpux::passes::reassociate_multiply::ReassociateMultiplyPass],
+        9,
+    );
+}
+
+#[test]
+fn swap_d2s_and_scale_shift_family() {
+    // the reference RUN line: --swap-d2s-and-scale-shift
+    family_gate_min(
+        "swap-d2s-and-scale-shift",
+        SWAP_D2S_AND_SCALE_SHIFT_TABLE,
+        &mut [&mut zeolite::vpux::passes::swap_d2s_scale_shift::SwapD2SAndScaleShiftPass],
+        1,
+    );
+}
+
+#[test]
+fn swap_pad_layer_family() {
+    // the reference RUN line: --swap-pad-layer
+    family_gate_min(
+        "swap-pad-layer",
+        SWAP_PAD_LAYER_TABLE,
+        &mut [&mut zeolite::vpux::passes::swap_pad::SwapPadLayerPass],
+        1,
+    );
+}
+
+#[test]
+fn convert_grn_to_normalizel2_family() {
+    // the reference RUN line: --convert-grn-to-normalizel2
+    family_gate_min(
+        "convert-grn-to-normalizel2",
+        CONVERT_GRN_TO_NORMALIZEL2_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_grn_to_normalize_l2::ConvertGRNToNormalizeL2Pass],
+        2,
+    );
+}
+
+#[test]
+fn convert_subtract_to_add_family() {
+    // the reference RUN line: --convert-subtract-to-add --canonicalize
+    family_gate_min(
+        "convert-subtract-to-add",
+        CONVERT_SUBTRACT_TO_ADD_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_subtract_to_negative_add::ConvertSubtractToAddPass,
+            &mut CanonicalizerPass,
+        ],
+        21,
     );
 }
 

@@ -176,6 +176,81 @@ impl RewritePattern for FuseQuantizeCasts {
     }
 }
 
+/// mlir's commutative-operand sort (llvm mlir/lib/Transforms/Utils/
+/// CommutativityUtils.cpp — the canonicalization pattern the
+/// canonicalizer driver auto-registers for every op carrying the
+/// `Commutative` trait): a CONSTANT operand (defined by an op with no
+/// operands — const.Declare on this substrate) sinks to the LAST
+/// position; everything else keeps its relative order. On this
+/// substrate the Commutative IE ops are Add and Multiply (eltwise.td
+/// :21 / the IE_MultiplyOp trait list) — the convert-subtract-to-add
+/// lit output rides the reorder (`IE.Add(const, conv)` canonicalizes
+/// to `IE.Add(conv, const)`). One ROOTED pattern per op (the drivers'
+/// root filter stays intact — a root-less pattern disables it for the
+/// whole set).
+struct SortCommutativeOperands {
+    op: OpName,
+}
+
+impl SortCommutativeOperands {
+    fn add() -> Self {
+        SortCommutativeOperands {
+            op: OpName::new("IE", "Add"),
+        }
+    }
+    fn multiply() -> Self {
+        SortCommutativeOperands {
+            op: OpName::new("IE", "Multiply"),
+        }
+    }
+}
+
+impl RewritePattern for SortCommutativeOperands {
+    fn name(&self) -> &'static str {
+        "SortCommutativeOperands"
+    }
+    fn reference(&self) -> &'static str {
+        "llvm mlir/lib/Transforms/Utils/CommutativityUtils.cpp (the Commutative-trait canonicalization)"
+    }
+    fn benefit(&self) -> u32 {
+        0
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(self.op.clone())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != self.op {
+            return Ok(false);
+        }
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() != 2 {
+            return Ok(false);
+        }
+        let is_const_defined = |v: crate::vpux::ir::ValueId| -> bool {
+            rw.ctx
+                .defining_op(v)
+                .map(|d| {
+                    rw.ctx.op(d).name == OpName::new("const", "Declare")
+                        && rw.ctx.op(d).operands.is_empty()
+                })
+                .unwrap_or(false)
+        };
+        // the constant sinks; a non-const first operand is already
+        // sorted (block args and op-defined values both key below a
+        // constant in mlir's sort)
+        if !is_const_defined(operands[0]) || is_const_defined(operands[1]) {
+            return Ok(false);
+        }
+        // the swap through set_operand keeps the use lists' operand
+        // indices coherent (two sequential sets would drop the second
+        // value's use entry — hold the first operand in a temp)
+        let tmp = operands[0];
+        rw.ctx.set_operand(op, 0, operands[1]);
+        rw.ctx.set_operand(op, 1, tmp);
+        Ok(true)
+    }
+}
+
 struct ConvertConstToAttr;
 
 impl RewritePattern for ConvertConstToAttr {
@@ -7092,6 +7167,12 @@ impl Pass for CanonicalizerPass {
             // TransposeOp::getCanonicalizationPatterns order
             // (transpose.cpp:393-398) then ReshapeOp's (reshape.cpp:230-233)
             let mut set = PatternSet::new();
+            // mlir's Commutative-trait operand sort (auto-registered
+            // by the canonicalizer driver for every Commutative op —
+            // see SortCommutativeOperands; one ROOTED registration
+            // per op keeps the drivers' root filter intact)
+            set.add(Box::new(SortCommutativeOperands::add()));
+            set.add(Box::new(SortCommutativeOperands::multiply()));
             set.add(Box::new(ConvertConstToAttr));
             // IE.QuantizeCastOp::getCanonicalizationPatterns
             // (quantize_cast.cpp:99-103) — FuseQuantizeCasts

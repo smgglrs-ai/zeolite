@@ -1575,9 +1575,12 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.convert-divide-to-multiply",
         "dialect/IE/transforms/passes/convert_divide_to_multiply.cpp",
     ));
-    v.push(gap(
-        "IE.reassociate-multiply",
-        "dialect/IE/transforms/passes/reassociate_multiply.cpp",
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.reassociate-multiply — TRANSLATED (the two-Multiply
+    // associativity rewrite; the reference's own NOTE at :479 declares
+    // the dependency on the convert-divide-to-multiply member above)
+    v.push(pass(
+        crate::vpux::passes::reassociate_multiply::ReassociateMultiplyPass,
     ));
     v.push(pass(ConvertShapeTo4DPass::default())); // :477 — FIRES on every corpus entry
                                                    // QWEN ROUND-2 (pipeline-fidelity debt, all citation-pinned from
@@ -1600,20 +1603,27 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
             "dialect/IE/transforms/passes/convert_to_spatial_op.cpp",
         ),
         (
-            "IE.convert-subtract-to-add",
-            "dialect/IE/transforms/passes/convert_subtract_to_add.cpp",
-        ),
-        (
             "IE.swap-transpose-concat",
             "dialect/IE/transforms/passes/swap_transpose_with_concat.cpp",
-        ),
-        (
-            "IE.convert-split-concat-to-affinereshape",
-            "dialect/IE/transforms/passes/convert_split_concat_to_affinereshape.cpp",
         ),
     ] {
         v.push(gap(id, cite));
     }
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.convert-subtract-to-add — TRANSLATED (the four-scenario
+    // Subtract -> Add/DW-conv rewrite; the cpp lives at
+    // convert_subtract_to_negative_add.cpp — the ctor the site calls
+    // is createConvertSubtractToAddPass)
+    v.push(pass(
+        crate::vpux::passes::convert_subtract_to_negative_add::ConvertSubtractToAddPass,
+    ));
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.convert-split-concat-to-affinereshape — TRANSLATED (the
+    // Split-then-Concat round trip that only re-associates dims; the
+    // reassociation-map engine is the shared reshape_utils surface)
+    v.push(pass(
+        crate::vpux::passes::convert_split_concat_to_affinereshape::ConvertSplitConcatToAffineReshapePass,
+    ));
     // MILE-13: TRANSLATED (OptimizeSliceMultiplyConcat — the rotate-half
     // Slice·(−1)/Concat -> 1x1 Convolution chain, the Conv −28 /
     // Multiply(neg) −28 row owner; the GroupConv/Conv concat patterns
@@ -1628,9 +1638,10 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::swap_operations::SwapOperationsPass,
     )); // :486 — the first of the pipeline's THREE swap sites
     v.push(pass(CanonicalizerPass)); // :487 — the post-swap canonicalizer
-    for (id, cite) in [("IE.swap-pad", "dialect/IE/transforms/passes/swap_pad.cpp")] {
-        v.push(gap(id, cite));
-    }
+                                     // pass-coverage round 4 (unit-block A) FLIP: IE.swap-pad-layer —
+                                     // TRANSLATED (the td name SwapPadLayer, passes.td:3581; the old
+                                     // marker's "IE.swap-pad" spelling retires with the flip)
+    v.push(pass(crate::vpux::passes::swap_pad::SwapPadLayerPass));
     // stage38-regdebt FLIP: IE.fuse-scale — TRANSLATED (same
     // registry-debt class; runs in the gqa corpus chain)
     v.push(pass(crate::vpux::passes::fuse_scale::FuseScalePass));
@@ -1644,12 +1655,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::broadcast_input_for_add::BroadcastInputForAddPass,
     ));
-    for (id, cite) in [(
-        "IE.convert-grn-to-normalize-l2",
-        "dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp",
-    )] {
-        v.push(gap(id, cite));
-    }
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.convert-grn-to-normalizel2 — TRANSLATED (the td name
+    // convert-grn-to-normalizel2, passes.td:2272; the old marker's
+    // "IE.convert-grn-to-normalize-l2" spelling retires with the flip)
+    v.push(pass(
+        crate::vpux::passes::convert_grn_to_normalize_l2::ConvertGRNToNormalizeL2Pass,
+    ));
     // the trace's member 143 — ConvertToScaleShift (the mnist route: the
     // conv-bias Adds become ScaleShift; the member-144 Canonicalizer's
     // FuseConvAndBias then folds them into the convs' bias operands)
@@ -1674,20 +1686,25 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     )); // :500 — the third swap site ("Required to avoid performance
         // regression related to AddOp"), between ConvertGroupConvToConv
         // and the D2S block
-    for (id, cite) in [
-        (
-            "IE.convert-d2s-to-transposed-conv",
-            "dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp",
-        ),
-        (
-            "IE.swap-d2s-scale-shift",
-            "dialect/IE/transforms/passes/swap_d2s_scale_shift.cpp",
-        ),
-        (
-            "IE.convert-reverse-to-dw-conv",
-            "dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp",
-        ),
-    ] {
+    for (id, cite) in [(
+        "IE.convert-d2s-to-transposed-conv",
+        "dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp",
+    )] {
+        v.push(gap(id, cite));
+    }
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.swap-d2s-and-scale-shift — TRANSLATED (the td name
+    // SwapD2SAndScaleShift, passes.td:6018; the old marker's
+    // "IE.swap-d2s-scale-shift" spelling retires with the flip). The
+    // reference's own NOTE declares the dependency on the gated
+    // convert-d2s-to-transposed-conv member above
+    v.push(pass(
+        crate::vpux::passes::swap_d2s_scale_shift::SwapD2SAndScaleShiftPass,
+    ));
+    for (id, cite) in [(
+        "IE.convert-reverse-to-dw-conv",
+        "dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp",
+    )] {
         v.push(gap(id, cite));
     }
     // buildAdjustForVPUPipeline (pipelines.cpp:377-408) — the flattened

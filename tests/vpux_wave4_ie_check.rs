@@ -1295,7 +1295,32 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // vs-max-planes DMA gate declines on every lit form), + IE.optimize-
     // op-slice (:406 — the ConcatSlice/TileSlice/RMS sweep then the
     // SliceConcat fusion) = 146
-    assert_eq!(translated, 146, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 1): + IE.convert-split-concat-
+    // to-affinereshape (:488 — the Split-then-Concat round trip that
+    // only re-associates dims; the createReassociationMap engine with
+    // the MinDimension reference-index binding) = 147
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 2): + IE.reassociate-multiply
+    // (:480 — the two-Multiply associativity rewrite: the small x small
+    // product computed at the small shape; the FP16 fused-scale guard)
+    // = 148
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 3): + IE.swap-d2s-and-scale-
+    // shift (:505 — the single-use D2S whose sole consumer is a
+    // splat-const ScaleShift swaps with it; the broadcast composed
+    // onto the const's ContentAttr chain) = 149
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 4): + IE.swap-pad-layer
+    // (:492 — the Pad/Transpose swap with the pad windows re-indexed
+    // into the transposed frame; the td name SwapPadLayer) = 150
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 5): + IE.convert-grn-to-
+    // normalizel2 (:494 — the GRN -> NormalizeL2 rewrite; the f16/f16
+    // small-epsilon arm raising the eps to
+    // smallest_mixed_precision_eps) = 151
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 6): + IE.convert-subtract-to-
+    // add (:482 — the four-scenario Subtract -> Add/DW-conv rewrite:
+    // the -1.0 rescale stamp, the negated-bounds re-FQ, the
+    // splat-to-bias broadcast, the Multiply-with-const arm; the
+    // canonicalizer pair carries the OperationFolder const hoist and
+    // mlir's Commutative-trait operand sort) = 152
+    assert_eq!(translated, 152, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

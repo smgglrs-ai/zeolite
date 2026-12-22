@@ -915,19 +915,6 @@ fn parse_stmt(
                 // the per-input offset rows FLATTENED (the substrate
                 // form concat_offsets_attr re-rows by rank)
                 flatten_nested_int_array(&v).unwrap_or(v)
-            } else if let Attribute::Opaque(t) = &v {
-                // a BARE integer under a scalar-int .td key reprints
-                // typed (`256 : i64`) — the parsed form carries the
-                // typed Int the passes read (the bilinear fixtures'
-                // bare `levels_or_low_fp_type = 256` form)
-                if !t.contains(':') && t.parse::<i64>().is_ok() && is_scalar_int_attr(&name, &k) {
-                    Attribute::Int {
-                        value: t.trim().parse::<i64>().unwrap(),
-                        width: 64,
-                    }
-                } else {
-                    v
-                }
             } else if k == "operandSegmentSizes" {
                 // `array<i32: 1, 0, 1>` -> IntArray (the variadic
                 // segment encoding; the pass side reads the IntArray)
@@ -948,6 +935,19 @@ fn parse_stmt(
                         Attribute::IntArray(seg)
                     } else {
                         v
+                    }
+                } else {
+                    v
+                }
+            } else if let Attribute::Opaque(t) = &v {
+                // a BARE integer under a scalar-int .td key reprints
+                // typed (`256 : i64`) — the parsed form carries the
+                // typed Int the passes read (the bilinear fixtures'
+                // bare `levels_or_low_fp_type = 256` form)
+                if !t.contains(':') && t.parse::<i64>().is_ok() && is_scalar_int_attr(&name, &k) {
+                    Attribute::Int {
+                        value: t.trim().parse::<i64>().unwrap(),
+                        width: 64,
                     }
                 } else {
                     v
@@ -1033,6 +1033,23 @@ fn parse_stmt(
         }
     }
     for (i, r) in all_results.iter().enumerate() {
+        // `%0:2 = Op(..)` — mlir's CONSECUTIVE-RESULT form (AsmWriter
+        // prints %id:count for N unnamed consecutive results; the
+        // operand references are %id#k, e.g. IE.Split's
+        // `%0:2 = IE.Split(..) .. IE.Concat(%0#0, %0#1)`)
+        if let Some((base, count)) = r.split_once(':') {
+            let count: usize = count
+                .trim()
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("result count: {stmt}")))?;
+            for k in 0..count {
+                let vid = *ctx.op(created).results.get(i + k).ok_or_else(|| {
+                    LitError::Malformed(format!("result #{} missing: {stmt}", i + k))
+                })?;
+                ssa_map.insert(format!("{}#{}", base.trim(), k), vid);
+            }
+            continue;
+        }
         let vid = *ctx
             .op(created)
             .results
@@ -1490,6 +1507,15 @@ fn parse_type_with_aliases(
                     .find(|(n, _)| n.trim_start_matches('#') == name)
                     .and_then(|(_, text)| dims_order_from_map_text(text))
             })
+            .or_else(|| {
+                // the INLINE affine_map spelling (parse_layout_attr
+                // stores the map text itself)
+                if name.trim().starts_with("affine_map<") {
+                    dims_order_from_map_text(name.trim())
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| LitError::Unsupported(format!("layout order: {name}")))?,
         None => {
             // DimsOrder::fromNumDims caps at MAX_NUM_DIMS (dims_order.cpp
@@ -1565,6 +1591,13 @@ fn parse_layout_attr(t: &str) -> Result<(Option<String>, Option<Vec<i64>>), LitE
             let rest = rest.trim().trim_start_matches('=').trim();
             if let Some(name) = rest.strip_prefix('#') {
                 order = Some(name.to_string());
+                continue;
+            }
+            // the INLINE `order = affine_map<...>` spelling (the same
+            // map an input-declared alias stands for — the
+            // dynamic-tensor fixtures' decoration form)
+            if rest.starts_with("affine_map<") {
+                order = Some(rest.to_string());
                 continue;
             }
         }

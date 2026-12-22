@@ -59,6 +59,28 @@ pub mod convert_non_constant_pad_to_slice_and_concat;
 pub mod convert_pad_to_concat;
 pub mod convert_paddings_to_floor_mode;
 pub mod convert_precision_to_fp;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A): the
+// buildConvertToEfficientOps small conversions — the Split-then-Concat
+// round trip that only re-associates dims (pipelines.cpp:488)
+pub mod convert_split_concat_to_affinereshape;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 2): the two-Multiply
+// associativity rewrite (pipelines.cpp:480 — the reference's own NOTE
+// declares it runs after IE.convert-divide-to-multiply)
+pub mod reassociate_multiply;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 3): the DepthToSpace/ScaleShift
+// swap (pipelines.cpp:505 — the td name SwapD2SAndScaleShift)
+pub mod swap_d2s_scale_shift;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 4): the DepthToSpace/ScaleShift
+// swap's small sibling — the Pad/Transpose swap (pipelines.cpp:492,
+// the td name SwapPadLayer)
+pub mod swap_pad;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 5): the GRN -> NormalizeL2
+// rewrite (pipelines.cpp:494, the td name convert-grn-to-normalizel2)
+pub mod convert_grn_to_normalize_l2;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 6): the Subtract -> Add/DW-conv
+// rewrite (pipelines.cpp:482; the cpp kept its historical
+// convert_subtract_to_negative_add.cpp filename)
+pub mod convert_subtract_to_negative_add;
 // GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
 // the shared convert_op_types machinery in convert_precision_to_fp)
 pub mod convert_const_dynamic_dequantize_to_dequantize;
