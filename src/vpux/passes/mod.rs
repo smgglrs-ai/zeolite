@@ -81,6 +81,33 @@ pub mod convert_grn_to_normalize_l2;
 // rewrite (pipelines.cpp:482; the cpp kept its historical
 // convert_subtract_to_negative_add.cpp filename)
 pub mod convert_subtract_to_negative_add;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 1): the Concat-of-Transposes
+// swap (pipelines.cpp:483 — the buildConvertToEfficientOps member; the
+// pass ALSO runs at buildAdjustLayoutPipeline :226, still a gap there)
+pub mod swap_transpose_with_concat;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 2): the option-gated D2S ->
+// TransposedConv conversion (pipelines.cpp:501-503;
+// enableD2SToTransposedConvConversion defaults TRUE under the NPU40XX
+// DefaultHW — the golden-config resolution recorded in the module doc)
+pub mod convert_d2s_to_transpose_conv;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 3): the INDEX-mode Reverse ->
+// H*W depthwise GroupConvolution rewrite (pipelines.cpp:505 — the
+// buildConvertToEfficientOps TAIL member)
+pub mod convert_reverse_to_dw_conv;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 4): the GatherElements -> Gather
+// pair (pipelines.cpp:480 — the chunked flat-Gather form + the Tile
+// pattern)
+pub mod convert_gather_elements_to_gather;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 5): the Interpolate/Roll spatial
+// transposes (pipelines.cpp:481 — the non-spatial interpolation into
+// the H/W frame + the SEPtrs-gated roll transpose + the slice-concat
+// decompose)
+pub mod convert_to_spatial_op;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 6): the Divide -> Multiply pair
+// (pipelines.cpp:474 — the builder's FIRST member: the const inverse,
+// the FQ-backed re-FQ, the DQ-backed rescaled-quant chain, the
+// non-const Divide(1, x) form)
+pub mod convert_divide_to_multiply;
 // GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
 // the shared convert_op_types machinery in convert_precision_to_fp)
 pub mod convert_const_dynamic_dequantize_to_dequantize;

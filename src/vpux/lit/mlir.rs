@@ -320,7 +320,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         if line.starts_with("func.func") {
             // the header can span lines (args on continuation lines,
             // an `attributes {...}` dict before the body brace) — join
-            // until only the body '{' remains open
+            // until the body '{'
             let mut header = line.to_string();
             while !module_header_complete(&header) {
                 match lines.next() {
@@ -331,6 +331,19 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
                     None => return Err(LitError::Malformed("unterminated func header".into())),
                 }
             }
+            // a header line carrying body statements AFTER the body
+            // '{' (`func.func @f(...) -> ty {    %0 = IE.Reverse(..) {`
+            // — the reference's own lit files carry the form): split
+            // the remainder off and re-feed it as the first body line
+            let (header, tail) = match body_brace_pos(&header) {
+                Some(pos) => {
+                    let tail = header[pos + 1..].trim().to_string();
+                    let h = header[..=pos].trim_end().to_string();
+                    let tail = if tail.is_empty() { None } else { Some(tail) };
+                    (h, tail)
+                }
+                None => (header.clone(), None),
+            };
             let (f, body) = parse_func(
                 &mut ctx,
                 module_block,
@@ -339,6 +352,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
                 &mut ssa_map,
                 &aliases,
                 &elem_aliases,
+                tail,
             )?;
             func = Some((f, body));
             continue;
@@ -387,6 +401,7 @@ fn learn_scalar_spellings(text: &str) -> Vec<(crate::vpux::ir::types::ElemType, 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_func(
     ctx: &mut IrContext,
     module_block: crate::vpux::ir::BlockId,
@@ -395,6 +410,9 @@ fn parse_func(
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
     elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+    // the header-line tail (body statements sharing the header line,
+    // split off by the caller) — fed to the statement stream FIRST
+    pending_tail: Option<String>,
 ) -> Result<(OpId, crate::vpux::ir::BlockId), LitError> {
     // func.func @sym(%arg0: T, ...) -> T {
     let header = header.trim();
@@ -452,11 +470,23 @@ fn parse_func(
         return Ok((f, body));
     }
 
-    // body statements (joined across continuation lines)
+    // body statements (joined across continuation lines). The
+    // header-line tail (body statements sharing the header line) is
+    // fed FIRST through the same joiner.
     let mut stmt = String::new();
     let mut closed = false;
-    let mut raw_iter = lines.peekable();
-    while let Some(raw) = raw_iter.next() {
+    let mut pending_line = pending_tail;
+    loop {
+        // pull the next raw line: the pending tail first, then the
+        // stream
+        let raw_owned = match pending_line.take() {
+            Some(p) => p,
+            None => match lines.next() {
+                Some(r) => r.to_string(),
+                None => break,
+            },
+        };
+        let raw = raw_owned.as_str();
         let line = raw.trim();
         if line == "}" && (stmt.is_empty() || balanced(&stmt)) {
             // a '}' line closes the func ONLY when no statement is
@@ -486,7 +516,13 @@ fn parse_func(
             // a bare `return` continues (the operand list spans lines —
             // the ShaveCodeGen shape funcs' 16-tuple returns)
             || stmt.trim() == "return";
-        if let Some(peek) = raw_iter.peek() {
+        // the lookahead: the pending tail when present, else the
+        // stream's peek
+        let peek_owned = match pending_line.as_ref() {
+            Some(p) => Some(p.clone()),
+            None => lines.peek().map(|s| s.to_string()),
+        };
+        if let Some(peek) = peek_owned {
             let p = peek.trim();
             if !p.is_empty()
                 && !p.starts_with("//")
@@ -578,6 +614,16 @@ fn stmt_has_region_body(s: &str) -> bool {
 /// delimiter pair must be closed. `module {`, `module @sym {`,
 /// `module attributes {...} {` (possibly spanning lines).
 fn module_header_complete(s: &str) -> bool {
+    // the body-open '{' completes the header — even mid-line (a
+    // header line can carry the first body statement after the brace:
+    // `func.func @f(...) -> ty {    %0 = IE.Reverse(%arg0) {`)
+    if body_brace_pos(s).is_some() {
+        return true;
+    }
+    // fully balanced, no body brace: the DECLARATION form (a func
+    // whose `attributes {...}` closed with no body following) —
+    // complete only when the return type is PRESENT (a mid-join
+    // header whose `->` rides a continuation line keeps joining)
     let mut p = 0i32;
     let mut b = 0i32;
     let mut c = 0i32;
@@ -601,27 +647,58 @@ fn module_header_complete(s: &str) -> bool {
         }
         prev = ch;
     }
-    if p != 0 || b != 0 || a != 0 {
-        return false;
-    }
-    let t = s.trim_end();
-    if c == 1 && t.ends_with('{') {
-        // the body brace — UNLESS it opens an `attributes {` dict
-        // (the dict spans lines; the body '{' comes after its close)
-        let before = t[..t.len() - 1].trim_end();
-        return !before.ends_with("attributes");
-    }
-    // fully balanced, no body brace: the DECLARATION form (a func
-    // whose `attributes {...}` closed with no body following) —
-    // complete only when the return type is PRESENT (a mid-join
-    // header whose `->` rides a continuation line keeps joining)
-    c == 0 && {
+    p == 0 && b == 0 && a == 0 && c == 0 && {
         let t2 = s.trim_end();
         match t2.rsplit_once("->") {
             Some((_, ret)) => !ret.trim().is_empty(),
             None => false,
         }
     }
+}
+
+/// The body-open '{' position in a func/module header: the first
+/// top-level '{' (outside (), [], <>) at brace depth 0 whose
+/// preceding word is not `attributes` (an `attributes {...}` dict is
+/// a header component, not the body — its braces are tracked and
+/// skipped).
+fn body_brace_pos(s: &str) -> Option<usize> {
+    let mut p = 0i32;
+    let mut b = 0i32;
+    let mut c = 0i32;
+    let mut a = 0i32;
+    let mut prev = '\0';
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => p += 1,
+            ')' => p -= 1,
+            '[' => b += 1,
+            ']' => b -= 1,
+            '<' => a += 1,
+            '>' => {
+                if prev != '-' {
+                    a -= 1;
+                }
+            }
+            '{' if p == 0 && b == 0 && a == 0 => {
+                if c == 0 {
+                    let before = s[..i].trim_end();
+                    if before.ends_with("attributes") {
+                        // the attributes dict — a header component
+                        c += 1;
+                    } else {
+                        return Some(i);
+                    }
+                } else {
+                    c += 1;
+                }
+            }
+            '{' => c += 1,
+            '}' => c -= 1,
+            _ => {}
+        }
+        prev = ch;
+    }
+    None
 }
 
 /// Delimiter balance ((), [], {}, <>) — a statement is complete when
@@ -1140,11 +1217,21 @@ fn parse_const_declare(
         Attribute::Opaque(base_type_text.to_string()),
     );
     if !transforms.is_empty() {
-        ctx.set_attr(
-            created,
-            "lit_transforms",
-            Attribute::Opaque(normalize_transforms(&transforms)),
-        );
+        // the input-declared element-type ALIAS NAMES inside the chain
+        // (`#const.CastElemType<!qElemType>`) expand to their full
+        // !quant.* spellings — the print's alias machinery and the
+        // generated-table registration only know full spellings (the
+        // output rebuilds its alias table; the input names do not
+        // survive)
+        let mut sorted_aliases: Vec<&(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)> =
+            elem_aliases.iter().collect();
+        sorted_aliases.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+        let mut expanded = normalize_transforms(&transforms);
+        for (name, q) in sorted_aliases {
+            let needle = format!("!{}", name.trim_start_matches('!'));
+            expanded = expanded.replace(&needle, &quant_asm_declaration(q));
+        }
+        ctx.set_attr(created, "lit_transforms", Attribute::Opaque(expanded));
     }
     if let Some(r) = results {
         let vid = ctx.op(created).results[0];
@@ -3461,7 +3548,15 @@ pub fn print_split(split: &LitSplit) -> String {
     // float spelling never round-trips the reference's own CHECK
     // text).
     let mut header = String::new();
-    for (name, text) in &used_aliases {
+    // the declarations print SORTED by alias name — the reference's own
+    // lit outputs pin it (@ConvertReverseToGroupConvolutionWithAxesOfNonHW
+    // declares #NHWC, #NWCH, #map: the transpose_out's NHWC before the
+    // body-first NWCH, the generated #map last — ASCII order, mlir's
+    // alias-table iteration). The GENERATED numbering stays first-use
+    // (alias_name_for); only the declaration ORDER sorts.
+    let mut sorted_aliases = used_aliases.clone();
+    sorted_aliases.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, text) in &sorted_aliases {
         let _ = writeln!(header, "{name} = {text}");
     }
     for (name, q) in &elem_aliases {
@@ -3606,7 +3701,7 @@ fn generate_elem_aliases(
 /// from the storage class's nominal range). The reference's own lit
 /// CHECKs pin this spelling (`!quant.uniform<i8:f16:1,
 /// {9.060000e-03,8.190000e-03}>`).
-fn quant_asm_declaration(q: &crate::vpux::ir::types::QuantizedType) -> String {
+pub(crate) fn quant_asm_declaration(q: &crate::vpux::ir::types::QuantizedType) -> String {
     use crate::vpux::ir::types::QuantizedType;
     // the standalone quantile form keeps the substrate's own spelling
     // (no lit case declares one)

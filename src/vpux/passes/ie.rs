@@ -42,6 +42,14 @@ pub struct IEPipelineOptions {
     /// ReferenceSW alone overwrites it false (options_setup.hpp:221);
     /// the NPU40XX DefaultHW keeps the default.
     pub enable_convert_fc_to_conv: bool,
+    /// passes.hpp:635-637 — `enableD2SToTransposedConvConversion`,
+    /// default TRUE (llvm::cl::init(true)). The only overwrite to
+    /// false is the HOST dynamic-shape default (options_setup.hpp:246,
+    /// setupHostDynamicShapeDefaults — DepthToSpace as a SHAVE op for
+    /// HostCompile); the NPU40XX DefaultHW keeps the default, so the
+    /// buildConvertToEfficientOps :501-503 member RUNS under the
+    /// golden config.
+    pub enable_d2s_to_transposed_conv_conversion: bool,
 }
 
 impl Default for IEPipelineOptions {
@@ -50,6 +58,7 @@ impl Default for IEPipelineOptions {
             enable_grouped_matmul: true,
             force_attention_decomposition: true,
             enable_convert_fc_to_conv: true,
+            enable_d2s_to_transposed_conv_conversion: true,
         }
     }
 }
@@ -1571,9 +1580,17 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     // M ConvertToEfficientOps (pipelines.cpp:470-507): the members before
     // convert-shape-to-4d (:477)
-    v.push(gap(
-        "IE.convert-divide-to-multiply",
-        "dialect/IE/transforms/passes/convert_divide_to_multiply.cpp",
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.convert-divide-to-multiply — TRANSLATED (the builder's FIRST
+    // member, pipelines.cpp:474 — the four divisor rewrites: the const
+    // inverse, the FQ-backed re-FQ, the DQ-backed rescaled-quant chain,
+    // and the non-const Divide(1, x) form). The corpus carries no
+    // IE.Divide (the inventory doc's own record) — the byte gates
+    // arbitrate the value-neutrality. The reference's own NOTE at :475
+    // (ReAssociateMultiply relies on this pass) is why the reassociate
+    // member sits directly below.
+    v.push(pass(
+        crate::vpux::passes::convert_divide_to_multiply::ConvertDivideToMultiplyPass,
     ));
     // pass-coverage round 4 (unit-block A) FLIP:
     // IE.reassociate-multiply — TRANSLATED (the two-Multiply
@@ -1593,22 +1610,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
                                                    // then declines the model-root Add — the reference's own path
     v.push(pass(CanonicalizerPass)); // :479 — "Canonicalizer required after ConvertShapeTo4DPass"
                                      // The remaining M members after convert-shape-to-4d (:478-507)
-    for (id, cite) in [
-        (
-            "IE.convert-gather-elements",
-            "dialect/IE/transforms/passes/convert_gather_elements_to_gather.cpp",
-        ),
-        (
-            "IE.convert-to-spatial-op",
-            "dialect/IE/transforms/passes/convert_to_spatial_op.cpp",
-        ),
-        (
-            "IE.swap-transpose-concat",
-            "dialect/IE/transforms/passes/swap_transpose_with_concat.cpp",
-        ),
-    ] {
-        v.push(gap(id, cite));
-    }
+                                     // pass-coverage round 4 (unit-block B) FLIP:
+                                     // IE.convert-gather-elements — TRANSLATED (the GatherElements ->
+                                     // Gather pair, pipelines.cpp:480 — the chunked flat-Gather form
+                                     // for the >32768-index DMA-safe class + the Tile pattern)
+    v.push(pass(
+        crate::vpux::passes::convert_gather_elements_to_gather::ConvertGatherElementsToGatherPass,
+    ));
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.convert-to-spatial-op — TRANSLATED (the Interpolate/Roll
+    // spatial transposes, pipelines.cpp:481 — the non-spatial
+    // interpolation into the H/W frame, the SEPtrs-gated roll
+    // transpose, and the slice-concat decompose)
+    v.push(pass(
+        crate::vpux::passes::convert_to_spatial_op::ConvertToSpatialOpPass,
+    ));
     // pass-coverage round 4 (unit-block A) FLIP:
     // IE.convert-subtract-to-add — TRANSLATED (the four-scenario
     // Subtract -> Add/DW-conv rewrite; the cpp lives at
@@ -1616,6 +1632,20 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // is createConvertSubtractToAddPass)
     v.push(pass(
         crate::vpux::passes::convert_subtract_to_negative_add::ConvertSubtractToAddPass,
+    ));
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.swap-transpose-concat — TRANSLATED (the Concat-of-Transposes
+    // swap, pipelines.cpp:483). POSITION CORRECTION (recorded): the
+    // reference runs ConvertSubtractToAdd at :482 BEFORE
+    // SwapTransposeConcat at :483; this marker previously sat one slot
+    // early (before the Subtract flip) — a pre-existing flattening
+    // error against the pinned order (docs/vpux-wave4-ie-inventory.md
+    // line 112 lists them reference-ordered); the flip lands it at its
+    // pinned slot. The pass ALSO runs at buildAdjustLayoutPipeline
+    // :226 (still a gap there — the same Pass type runs twice, the
+    // CanonicalizerPass precedent).
+    v.push(pass(
+        crate::vpux::passes::swap_transpose_with_concat::SwapTransposeConcatPass,
     ));
     // pass-coverage round 4 (unit-block A) FLIP:
     // IE.convert-split-concat-to-affinereshape — TRANSLATED (the
@@ -1686,11 +1716,25 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     )); // :500 — the third swap site ("Required to avoid performance
         // regression related to AddOp"), between ConvertGroupConvToConv
         // and the D2S block
-    for (id, cite) in [(
-        "IE.convert-d2s-to-transposed-conv",
-        "dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp",
-    )] {
-        v.push(gap(id, cite));
+        // pass-coverage round 4 (unit-block B) FLIP:
+        // IE.convert-d2s-to-transposed-conv — TRANSLATED (the
+        // buildConvertToEfficientOps member, pipelines.cpp:501-503). THE
+        // OPTION GATE, RESOLVED WITH EVIDENCE: the member is gated by
+        // `enableD2SToTransposedConvConversion`
+        // (include/vpux/compiler/dialect/IE/transforms/passes.hpp:635-637),
+        // `llvm::cl::init(true)` — and the ONLY overwrite-to-false in the
+        // tree is the HOST dynamic-shape default
+        // (pipelines/options_setup.hpp:246,
+        // setupHostDynamicShapeDefaults — "the below options enable
+        // DepthToSpace as a SHAVE operator" for HostCompile); the NPU40XX
+        // DefaultHW setup (dialect_pipeline_strategy.cpp:30-49) touches
+        // neither D2S option, so under the GOLDEN config the option is ON
+        // and the pass RUNS — wired as a normal option-gated push (the
+        // enableConvertFCToConv precedent at OperationConversion:21-23).
+    if options.enable_d2s_to_transposed_conv_conversion {
+        v.push(pass(
+            crate::vpux::passes::convert_d2s_to_transpose_conv::ConvertDepth2SpaceToTransposedConvPass,
+        ));
     }
     // pass-coverage round 4 (unit-block A) FLIP:
     // IE.swap-d2s-and-scale-shift — TRANSLATED (the td name
@@ -1701,12 +1745,17 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::swap_d2s_scale_shift::SwapD2SAndScaleShiftPass,
     ));
-    for (id, cite) in [(
-        "IE.convert-reverse-to-dw-conv",
-        "dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp",
-    )] {
-        v.push(gap(id, cite));
-    }
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.convert-reverse-to-dw-conv — TRANSLATED (the
+    // buildConvertToEfficientOps TAIL member, pipelines.cpp:505 — the
+    // INDEX-mode Reverse -> H*W depthwise GroupConvolution rewrite).
+    // THE BUILDER IS NOW FULLY CLOSED: zero gap() markers remain in
+    // buildConvertToEfficientOpsPipeline's flattened section (the
+    // second reference builder at complete coverage, after
+    // buildAdjustForVPUPipeline).
+    v.push(pass(
+        crate::vpux::passes::convert_reverse_to_dw_conv::ConvertReverseToDWConvPass,
+    ));
     // buildAdjustForVPUPipeline (pipelines.cpp:377-408) — the flattened
     // member list (trace members 150-171). The walk/conversion passes
     // (150-164) target legalized classes absent from the corpus; the

@@ -1320,7 +1320,32 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // splat-to-bias broadcast, the Multiply-with-const arm; the
     // canonicalizer pair carries the OperationFolder const hoist and
     // mlir's Commutative-trait operand sort) = 152
-    assert_eq!(translated, 152, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 1): + IE.swap-transpose-concat
+    // (:483 — the Concat-of-Transposes swap; the marker previously sat
+    // one slot early, the flip lands it at its pinned position AFTER
+    // convert-subtract-to-add) = 153
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 2): + IE.convert-d2s-to-
+    // transposed-conv (:501-503 — the option-gated member;
+    // enableD2SToTransposedConvConversion defaults TRUE under the
+    // NPU40XX DefaultHW golden config, the pass RUNS) = 154
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 3): + IE.convert-reverse-to-
+    // dw-conv (:505 — the INDEX-mode Reverse -> H*W depthwise
+    // GroupConvolution rewrite; the builder's TAIL member — with it,
+    // buildConvertToEfficientOpsPipeline is FULLY CLOSED) = 155
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 4): + IE.convert-gather-
+    // elements (:480 — the GatherElements -> Gather pair: the chunked
+    // flat-Gather DMA-safe form + the Tile pattern) = 156
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 5): + IE.convert-to-spatial-op
+    // (:481 — the Interpolate/Roll spatial transposes: the non-spatial
+    // interpolation into the H/W frame, the SEPtrs-gated roll
+    // transpose, the slice-concat decompose) = 157
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 6): + IE.convert-divide-to-
+    // multiply (:474 — the builder's FIRST member: the const inverse,
+    // the FQ-backed re-FQ, the DQ-backed rescaled-quant chain, the
+    // non-const Divide(1, x) form). THE BUILDER IS FULLY CLOSED: with
+    // this flip zero gap() markers remain in
+    // buildConvertToEfficientOpsPipeline's flattened section = 158
+    assert_eq!(translated, 158, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

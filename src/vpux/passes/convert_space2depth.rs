@@ -31,7 +31,7 @@
 //! drivers::walk_and_apply_patterns.
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::{Attribute, IrContext, OpId, OpName};
 use crate::vpux::passes::drivers::walk_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -199,7 +199,7 @@ impl Pass for ConvertSpace2DepthLayerPass {
 mod tests {
     use super::*;
     use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
-    use crate::vpux::ir::{BlockId, OpBuilder};
+    use crate::vpux::ir::{BlockId, OpBuilder, ValueId};
 
     fn ty(shape: Vec<i64>, elem: ElemType) -> NdType {
         let rank = shape.len();

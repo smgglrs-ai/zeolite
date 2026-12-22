@@ -368,6 +368,12 @@ include!("lit/swap_pad_table.rs");
 include!("lit/convert_grn_to_normalize_l2_table.rs");
 include!("lit/convert_subtract_to_negative_add_table.rs");
 include!("lit/optimize_op_slice_table.rs");
+include!("lit/swap_transpose_concat_table.rs");
+include!("lit/convert_d2s_to_transpose_conv_table.rs");
+include!("lit/convert_reverse_to_dw_conv_table.rs");
+include!("lit/convert_gather_elements_to_gather_table.rs");
+include!("lit/convert_to_spatial_op_table.rs");
+include!("lit/convert_divide_to_multiply_table.rs");
 
 #[test]
 fn convert_paddings_to_floor_mode_family() {
@@ -644,6 +650,90 @@ fn optimize_op_slice_family() {
         OPTIMIZE_OP_SLICE_TABLE,
         &mut [&mut zeolite::vpux::passes::optimize_op_slice::OptimizeOpSlicePass],
         31,
+    );
+}
+
+#[test]
+fn swap_transpose_concat_family() {
+    // the reference RUN line: --swap-transpose-concat
+    family_gate_min(
+        "swap-transpose-concat",
+        SWAP_TRANSPOSE_CONCAT_TABLE,
+        &mut [&mut zeolite::vpux::passes::swap_transpose_with_concat::SwapTransposeConcatPass],
+        2,
+    );
+}
+
+#[test]
+fn convert_d2s_to_transposed_conv_family() {
+    // the reference RUN line: --convert-d2s-to-transposed-conv (the
+    // 40XX platform variant — the family's only NPU4000 coverage)
+    family_gate_min(
+        "convert-d2s-to-transposed-conv",
+        CONVERT_D2S_TO_TRANSPOSED_CONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_d2s_to_transpose_conv::ConvertDepth2SpaceToTransposedConvPass,
+        ],
+        3,
+    );
+}
+
+#[test]
+fn convert_reverse_to_dw_conv_family() {
+    // the reference RUN line: --convert-reverse-to-dw-conv
+    family_gate_min(
+        "convert-reverse-to-dw-conv",
+        CONVERT_REVERSE_TO_DW_CONV_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_reverse_to_dw_conv::ConvertReverseToDWConvPass],
+        7,
+    );
+}
+
+#[test]
+fn convert_gather_elements_to_gather_family() {
+    // the reference RUN line: --convert-gather-elements-to-gather
+    family_gate_min(
+        "convert-gather-elements-to-gather",
+        CONVERT_GATHER_ELEMENTS_TO_GATHER_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_gather_elements_to_gather::ConvertGatherElementsToGatherPass,
+        ],
+        10,
+    );
+}
+
+#[test]
+fn convert_to_spatial_op_family() {
+    // the reference RUN line: --init-compiler="... enable-se-ptrs-
+    // operations=true" --convert-to-spatial-op --canonicalize — the
+    // SEPtrs stamp registers TransposeRoll as in the reference run
+    // (the resolver reproduces the --init-compiler options; the
+    // canonicalizer contributes nothing this file's CHECKs pin)
+    family_gate_opts(
+        "convert-to-spatial-op",
+        CONVERT_TO_SPATIAL_OP_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_to_spatial_op::ConvertToSpatialOpPass],
+        11,
+        &|_| {
+            vec![
+                ("EnableSEPtrsOperations", "true"),
+                ("AllowCustomValues", "true"),
+            ]
+        },
+    );
+}
+
+#[test]
+fn convert_divide_to_multiply_family() {
+    // the reference RUN line: --convert-divide-to-multiply --canonicalize
+    family_gate_min(
+        "convert-divide-to-multiply",
+        CONVERT_DIVIDE_TO_MULTIPLY_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_divide_to_multiply::ConvertDivideToMultiplyPass,
+            &mut CanonicalizerPass,
+        ],
+        22,
     );
 }
 

@@ -835,12 +835,17 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                             let _ = end;
                         }
                         None => {
+                            let mut resolved = d.pattern.clone();
+                            for (k, v) in &vars {
+                                resolved = resolved.replace(&format!("[[{k}]]"), v);
+                            }
                             failures.push(CheckFailure {
                                 line: d.line,
                                 directive: format!("{:?}", d.kind),
                                 message: format!(
-                                    "pattern {:?} not found from line {} (output has {} lines)",
+                                    "pattern {:?} (resolved {:?}) not found from line {} (output has {} lines)",
                                     d.pattern,
+                                    resolved,
                                     start + 1,
                                     lines.len()
                                 ),
