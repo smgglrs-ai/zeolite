@@ -1345,7 +1345,13 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // non-const Divide(1, x) form). THE BUILDER IS FULLY CLOSED: with
     // this flip zero gap() markers remain in
     // buildConvertToEfficientOpsPipeline's flattened section = 158
-    assert_eq!(translated, 158, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // DS51 ROUND 5: + IE.swap-operations-with-gather-and-slice
+    // (OperationConversion — MoveConvertBeforeGather sinks the mask
+    // chain's f16->i8 bridge below the Gather; the DeepSeek carrier)
+    // + IE.swap-convert-with-reshape-kind-ops (the LowPrecision head —
+    // PropagateConvertToFuseConverter fuses the si64->f16 + f16->i8
+    // pair into the single si64->i8 head; the DeepSeek carrier) = 160
+    assert_eq!(translated, 160, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

@@ -279,7 +279,7 @@ fn shave_exit_census_gate() {
     // member 78 AdjustMemorySpaceForSHVOps' +904 (the RMS/
     // BitwiseAnd/Sin/Cos/Tile/ReduceSum attach-list members).
     assert!(
-        stdout.contains("[DHW 63] PASS VPU.OptimizeSharedInputCopyForConcat"),
+        stdout.contains("[DHW 64] PASS VPU.OptimizeSharedInputCopyForConcat"),
         "member 63 OptimizeSharedInputCopyForConcat no longer passes — the \
          shared-input-copy translation broke"
     );
@@ -292,7 +292,7 @@ fn shave_exit_census_gate() {
          Concats) / -3042 (the dead-copy erasure)"
     );
     assert!(
-        stdout.contains("[DHW 78] PASS VPU.AdjustMemorySpaceForSHVOps"),
+        stdout.contains("[DHW 79] PASS VPU.AdjustMemorySpaceForSHVOps"),
         "member 78 AdjustMemorySpaceForSHVOps no longer passes — the SHV \
          CMX-placement translation broke"
     );
@@ -302,8 +302,8 @@ fn shave_exit_census_gate() {
          Copies at member 78 (ds26-shvops-after.txt, 19368)"
     );
     assert!(
-        stdout.contains("DHW walk COMPLETE (80 members, no loud stop)"),
-        "the walk no longer COMPLETES — a DefaultHW member beyond 79 \
+        stdout.contains("DHW walk COMPLETE (81 members, no loud stop)"),
+        "the walk no longer COMPLETES — a DefaultHW member beyond 80 \
          became loud (re-derive the boundary at the new stop, the \
          ORDER=BEFORE probe protocol)"
     );
