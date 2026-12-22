@@ -1,5 +1,5 @@
 {
- "covered_any_form_pct": 41.5,
+ "covered_any_form_pct": 43.0,
  "demand_names_not_in_supply": [
   "IE.arch37xx.initial-low-precision-transformations",
   "IE.fuse-quantization-multiply",
@@ -8,8 +8,6 @@
   "IE.convert-gather-elements",
   "IE.swap-pad",
   "IE.swap-d2s-scale-shift",
-  "IE.legalize-dilated-conv<b>",
-  "IE.convert-groupconv-to-conv<b>",
   "IE.convert-to-convolution",
   "IE.reorder-fake-quantize",
   "IE.adjust-scale-shift-for-dw",
@@ -59,8 +57,8 @@
   "ranked": [],
   "types_not_importable": 0
  },
- "loud_gap_pct": 30.4,
- "ops_modeled_total": 169,
+ "loud_gap_pct": 28.9,
+ "ops_modeled_total": 173,
  "ops_per_dialect": {
   "Bytecode": {
    "modeled": 0,
@@ -98,7 +96,7 @@
    "supply": 2
   },
   "IE": {
-   "modeled": 84,
+   "modeled": 88,
    "registered": 237,
    "supply": 237
   },
@@ -172,12 +170,12 @@
  "ops_supply_total": 972,
  "pass_status_counts": {
   "ABSENT": 150,
-  "gap": 162,
+  "gap": 154,
   "implemented-unregistered": 4,
   "noop-analysis": 3,
   "noop-proven": 39,
   "noop-root-absent": 19,
-  "translated": 146,
+  "translated": 154,
   "translated-emitter": 10
  },
  "pass_status_counts_gated_mentions": {
@@ -199,5 +197,5 @@
  },
  "supply_pipeline_members_unique": 533,
  "translated_emitter_pct": 1.9,
- "translated_pct": 27.4
+ "translated_pct": 28.9
 }

@@ -123,30 +123,30 @@ IE	120	gap	IE.convert-grn-to-normalize-l2	dialect/IE/transforms/passes/convert_g
 IE	121	translated	IE.convert-to-scale-shift	dialect/IE/transforms/passes/convert_to_scale_shift.cpp:833-845
 IE	122	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
 IE	123	translated	ResolveScatterUpdateByTranspose	dialect/IE/transforms/passes/resolve_scatter_update_by_transpose.cpp:42-171
-IE	124	gap	IE.convert-groupconv-to-conv	dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp
+IE	124	translated	IE.convert-groupconv-to-conv	dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp:700-730 + pipelines.cpp:393/:474-500
 IE	125	translated	IE.swap-operations	dialect/IE/transforms/rewriters/swap_operations.cpp:1244-1266 (via NPU40XX/dialect/IE/transforms/pipelines.cpp:136)
 IE	126	gap	IE.convert-d2s-to-transposed-conv	dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp
 IE	127	gap	IE.swap-d2s-scale-shift	dialect/IE/transforms/passes/swap_d2s_scale_shift.cpp
 IE	128	gap	IE.convert-reverse-to-dw-conv	dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp
-IE	129	gap	IE.legalize-dilated-conv	dialect/IE/transforms/passes/legalize_dilated_conv.cpp (pipelines.cpp:382 — the FIRST run: legalize pre-existing dilated Conv/GroupConv ahead of the conversion members; no dilated class exists on the corpus)
+IE	129	translated	IE.legalize-dilated-conv	dialect/IE/transforms/passes/legalize_dilated_conv.cpp:368-464 + pipelines.cpp:382/:391
 IE	130	translated	IE.convert-paddings-to-floor-mode	dialect/IE/transforms/passes/convert_paddings_to_floor_mode.cpp:58-235 + pipelines.cpp:383
 IE	131	translated	IE.convert-nearest-to-broadcast-or-strided-concat	dialect/IE/transforms/passes/convert_nearest_to_broadcast_or_strided_concat.cpp:61-265 + pipelines.cpp:384
 IE	132	translated	IE.convert-bilinear-to-strided-concat-and-conv	dialect/IE/transforms/passes/convert_bilinear_to_strided_concat_and_conv.cpp:356-893 + pipelines.cpp:385
 IE	133	translated	IE.convert-scatter	dialect/IE/transforms/passes/convert_scatter.cpp:1511-1537 + pipelines.cpp:387
-IE	134	gap	IE.convert-transposed-conv-to-conv	dialect/IE/transforms/passes/convert_transposedconv_to_conv.cpp (pipelines.cpp:388 — no transposed conv exists on the corpus)
-IE	135	gap	IE.convert-group-transposed-conv-to-groupconv	dialect/IE/transforms/passes/convert_grouptransposedconv_to_groupconv.cpp (pipelines.cpp:389)
-IE	136	gap	IE.legalize-dilated-conv<b>	dialect/IE/transforms/passes/legalize_dilated_conv.cpp (pipelines.cpp:391 — the SECOND run: legalize the dilated Convs/GroupConvs the two conversion passes above introduce, E#222712)
-IE	137	gap	IE.convert-group-transposed-conv-to-transposed-conv	dialect/IE/transforms/passes/convert_grouptransposedconv_to_transposedconv.cpp (pipelines.cpp:392)
-IE	138	gap	IE.convert-groupconv-to-conv<b>	dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp (pipelines.cpp:393 — the AdjustForVU site)
+IE	134	translated	IE.convert-transposed-conv-to-conv	dialect/IE/transforms/passes/convert_transposedconv_to_conv.cpp:140-173 + pipelines.cpp:388
+IE	135	translated	IE.convert-group-transposed-conv-to-groupconv	dialect/IE/transforms/passes/convert_grouptransposedconv_to_groupconv.cpp:166-219 + pipelines.cpp:389
+IE	136	translated	IE.legalize-dilated-conv	dialect/IE/transforms/passes/legalize_dilated_conv.cpp:368-464 + pipelines.cpp:382/:391
+IE	137	translated	IE.convert-group-transposed-conv-to-transposed-conv	dialect/IE/transforms/passes/convert_grouptransposedconv_to_transposedconv.cpp:333-358 + pipelines.cpp:392
+IE	138	translated	IE.convert-groupconv-to-conv	dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp:700-730 + pipelines.cpp:393/:474-500
 IE	139	translated	IE.convert-upsampling-to-strided-concat	dialect/IE/transforms/passes/convert_upsampling_to_strided_concat.cpp:84-225 + pipelines.cpp:394
 IE	140	translated	IE.convert-negative-pad-to-slice	dialect/IE/transforms/passes/convert_negative_pad_to_slice.cpp:39-151 + pipelines.cpp:395
 IE	141	translated	IE.convert-non-constant-pad-to-slice-and-concat	dialect/IE/transforms/passes/convert_non_constant_pad_to_slice_and_concat.cpp:27-211 + pipelines.cpp:396
 IE	142	translated	IE.fuse-activation-ops	dialect/IE/transforms/rewriters/fuse_activation_ops.cpp:275-288 (the AdjustForVU rewriter executor's fuse-activation-ops set, member 165)
 IE	143	translated	IE.convert-pad-to-concat	dialect/IE/transforms/passes/convert_pad_to_concat.cpp:25-189 + pipelines.cpp:402
-IE	144	gap	IE.convert-depthToSpace	dialect/IE/transforms/passes/convert_depth2space.cpp (pipelines.cpp:403 — createConvertDepth2SpaceLayerPass; no DepthToSpace on the corpus)
-IE	145	gap	IE.convert-spaceToDepth	dialect/IE/transforms/passes/convert_space2depth.cpp (pipelines.cpp:404 — createConvertSpace2DepthLayerPass)
+IE	144	translated	IE.convert-depthToSpace	dialect/IE/transforms/passes/convert_depth2space.cpp:34-147 + pipelines.cpp:403
+IE	145	translated	IE.convert-spaceToDepth	dialect/IE/transforms/passes/convert_space2depth.cpp:34-134 + pipelines.cpp:404
 IE	146	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
-IE	147	gap	IE.optimize-op-slice	dialect/IE/transforms/passes/optimize_op_slice.cpp (pipelines.cpp:406 — createOptimizeOpSlicePass)
+IE	147	translated	IE.optimize-op-slice	dialect/IE/transforms/passes/optimize_op_slice.cpp:551-590 + pipelines.cpp:406
 IE	148	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
 IE	149	translated	mlir.cse	llvm mlir/lib/Transforms/CSE.cpp (pipeline member: IE/transforms/pipelines.cpp:26,153,...)
 IE	150	gap	IE.handle-exclude-pad-for-avgpool	dialect/IE/transforms/passes/handle_exclude_pad_for_avg_pool.cpp (:510; the corpus AvgPools carry no pads)
