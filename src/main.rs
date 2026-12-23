@@ -4140,10 +4140,21 @@ fn main() {
                                         // dumps (ds36-fa-before.ir class). Zero
                                         // behavior change: an output path,
                                         // never /tmp.
-                                        let bt_ir_bt: Option<usize> =
+                                        // r10: the comma-list form — one dump per
+                                        // listed member, <path>-bt<N>.ir (the
+                                        // ZEOLITE_DSIE_IE_IR_BT=169,170 pattern;
+                                        // the barrier-machinery boundary bracket
+                                        // needs several members in one walk). A
+                                        // single index keeps the single-file form.
+                                        let bt_ir_bts: Vec<usize> =
                                             std::env::var("ZEOLITE_DSIE_BACKEND_IR_BT")
                                                 .ok()
-                                                .and_then(|v| v.parse().ok());
+                                                .map(|v| {
+                                                    v.split(',')
+                                                        .filter_map(|s| s.trim().parse().ok())
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
                                         let bt_ir_path =
                                             std::env::var("ZEOLITE_DSIE_BACKEND_IR").ok();
                                         let mut bpre = census(&ctx);
@@ -4358,7 +4369,7 @@ fn main() {
                                                                 );
                                                             }
                                                         }
-                                                        if bt_ir_bt == Some(i) {
+                                                        if bt_ir_bts.contains(&i) {
                                                             if let Some(path) = bt_ir_path.clone() {
                                                                 // the net-func block, nested
                                                                 // regions walked depth-first
@@ -4377,11 +4388,20 @@ fn main() {
                                                                         &mut Default::default(),
                                                                     );
                                                                 }
-                                                                std::fs::write(&path, out).expect(
+                                                                // the multi-member form:
+                                                                // <path>-bt<N>.ir; the
+                                                                // single-member form keeps
+                                                                // the exact <path>
+                                                                let dest = if bt_ir_bts.len() > 1 {
+                                                                    format!("{path}-bt{i}.ir")
+                                                                } else {
+                                                                    path
+                                                                };
+                                                                std::fs::write(&dest, out).expect(
                                                                     "write the backend IR dump",
                                                                 );
                                                                 println!(
-                                                                    "vpux-dsie: BACKEND IR dump after member {i} -> {path}"
+                                                                    "vpux-dsie: BACKEND IR dump after member {i} -> {dest}"
                                                                 );
                                                             }
                                                         }

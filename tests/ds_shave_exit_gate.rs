@@ -629,25 +629,31 @@ fn shave_exit_census_gate() {
         .expect("spawn the staged blob diff");
     let stdout3 = String::from_utf8_lossy(&out3.stdout);
     print!("{stdout3}");
+    // MILE-56 RE-PIN: THE CAMPAIGN CLOSES — the diff is IDENTICAL (the
+    // ledger 6 -> 0: root 2's barrier machinery landed —
+    // SimplifySchedule's reduce arm now runs on the LLM walk under the
+    // DeepSeek pinned simulator cost vector
+    // (docs/data/census/ds-sim-costs.tsv, the r10 capture of the
+    // reference's own InferenceExecutionSimulator LOG_TRACE — the
+    // multi-pin positional guard alongside the qwen vector); every
+    // section byte-identical — see docs/vpux-ds56-report.md). The
+    // IDENTICAL form is the single summary line (no per-section table
+    // prints on a byte-equal diff — the divergence era's per-section
+    // asserts are subsumed by it).
     assert!(
-        !out3.status.success(),
-        "the blob diff unexpectedly reported IDENTICAL — the recorded \
-         recorded state is the 21-section divergence ledger \
-         (docs/data/census/ds43-blob-diff.txt)"
+        out3.status.success(),
+        "the blob diff no longer reports IDENTICAL — the DeepSeek golden \
+         converged at MILE-56; a regression reopened a section"
     );
     assert!(
-        stdout3.contains("a=1530478744 bytes b=1530478744 bytes"),
-        "the blob diff byte counts changed"
+        stdout3.contains("IDENTICAL (1530478744 bytes)"),
+        "the blob diff byte counts changed — expected the byte-identical \
+         1530478744-byte golden form"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference
-    // ticks + activity factor) — 22 -> 21 diverging sections
-    assert!(
-        stdout3
-            .lines()
-            .any(|l| l.contains("perf.metrics") && l.contains("OK")),
-        "perf.metrics diverged — the pinned ticks no longer match the \
-         golden's section (the VPUNN probe pin regressed)"
-    );
+    // ticks + activity factor) — 22 -> 21 diverging sections (the
+    // per-section assert retired at MILE-56: the byte-identical blob
+    // subsumes every section pin)
     let diff_sections = stdout3
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
@@ -724,20 +730,20 @@ fn shave_exit_census_gate() {
     // @+1396, task.dma.0.0 @+39496, task.dma.0.1 @+4096 + their rela
     // symtabs + rela.program.workItem — the BarrierOptimization
     // merge-choice band)
-    assert!(
-        stdout3
-            .lines()
-            .any(|l| l.contains("MetadataSection") && l.contains("OK")),
-        "MetadataSection diverged — the Result tensor-name union regressed"
-    );
+    // (the MetadataSection per-section assert retired at MILE-56 —
+    // subsumed by the byte-identical blob; the MILE-42 pin history:
+    // the Result tensor-name union converged 57/57 on the
+    // ['447','448','hidden_states.9','present.0.key'] chains)
+    // MILE-56: the ledger 6 -> 0 (root 2's barrier machinery landed —
+    // the SimplifySchedule reduce arm's DeepSeek cost pin; the whole
+    // blob byte-identical: managedBarrier + the two task.dma sections
+    // + their rela symtabs + rela.program.workItem all converged with
+    // it)
     assert_eq!(
-        diff_sections, 6,
-        "the staged-diff section ledger changed — expected 6 diverging \
-         sections of 158 (the MILE-55 state: buffer.Constant converged \
-         byte-identical; the remaining 6 are root 2's barrier machinery \
-         — managedBarrier + the two task.dma sections + their rela \
-         symtabs + rela.program.workItem, all size-equal payload-only \
-         deltas); an owner closed or a new divergence opened"
+        diff_sections, 0,
+        "the staged-diff section ledger changed — expected 0 diverging \
+         sections of 158 (the MILE-56 state: the whole blob \
+         byte-identical to the golden); a regression opened a section"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

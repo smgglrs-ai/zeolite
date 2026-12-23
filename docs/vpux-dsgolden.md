@@ -6469,3 +6469,64 @@ LLM walk's IE-EXIT/NCE-EXIT/SHAVE-EXIT/DHW-ENTRY census gates ALL PASS
 walk completes 81 members, the DHW-38 tiling guard passes on the
 quantized filters); fmt clean. Report: docs/vpux-ds55-report.md. NEXT:
 (1) root 2's barrier-merge root; (2) THE GATE.
+
+### (j.58) MILE-56 / ROUND-10 — THE CAMPAIGN CLOSES: root 2 root-caused by the boundary bracket, the reduce arm's DeepSeek cost pin landed, and the whole blob BYTE-IDENTICAL — the ledger 6 → 0
+
+**(a) THE BRACKET** (the round's instrument pair — the reference's own
+IR at every barrier-family boundary in ONE compile via
+`IE_NPU_IR_PRINTING_FILTER` = the 15-pass alternation with
+`ORDER=BEFORE_AFTER` (30 sections, 21 GB, r10-ref-barriers.ir), ours
+via the `ZEOLITE_DSIE_BACKEND_IR_BT` comma-list form; the extraction
+validated end-to-end: the reference's final section reconstructs the
+golden blob's managedBarrier table EXACTLY — 6,606/6,606 producer-count
+AND pid matches). The binding diff, task-by-task:
+
+- **BT84 SplitControlGraph-AFTER: 0/17,073** (wait+update) — identical.
+- **BT85 BarrierOptimization-AFTER: 0/17,073** — identical: the same
+  16,728 → 6,628 merge set. THE ROUND-7 CHARACTERIZATION (the merge
+  choices / orderExecutionTasksAndBarriers / the FIFO trims /
+  SplitControlGraph's 5000-task blocks) IS REFUTED — the merge
+  machinery converges exactly.
+- **BT86 SimplifySchedule-AFTER: 320 wait + 909 update edges missing**
+  — THE FIRST DIVERGENCE. Every later boundary inherits it (BT89's
+  fetch wiring 1,925/2,481; BT93's converged-order state 17/749 — the
+  blob-level residue: the 724 producer ±1 shifts, the ~823 one-slot pid
+  UPDATE-mask offsets, the task-176 group-boundary class, ALL
+  downstream symptom).
+
+**(b) THE ROOT**: our SimplifySchedule ran the reduce arm only under
+the pinned QWEN simulator cost vector's positional guard (the DS36
+closed-VPUNN discipline), which DECLINES the DeepSeek graph (6,628
+barriers ≠ the qwen pin's 7086) — `reduceParallelControlFlows` (the
+cycle-cost-gated cross-flow links), the follow-up
+`optimizeBarriers(false,false,[DMA,DPU,SHAVE])` collapse, and two
+`orderExecutionTasksAndBarriers` calls never ran.
+
+**(c) THE FIX** (the qwen round's own method, 1:1): the reference's
+SimplifySchedule LOG_TRACE on the LLM captured WINDOWED (66.9-s
+compile, 216,559 lines, filter `simplify-schedule` + the quoted
+LOG_LEVEL form), the 17,073 `Run <queue>[…][<idx>]: cost: N` rows
+extracted into `docs/data/census/ds-sim-costs.tsv` (DMA_NN:0 8,410 /
+DMA_NN:1 2,350 / DPU:0 5,675 / SHAVE_ACT:0 638), and the pin
+generalized to `SIM_COST_PINS` — the FIRST vector whose
+(kind, id, queue-length) shape + barrier-count pins match the graph
+applies; no match declines loudly (the corpus walks' provable no-op
+state preserved).
+
+**(d) THE CONVERGENCE**: post-fix BT86-exit = the reference's
+After_SimplifySchedule EXACTLY (0/17,073 both lists); the walk's blob
+**IDENTICAL to the golden** — `zeolite vpux-diff` IDENTICAL
+(1,530,478,744 B), sha256
+`27e67e8cdccaa8027dceee433f15f3c1c8fe97f3afe0d57e1eb63e69549c661e` on
+BOTH files. **THE LEDGER: 6 → 0. THE DEEPSEEK-R1-1.5B BYTE-IDENTITY
+CAMPAIGN IS CLOSED.**
+
+GATES: vpux_gate_check 10/10 (corpus sha `795525b2…c96` EXACT — after
+the blob-neutral instrument edit and after the fix); the qwen
+full-blob gate IDENTICAL (1 passed, 821 s — the qwen pin path
+unchanged); the ds_shave_exit_gate re-pinned to the MILE-56 state (1
+passed, 879 s — the diff IDENTICAL, the ledger 0, the divergence-era
+per-section asserts retired as subsumed by the byte-identical blob);
+the full default suite green; fmt clean. Report: docs/vpux-ds56-report.md. NEXT: the campaign is
+CLOSED; the workstream ladder returns to the pass-coverage census +
+the lit corpus.

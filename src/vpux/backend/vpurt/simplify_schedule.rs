@@ -30,15 +30,16 @@
 //!
 //! THE COST BOUNDARY (the DS36 discipline): the simulator's per-task
 //! cycle costs come from the CLOSED libvpu_cost_model (VPUNN). They
-//! are PINNED from the reference's own simulator LOG_TRACE
-//! (q9-ref-sched.log via scripts/q9-ref-sim-costs-extract.py — every
-//! line `Run <queue>…[<idx>]: cost: N cycleBegin: N cycleEnd: N`) into
-//! docs/data/census/q9-sim-costs.tsv (kind, id, queue-index, cost;
-//! 17,071 rows). The positional guard = the exact (kind, id,
-//! queue-length) set + the barrier count; on decline the reduce arm is
-//! SKIPPED loudly (the corpus walks: the pass provably links nothing
-//! there, so skipping keeps the frozen corpus blobs byte-identical
-//! while never applying a misaligned cost vector).
+//! are PINNED from the reference's own simulator LOG_TRACE (every line
+//! `Run <queue>…[<idx>]: cost: N cycleBegin: N cycleEnd: N`) into
+//! per-model TSVs under docs/data/census/ — q9-sim-costs.tsv (the
+//! QWEN2.5-1.5B vector, 17,071 rows) and ds-sim-costs.tsv (the
+//! DeepSeek-R1-1.5B vector, 17,073 rows, the r10 capture). The
+//! positional guard = the exact (kind, id, queue-length) set + the
+//! barrier count; on decline the reduce arm is SKIPPED loudly (the
+//! corpus walks: the pass provably links nothing there, so skipping
+//! keeps the frozen corpus blobs byte-identical while never applying a
+//! misaligned cost vector).
 //!
 //! The SHAVE_ACT runtime-dispatch slot count
 //! (_numOfExecutorQueuesForWhichAssignmentIsAtInference —
@@ -55,8 +56,34 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPURT.SimplifySchedule";
 
-/// The pinned QWEN2.5-1.5B simulator cost vector (17,071 rows).
+/// The pinned simulator cost vectors (the VPUNN honest boundary — the
+/// closed libvpu_cost_model the reference links; the costs are captured
+/// from the reference's own InferenceExecutionSimulator LOG_TRACE and
+/// consumed positionally). One per byte-gated model; each is applied
+/// ONLY under its own positional guard (the DS36 apply-blocker).
 const Q9_SIM_COSTS: &str = include_str!("../../../../docs/data/census/q9-sim-costs.tsv");
+/// The DeepSeek-R1-1.5B vector (17,073 rows — r10, captured from
+/// r10-ref-sim.log via scripts/q9-sim-costs-extract.py).
+const DS_SIM_COSTS: &str = include_str!("../../../../docs/data/census/ds-sim-costs.tsv");
+
+/// One pinned vector + its graph-state pins (the barrier count at the
+/// simulator's parseFunc — the resolve step adds no barriers, so it is
+/// the BarrierOptimization-exit count).
+struct SimCostPin {
+    table: &'static str,
+    barrier_count: usize,
+}
+
+const SIM_COST_PINS: [SimCostPin; 2] = [
+    SimCostPin {
+        table: Q9_SIM_COSTS,
+        barrier_count: 7086,
+    },
+    SimCostPin {
+        table: DS_SIM_COSTS,
+        barrier_count: 6628,
+    },
+];
 
 /// BarrierConfigInfo (inference_execution_simulator.hpp:35-60).
 struct VirtBarrier {
@@ -160,39 +187,53 @@ impl InferenceExecutionSimulator {
     ) -> Result<InferenceExecutionSimulator, String> {
         let queues = get_task_op_queues(ctx, func_block, 1, None);
 
-        // the pinned cost table — (kind, id, idx) -> cost
-        let mut table: BTreeMap<(u8, i64, usize), usize> = BTreeMap::new();
-        for line in Q9_SIM_COSTS.lines().filter(|l| !l.is_empty()) {
-            let cols: Vec<&str> = line.split('\t').collect();
-            let kind = kind_code(cols[0]);
-            table.insert(
-                (kind, cols[1].parse().unwrap(), cols[2].parse().unwrap()),
-                cols[3].parse().unwrap(),
-            );
-        }
-
         // the positional guard (the DS36 apply-blocker): every queue
         // matched by (kind, id, length) and the pinned barrier count —
-        // any drift declines the reduce arm (no partial apply)
-        let mut expected: BTreeMap<(u8, i64), usize> = BTreeMap::new();
-        for ((k, id, _), _) in table.iter() {
-            *expected.entry((*k, *id)).or_insert(0) += 1;
-        }
+        // the FIRST pinned vector whose graph-state pins match the
+        // actual graph is applied; any drift declines the reduce arm
+        // (no partial apply)
         let mut actual: BTreeMap<(u8, i64), usize> = BTreeMap::new();
         for q in queues.keys() {
             *actual
                 .entry((kind_code_queue(q.exec_kind), q.id))
                 .or_insert(0) += queues[q].len();
         }
-        let guard_ok = actual == expected && barrier_info.get_num_of_barrier_ops() == 7086;
-
-        if !guard_ok {
-            wlml(&format!(
-                "  SimplifySchedule guard DECLINE: barriers {} (pin 7086); actual queues {actual:?} expected {expected:?}",
-                barrier_info.get_num_of_barrier_ops()
-            ));
-            return Err("declined".into());
+        let mut table: Option<BTreeMap<(u8, i64, usize), usize>> = None;
+        for pin in &SIM_COST_PINS {
+            let mut t: BTreeMap<(u8, i64, usize), usize> = BTreeMap::new();
+            for line in pin.table.lines().filter(|l| !l.is_empty()) {
+                let cols: Vec<&str> = line.split('\t').collect();
+                let kind = kind_code(cols[0]);
+                t.insert(
+                    (kind, cols[1].parse().unwrap(), cols[2].parse().unwrap()),
+                    cols[3].parse().unwrap(),
+                );
+            }
+            let mut expected: BTreeMap<(u8, i64), usize> = BTreeMap::new();
+            for ((k, id, _), _) in t.iter() {
+                *expected.entry((*k, *id)).or_insert(0) += 1;
+            }
+            if actual == expected && barrier_info.get_num_of_barrier_ops() == pin.barrier_count {
+                table = Some(t);
+                break;
+            }
         }
+
+        let table = match table {
+            Some(t) => t,
+            None => {
+                wlml(&format!(
+                "  SimplifySchedule guard DECLINE: barriers {} (pins {}); actual queues {actual:?}",
+                barrier_info.get_num_of_barrier_ops(),
+                SIM_COST_PINS
+                    .iter()
+                    .map(|p| p.barrier_count.to_string())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ));
+                return Err("declined".into());
+            }
+        };
 
         let num_barriers = barrier_info.get_num_of_barrier_ops();
         let mut virt_barriers: Vec<VirtBarrier> = (0..num_barriers)
@@ -781,7 +822,7 @@ impl Pass for SimplifySchedulePass {
                     )?;
                 }
                 Err(_) => {
-                    wlml("  SimplifySchedule: the pinned cost vector DECLINED — the reduce arm skipped");
+                    wlml("  SimplifySchedule: every pinned cost vector DECLINED — the reduce arm skipped");
                 }
             }
 
