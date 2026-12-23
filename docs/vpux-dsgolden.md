@@ -6273,3 +6273,75 @@ corpus byte gates GREEN); `zeolite blob` sha256 795525b2…c96 EXACT
 (ds_shave_exit_gate: BLOB EMITTED 1530478744 + the 7-section ledger)
 and run --ignored; 26/26 new unit tests; fmt clean. Report:
 docs/vpux-ds51-report.md.
+
+### (j.55) MILE-53 / ROUND-7 — THE CONST-POOL ORDER + DMA-LIST ORDER ROUND: the dump-walk anomaly root-caused (a windowed misread hiding the round-6 dmaCount regression), the gate REVERTED to the resolved dmaCount == 1, and the CAT-entry dep structure CONVERGED TO IDENTICAL (0 count / 0 set mismatches over all 16,729 rows); the 7-section residue decomposed into exactly two named roots
+
+**(a) THE ANOMALY (Step 0)**: the ds52-bt49b dump is COMPLETE (ends at
+func.return, all 16,729 execs) and CONSISTENT (the async-deps-count attr
+equals the token-operand count on every exec); "async-deps-count=0
+everywhere" was a windowed view of the dump's zero-dep head region (13 of
+the first 16 execs — the same head shape as the reference's own dump).
+The REAL divergence it pointed at: the round-6 dmaCount==1 gate
+(6e202d1) hard-coded `dma_count = 2` and broke our post-FA dep structure
+from the reference's own CAT-entry dump — ours 0:126/1:9872/2:2141 vs the
+ref's 0:1/1:3320/2:11075/3:2215/4:113 (+5/6/28/30/33 singletons) — while
+our chain-ON (round-5) state matches the reference BUCKET-FOR-BUCKET on
+all ten counts, and the reference's own dump carries the chain edges
+verbatim (its rotary cluster %MatMul_16289→16291→16293→past_key_values.
+key_16295, each DMA waiting the previous same-queue op with NO memory
+relation; its aten::index GatherDMA reads a network input yet waits
+exec 1's token).
+
+**(b) THE FIX (2430ab7)**: dmaCount resolves to **1** — the pinned
+1-tile 0x643E NPU4000 device gives numOfDPUGroups = 1 →
+min(1, MAX_DMA_PORTS_2) = 1 (attributes.cpp:186-188); options_setup.hpp
+applyConfig ALWAYS sets numberOfDMAPorts via getNumberOfDMAEngines (the
+round-6 "stays nullopt → 2" reading missed this); our own
+FeasibleMemoryScheduler construction (:1015/:1052, dmaCount=1) and
+barrier_info's QueueConfig (dma_port_num = 1) model the same
+single-DMA-engine resolution. BLOB-NEUTRAL (3998f9ca…f143 —
+BarrierOptimization strips the chain's redundant waits), so the round-6
+"barrier-ID cascade root" claim was refuted by its own observation.
+
+**(c) THE CONVERGENCE**: the fresh chain-ON walk (ds53-run1) re-dumped
+BT49; the round's new SET-keyed instrument (ds53-depset-diff.py — round
+6 compared COUNTS only) reports 0 count + 0 set mismatches over all
+16,729 rows: round 6's 2-row residue (ops 132/164) is closed
+(e73575b's ComposeSubView), the chain is restored (2430ab7), and the
+CAT-entry dep structure is IDENTICAL to the reference's own dump.
+
+**(d) THE RESIDUE DECOMPOSED (the rela-addend permutation instrument)**:
+(1) THE CONST-POOL PAIR FLIP — the whole task.dma.0.0 rela table differs
+in exactly TWO const addends: ours [head 176,960][C: 466,747,392-B
+embed_tokens.const_dequantized][A: 303,872-B lm_head.scales_f16] vs the
+golden [head][A][C], everything else realigned across the 1.52-GB pool.
+The walk's TRACE_LOC comma-list trace localizes the flip: member 169
+(split-fake-quant) leaves C-then-A (= the reference's own FA-entry
+order), the member-170 mlir.canonicalizer flips to A-then-C (single
+flip, holds through member 271). Round 6's "FA-entry const.Declare order
+already matches" was wrong for this pair. (2) THE
+BARRIEROPTIMIZATION MERGE-CHOICE BAND — NOT positional swaps (0
+adjacent swaps; payloads match positionally): managedBarrier's 6,606
+entries carry IDENTICAL pid sequences + next_same reuse chains with 724
+producer-count ±1 shifts; the task.dma diffs concentrate in word[8]
+(+0x40, the UPDATE masks — compose_dma_task's prod_lo): ~823 tasks whose
+own barrier pid is one slot off with the wait masks matching —
+introduced POST-CAT (the deps are identical) by the barrier machinery
+(merge choices / orderExecutionTasksAndBarriers / the FIFO trims /
+SplitControlGraph's 5000-task block boundaries), plus the
+group-boundary head class at task.dma.0.0 records 176-180 (the golden's
+task 176 updates {0,7} where ours updates {0}).
+
+**(e) THE INSTRUMENTS (committed)**: the IE-member full-IR dump
+(ZEOLITE_DSIE_IE_IR_BT=169,170 + ZEOLITE_DSIE_IE_IR=<prefix> — the
+backend BT dump's exact print form; the const-flip mechanism's ground
+truth, ready for the next round's first walk), the TRACE_LOC comma-list
+form, scripts/ds53-run.sh (the round's walk driver), and
+ds53-depset-diff.py (the SET-keyed dep compare).
+
+GATES: vpux_gate_check 10/10 (the corpus blob sha256 795525b2…c96
+EXACT); the qwen full-blob gate IDENTICAL; the full default suite green;
+the ds_* boundary pins UNCHANGED-VALID (the blob byte-identical to the
+round-5/6 state); fmt clean. THE LEDGER: 7 size-equal sections,
+UNCHANGED (docs/data/census/ds51-run2-blob-diff.txt). Report:
+docs/vpux-ds53-report.md.
