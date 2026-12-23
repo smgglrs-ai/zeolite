@@ -1158,23 +1158,16 @@ impl Pass for FeasibleAllocationPass {
         // unrolling will introduce additional dependency across
         // different DMA engines. But it's fine for single DMA engine").
         // dmaCount = config::getAvailableExecutor(module,
-        // DMA_NN).getCount() — InitResourcesPass's declaration
-        // (init_resources.cpp:86-88: numOfDPUGroups defaults to
-        // VPU::getMaxDPUClusterNum(platform) = DPU_GROUPS_6 on NPU4000,
-        // attributes.cpp:47-56; numOfDMAPorts stays nullopt when the
-        // driver passes the DMA_ENGINES -1 sentinel, options.hpp:678)
-        // resolved by setParamInModule into the global executor
-        // (attributes.cpp:186-188: min(numOfDPUGroups, MAX_DMA_PORTS_2))
-        // — 2 for the pinned NPU4000 platform, so the reference NEVER
-        // runs the chain on any golden graph. DS52 ROUND-6: our
-        // unconditional form chained every consecutive same-queue DMA
-        // pair; the chain edges are transitive-reduction noise on the
-        // corpus (byte gates stayed green), but the LLM's rotary
-        // pad_filter cluster has one surviving edge (132<-10, rotating
-        // 164's reduced set {10,132,163} to {9,132,163}) — the
-        // barrier-ID cascade's root (the managedBarrier/task.dma
-        // mask-word/workItem-addend/const-pool deltas).
-        let dma_count = 2;
+        // DMA_NN).getCount() — the pinned 1-tile 0x643E NPU4000 device
+        // resolves numOfDPUGroups = 1 (options_setup.hpp applyConfig:
+        // getNumberOfDPUGroups honours the device's tile count), so
+        // setParamInModule's NPU40XX arm (attributes.cpp:186-188) gives
+        // the DMA_NN executor min(numOfDPUGroups, MAX_DMA_PORTS_2) = 1
+        // — the same single-DMA-engine resolution the
+        // FeasibleMemoryScheduler construction above models
+        // (feasible_memory_scheduler.hpp:608-613's dmaCount) and
+        // barrier_info.rs's QueueConfig carries (dma_port_num = 1).
+        let dma_count = 1;
         if dma_count == 1 {
             insert_schedule_order_deps_for_executor(
                 &mut deps_info,
