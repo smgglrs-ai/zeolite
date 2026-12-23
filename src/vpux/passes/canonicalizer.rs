@@ -3808,12 +3808,7 @@ impl RewritePattern for ComposeSubView {
             strides: Some(src_strides),
             ..inner_ty
         };
-        let new = rw.create_before(
-            op,
-            OpName::new("VPUIP", "SubView"),
-            vec![src],
-            vec![sub_ty],
-        );
+        let new = rw.create_before(op, OpName::new("VPUIP", "SubView"), vec![src], vec![sub_ty]);
         rw.ctx.set_attr(
             new,
             "static_offsets",
@@ -3830,7 +3825,6 @@ impl RewritePattern for ComposeSubView {
         Ok(true)
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // affine_reshape.cpp:150-241 — IE::AffineReshapeOp::getCanonicalizationPatterns
@@ -8168,8 +8162,11 @@ mod tests {
                 vec![f16(vec![1, 1, 1, 1])],
                 body,
             );
-            b.ctx()
-                .set_attr(elem, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx().set_attr(
+                elem,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0]),
+            );
             b.ctx()
                 .set_attr(elem, "static_sizes", Attribute::IntArray(vec![1, 1, 1, 1]));
             b.ctx().op_mut(elem).loc = Some("elem".into());
@@ -8222,8 +8219,11 @@ mod tests {
                 vec![f16(vec![1, 1, 1, 1])],
                 body,
             );
-            b.ctx()
-                .set_attr(elem, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx().set_attr(
+                elem,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0]),
+            );
             b.ctx()
                 .set_attr(elem, "static_sizes", Attribute::IntArray(vec![1, 1, 1, 1]));
             b.ctx().set_attr(
@@ -8242,7 +8242,6 @@ mod tests {
         // both SubViews survive
         assert_eq!(names, vec!["VPUIP.SubView", "VPUIP.SubView", "func.return"]);
     }
-
 }
 
 #[cfg(test)]
@@ -8410,5 +8409,4 @@ mod mile21_tests {
             "the beta operand dropped (replaceOpWithNewOp input, nullptr, attr)"
         );
     }
-
 }
