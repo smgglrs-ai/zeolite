@@ -7190,6 +7190,23 @@ pub(crate) fn folder_insert_known_constants(
                 .iter()
                 .find(|(rk, t, _)| rk.as_ref() == Some(k) && *t == res_ty)
             {
+                // ZEOLITE_DEBUG_CSE_MERGE=1 — the merge trace: which const
+                // folded onto which (the mass-merge diagnostics)
+                if std::env::var("ZEOLITE_DEBUG_CSE_MERGE").is_ok() {
+                    let prev_loc = match ctx.value(*prev_result).def {
+                        crate::vpux::ir::ValueDef::OpResult { op, .. } => {
+                            ctx.op(op).loc.clone().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    eprintln!(
+                        "cse-merge: {:?} ({:?}x{:?}) onto {:?}",
+                        ctx.op(op).loc.clone().unwrap_or_default(),
+                        res_ty.shape.raw(),
+                        res_ty.elem_type,
+                        prev_loc,
+                    );
+                }
                 ctx.replace_all_uses_with(result, *prev_result);
                 ctx.erase_op(op);
                 changed = true;

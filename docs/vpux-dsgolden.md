@@ -6345,3 +6345,60 @@ the ds_* boundary pins UNCHANGED-VALID (the blob byte-identical to the
 round-5/6 state); fmt clean. THE LEDGER: 7 size-equal sections,
 UNCHANGED (docs/data/census/ds51-run2-blob-diff.txt). Report:
 docs/vpux-ds53-report.md.
+
+### (j.56) MILE-54 / ROUND-8 — ROOT 1 ROOT-CAUSED END-TO-END, THE FIX PROVEN AT THE IE LEVEL, THEN PARKED ONE CONVERGENCE LAYER SHORT (the [106] FQ-legality miss)
+
+**(a) THE MECHANISM (five reference-boundary dumps + our-side dumps, all
+under refdump/ds-ie/)**: the blob's const-pool pair flip is the FINAL-IR
+const-run pair order (the emitter's `elf_lowering_const_order` reverses the
+run in BOTH stacks — the qwen ORDER PILLAR's folder-hoist simulation — so
+ours `[..., A, C, ...]` emits `[head][C][A]` and the reference's
+`[..., C, A, ...]` emits `[head][A][C]`). The reference's C is a FOLD
+PRODUCT: its import is 2-D (ds54-variadic-BEFORE.ir), member 103 creates
+the 2-D FQ, **member 106 (`convert-shape-to-4d`'s FakeQuantizeConverter,
+cpp:938-995, gated by `addDynamicallyLegalOp<IE::FakeQuantizeOp>(isLegalFqOp)`
+:4736/:4292-4305) 4-D-ifies the FQ cluster and leaves the trailing
+IE.Reshape** (ds54-cs4d-AFTER.ir:25265-25290), member 169's `:549`
+shouldDequantize arm creates the 4-D const_dequantized at the FQ's position
+(ds54-sfq-AFTER.ir:15961), and **member 170's canonicalizer AR-const fold
+materializes the 2-D product AT THE ENTRY-BLOCK FRONT**
+(FoldUtils.cpp:246-304 — `setInsertionPointToStart(&entry)`) — C at line 3
+of ds54-ccdd-BEFORE.ir, ahead of the hoisted A. OUR chain is 2-D-native (no
+AR ever exists; the `:549` arm fires in both stacks — multiZeroPoint true,
+`asymmetricPerChannelZeroPointSupported` false, stamped by
+buildInitCompilerPipeline BEFORE the IE pipeline), so our C rides at the
+body position and our member-170 walk hoist-reversal buries it behind A.
+**THE MISS**: our convert_shape_to_4d target registered
+`add_legal_dialect("IE")` with NO FakeQuantize entry — our FakeQuantizeConverter
+(convert_shape_to_4d.rs:909-1019) was complete but unreachable dead code.
+
+**(b) THE FIX, PROVEN THEN PARKED**: the one-line `isLegalFqOp`
+translation + registration landed experimentally: [106] 4-D-ifies the FQs
+exactly like the reference; [170]'s AR-const fold fires and the member-170
+exit = `[C, A, lm_head trio, slices...]` — **the round-7 check ("the
+member-170 exit order must be C-then-A") ACHIEVED**; the IE-exit pair lands
+at the reference's exact slot (C(6114), A(6116) before the norm gamma) with
+the IE-EXIT CENSUS GATE PASSING (12431 = 12431); the corpus wall 10/10 with
+the fix live. **THE PARK**: the walk diverges at the VPU stage — our
+post-SHAVE stage canonicalizer merges the byte-identical placeholder
+weights tables (2,295 `[1536,1,1,4]xI32` o_proj-class + 335 q_proj-class
+onto one, -3101 vs the reference's own -136; our SHAVE exit at 6,231 consts
+MATCHES the reference — the divergence is entirely that one canonicalizer)
+and the q_proj K-split filter surfaces F16 `[2048,128,1,1]` at the DHW-38
+pinned-signature guard (the pinned class: U4 `[5984,128,1,1]`). The fix was
+REVERTED to keep the tree green; the two named downstream layers (the
+weights-table CSE discriminator vs the zdec2 corpus pins; the
+const_transforms compose-decline over the [Reshape, CastElemType] chains)
+are the next round's first jobs — the full ladder + the dump index in
+docs/vpux-ds54-report.md.
+
+**(c) THE INSTRUMENT (committed)**: `ZEOLITE_DEBUG_CSE_MERGE=1` — the
+folder CSE's merge trace (which const folded onto which), the diagnostics
+that named the mass-merge classes.
+
+GATES: vpux_gate_check 10/10 (the corpus sha `795525b2…c96` EXACT); the
+full default suite green (67 test binaries); the qwen full-blob gate
+IDENTICAL (the final tree); fmt clean. THE LEDGER: **7 size-equal sections,
+UNCHANGED** (root 1 root-caused to the exact line with the fix proven at
+the IE level and parked; root 2 not reached — its round-7 instruments
+stand ready). Report: docs/vpux-ds54-report.md.
