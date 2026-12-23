@@ -161,7 +161,10 @@ debug print inside the folder's CSE arm, zero behavior change):
 `vpux_gate_check` 10/10 (the corpus sha
 `795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
 EXACT); the full default suite green (67 test binaries ok); the qwen
-full-blob gate IDENTICAL (re-run on the final tree); fmt clean. THE LEDGER:
+full-blob gate IDENTICAL (1 passed, 887 s, on the final tree); the
+`ds_shave_exit_gate --ignored` PASS (1 passed, 908 s — the full census
+ladder + the blob/section pins hold, the blob byte-identical to the
+round-7 state); fmt clean. THE LEDGER:
 **7 size-equal sections, unchanged** (the round-7 state — both roots
 root-caused, root 1 to the exact line, neither landed).
 

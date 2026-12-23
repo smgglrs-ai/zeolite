@@ -6398,7 +6398,9 @@ that named the mass-merge classes.
 
 GATES: vpux_gate_check 10/10 (the corpus sha `795525b2…c96` EXACT); the
 full default suite green (67 test binaries); the qwen full-blob gate
-IDENTICAL (the final tree); fmt clean. THE LEDGER: **7 size-equal sections,
-UNCHANGED** (root 1 root-caused to the exact line with the fix proven at
-the IE level and parked; root 2 not reached — its round-7 instruments
-stand ready). Report: docs/vpux-ds54-report.md.
+IDENTICAL (1 passed, 887 s, on the final tree); the ds_shave_exit_gate
+--ignored PASS (1 passed, 908 s — the census ladder + the blob/section
+pins hold at the round-7 state); fmt clean. THE LEDGER: **7 size-equal
+sections, UNCHANGED** (root 1 root-caused to the exact line with the fix
+proven at the IE level and parked; root 2 not reached — its round-7
+instruments stand ready). Report: docs/vpux-ds54-report.md.
