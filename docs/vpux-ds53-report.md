@@ -120,7 +120,8 @@ golden's task 176 updates {0,7} and waits {0,7} where ours updates {0}
 (73 test binaries ok, 0 failed); `vpux_gate_check` 10/10 (the corpus
 blob sha256 `795525b2f699354495325f8232216045608c064dcd60e1f0627be7401ec46c96`
 EXACT); the qwen full-blob gate IDENTICAL (1 passed, 1530556736 B,
-896 s); the ds_* boundary gates UNCHANGED-VALID (the blob is byte-identical
+896 s); the ds_shave_exit_gate --ignored PASS (1 passed, 867 s — the
+full census ladder + the blob/section pins hold; the blob is byte-identical
 to the round-5/6 pin state — `3998f9ca…f143`, re-verified by the
 ds53-run1 walk: every boundary census gate passed, zero STOP lines);
 fmt clean. The walk peaks 6.6 GB RSS (heavy-run 19G, the BT49 dump adds
