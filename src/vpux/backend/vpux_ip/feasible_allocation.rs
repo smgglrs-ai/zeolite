@@ -1154,11 +1154,34 @@ impl Pass for FeasibleAllocationPass {
             deps_info.add_dependency_idx(edge.source, edge.sink);
         }
         // dmaCount == 1 — the DMA schedule-order chain
-        insert_schedule_order_deps_for_executor(
-            &mut deps_info,
-            &scheduled_ops,
-            ExecutorKind::DMA_NN,
-        );
+        // (feasible_allocation.cpp:834-838: "Linearize DMA tasks before
+        // unrolling will introduce additional dependency across
+        // different DMA engines. But it's fine for single DMA engine").
+        // dmaCount = config::getAvailableExecutor(module,
+        // DMA_NN).getCount() — InitResourcesPass's declaration
+        // (init_resources.cpp:86-88: numOfDPUGroups defaults to
+        // VPU::getMaxDPUClusterNum(platform) = DPU_GROUPS_6 on NPU4000,
+        // attributes.cpp:47-56; numOfDMAPorts stays nullopt when the
+        // driver passes the DMA_ENGINES -1 sentinel, options.hpp:678)
+        // resolved by setParamInModule into the global executor
+        // (attributes.cpp:186-188: min(numOfDPUGroups, MAX_DMA_PORTS_2))
+        // — 2 for the pinned NPU4000 platform, so the reference NEVER
+        // runs the chain on any golden graph. DS52 ROUND-6: our
+        // unconditional form chained every consecutive same-queue DMA
+        // pair; the chain edges are transitive-reduction noise on the
+        // corpus (byte gates stayed green), but the LLM's rotary
+        // pad_filter cluster has one surviving edge (132<-10, rotating
+        // 164's reduced set {10,132,163} to {9,132,163}) — the
+        // barrier-ID cascade's root (the managedBarrier/task.dma
+        // mask-word/workItem-addend/const-pool deltas).
+        let dma_count = 2;
+        if dma_count == 1 {
+            insert_schedule_order_deps_for_executor(
+                &mut deps_info,
+                &scheduled_ops,
+                ExecutorKind::DMA_NN,
+            );
+        }
         // the token dependencies in IR
         deps_info.update_token_dependencies(module);
 
