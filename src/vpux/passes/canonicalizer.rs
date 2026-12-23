@@ -3725,6 +3725,114 @@ impl RewritePattern for VPUIPFuseReshapes {
 }
 
 // ---------------------------------------------------------------------------
+// VPUIP::SubViewOp::getCanonicalizationPatterns
+// (dialect/VPUIP/IR/ops/subview.cpp:505-509) — ComposeSubView. DS52
+// ROUND-6: the rotary pad_filter cluster's row-0 SubView ([1,16,1,1] over
+// the 16x16 expanded buffer) with the element/row-1-15 child views on top
+// — the reference composes both chains at the post-ConvertExpand
+// canonicalizer (40xx DefaultHW pipelines.cpp:61) and the uncomposed
+// shared intermediate then rides into WrapIntoAsyncRegions: the child
+// regions capture the [1,16] value from the region that owns it, adding
+// the extra token dep (ours 132<-10) the reference's composed graph never
+// forms — the dep rotation behind the barrier-ID cascade (the
+// managedBarrier/task.dma/workItem deltas).
+// ---------------------------------------------------------------------------
+/// subview.cpp:469-498 `ComposeSubView` — a SubView over another SubView
+/// (both without the explicit staticStrides property) collapses to a
+/// single SubView over the producer's source: offsets summed, sizes from
+/// the inner view, the window type re-derived from the producer's source
+/// (inferReturnTypes :380-381 extractViewTile — the source's strides ride
+/// the window when the strides property is absent, :137-140
+/// parseStaticStrides' default arm).
+struct ComposeSubView;
+
+impl RewritePattern for ComposeSubView {
+    fn name(&self) -> &'static str {
+        "ComposeSubView"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPUIP/IR/ops/subview.cpp:469-498 (registered :505-509)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPUIP", "SubView"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("VPUIP", "SubView") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prev).name != OpName::new("VPUIP", "SubView") {
+            return Ok(false);
+        }
+        // :476-478 — decline when either view carries an explicit
+        // staticStrides property
+        if rw.ctx.get_attr(op, "static_strides").is_some()
+            || rw.ctx.get_attr(prev, "static_strides").is_some()
+        {
+            return Ok(false);
+        }
+        let prev_offsets = rw
+            .ctx
+            .get_attr(prev, "static_offsets")
+            .and_then(|a| a.as_int_array())
+            .ok_or("ComposeSubView: producer without static_offsets")?
+            .to_vec();
+        let second_offsets = rw
+            .ctx
+            .get_attr(op, "static_offsets")
+            .and_then(|a| a.as_int_array())
+            .ok_or("ComposeSubView: op without static_offsets")?
+            .to_vec();
+        let sizes = rw
+            .ctx
+            .get_attr(op, "static_sizes")
+            .and_then(|a| a.as_int_array())
+            .ok_or("ComposeSubView: op without static_sizes")?
+            .to_vec();
+        // :480-484 — finalOffsets[i] = producer.offsets[i] + inner.offsets[i]
+        let mut final_offsets = prev_offsets;
+        for (i, o) in second_offsets.iter().enumerate() {
+            final_offsets[i] += o;
+        }
+        // :486-490 — replaceOpWithNewOp<VPUIP::SubViewOp>(origOp,
+        // producerSubViewOp.getSource(), finalOffsets, origOp sizes):
+        // the new op keeps the original's loc; the driver's dead-op sweep
+        // erases the producer once its last use is gone
+        let src = rw.ctx.op(prev).operands[0];
+        let inner_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let src_strides = rw.ctx.value(src).ty.get_strides();
+        let sub_ty = crate::vpux::ir::types::NdType {
+            strides: Some(src_strides),
+            ..inner_ty
+        };
+        let new = rw.create_before(
+            op,
+            OpName::new("VPUIP", "SubView"),
+            vec![src],
+            vec![sub_ty],
+        );
+        rw.ctx.set_attr(
+            new,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(final_offsets),
+        );
+        rw.ctx.set_attr(
+            new,
+            "static_sizes",
+            crate::vpux::ir::Attribute::IntArray(sizes),
+        );
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
 // affine_reshape.cpp:150-241 — IE::AffineReshapeOp::getCanonicalizationPatterns
 // (:245-248): FuseAffineReshapes + FuseWithReshape. The zdec5 res-chain
 // owner: the q-head as_fc output_reshape pairs (AR(8x128x1x1->8x128) +
@@ -7292,6 +7400,15 @@ impl Pass for CanonicalizerPass {
             // the GQA14 [1]-sandwich collapse owner (see the pattern's
             // doc block)
             set.add(Box::new(VPUIPFuseReshapes));
+            // VPUIP::SubViewOp::getCanonicalizationPatterns
+            // (VPUIP/IR/ops/subview.cpp:505-509) — ComposeSubView. The
+            // default canonicalizer registers every op's patterns, so the
+            // composition fires at the first canonicalizer over VPUIP
+            // ops after a chain forms (the 40xx DefaultHW post-
+            // ConvertExpand member, pipelines.cpp:61). DS52 ROUND-6: the
+            // rotary pad_filter row-0 chain owner (see the pattern's
+            // doc block)
+            set.add(Box::new(ComposeSubView));
             // IE.ShapeCastOp::getCanonicalizationPatterns
             // (shape_cast.cpp:105-108) — the round-7 member-280 surface
             // (the shapecast_expand_0/shapecast_out daisy-chain fold)
@@ -8023,6 +8140,109 @@ mod tests {
             other => panic!("expected a lazy Window, got {other:?}"),
         }
     }
+    /// subview.cpp:469-498 — the rotary pad_filter form: SubView([1,16])
+    /// over the 16x16 buffer, then SubView([1,1,1,1]) over THAT, composes
+    /// to one SubView over the buffer (offsets summed, inner sizes, the
+    /// inner's loc; the producer swept dead).
+    #[test]
+    fn compose_subview_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![16, 16, 1, 1]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let row = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![arg],
+                vec![f16(vec![1, 16, 1, 1])],
+                body,
+            );
+            b.ctx()
+                .set_attr(row, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(row, "static_sizes", Attribute::IntArray(vec![1, 16, 1, 1]));
+            let rowv = b.ctx().op(row).results[0];
+            let elem = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![rowv],
+                vec![f16(vec![1, 1, 1, 1])],
+                body,
+            );
+            b.ctx()
+                .set_attr(elem, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(elem, "static_sizes", Attribute::IntArray(vec![1, 1, 1, 1]));
+            b.ctx().op_mut(elem).loc = Some("elem".into());
+            let elemv = b.ctx().op(elem).results[0];
+            b.create(OpName::new("func", "return"), vec![elemv], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(names, vec!["VPUIP.SubView", "func.return"]);
+        assert_eq!(ctx.op(ops[0]).loc.as_deref(), Some("elem"));
+        assert_eq!(ctx.op(ops[0]).operands, vec![arg]);
+        assert_eq!(
+            ctx.get_attr(ops[0], "static_offsets")
+                .and_then(|a| a.as_int_array()),
+            Some(&[0i64, 0, 0, 0][..])
+        );
+        assert_eq!(
+            ctx.get_attr(ops[0], "static_sizes")
+                .and_then(|a| a.as_int_array()),
+            Some(&[1i64, 1, 1, 1][..])
+        );
+    }
+
+    /// subview.cpp:476-478 — the staticStrides property declines the
+    /// composition.
+    #[test]
+    fn compose_subview_declines_on_strides() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![16, 16, 1, 1]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let row = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![arg],
+                vec![f16(vec![1, 16, 1, 1])],
+                body,
+            );
+            b.ctx()
+                .set_attr(row, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(row, "static_sizes", Attribute::IntArray(vec![1, 16, 1, 1]));
+            let rowv = b.ctx().op(row).results[0];
+            let elem = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![rowv],
+                vec![f16(vec![1, 1, 1, 1])],
+                body,
+            );
+            b.ctx()
+                .set_attr(elem, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(elem, "static_sizes", Attribute::IntArray(vec![1, 1, 1, 1]));
+            b.ctx().set_attr(
+                elem,
+                "static_strides",
+                Attribute::IntArray(vec![1, 1, 1, 1]),
+            );
+            let elemv = b.ctx().op(elem).results[0];
+            b.create(OpName::new("func", "return"), vec![elemv], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        // both SubViews survive
+        assert_eq!(names, vec!["VPUIP.SubView", "VPUIP.SubView", "func.return"]);
+    }
+
 }
 
 #[cfg(test)]
@@ -8190,4 +8410,5 @@ mod mile21_tests {
             "the beta operand dropped (replaceOpWithNewOp input, nullptr, attr)"
         );
     }
+
 }
