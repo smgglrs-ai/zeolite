@@ -705,6 +705,25 @@ fn shave_exit_census_gate() {
     // step-2 order + scan free-list surface, with the mask DMA now at
     // the reference's own [101376,102527] — see
     // docs/data/census/ds51-run2-blob-diff.txt)
+    // MILE-55 RE-PIN: the ledger 7 -> 6 (ROOT 1 CLOSED — the [106]
+    // FQ-legality fix + the AR-const-fold's remapped product type + the
+    // createOrFold CSE identity + the const_dequantize blob reader:
+    // member 106's isLegalFqOp registration 4-D-ifies the weights FQs
+    // exactly like the reference, the AR-fold's product const takes
+    // the AR op's own result type (the remapped per-axis quant) so
+    // convert-to-palletization-lut and convert-to-mixed-precision's
+    // axes gate fire (dequantize-const drops from 17 s of F16
+    // materialization to a 2 ms no-op), the createOrFold products
+    // stamp the derived content_attr so resource-distinct import
+    // consts never merge on equal bytes (the Select zero-bound vs the
+    // FQ in_low class), and const_bytes_at_type materializes through
+    // the :549 dequantize stamp at the STAMP-TIME shape — the whole
+    // 1.5-GB buffer.Constant section is byte-identical to the golden,
+    // the [head][A][C] pool order and the C payload included; the
+    // remaining 6 = root 2's barrier machinery: managedBarrier
+    // @+1396, task.dma.0.0 @+39496, task.dma.0.1 @+4096 + their rela
+    // symtabs + rela.program.workItem — the BarrierOptimization
+    // merge-choice band)
     assert!(
         stdout3
             .lines()
@@ -712,13 +731,13 @@ fn shave_exit_census_gate() {
         "MetadataSection diverged — the Result tensor-name union regressed"
     );
     assert_eq!(
-        diff_sections, 7,
-        "the staged-diff section ledger changed — expected 7 diverging \
-         sections of 158 (the round-5 state: all size-equal payload-only \
-         deltas — buffer.Constant + managedBarrier + the two task.dma \
-         sections + their rela symtabs; the FeasibleMemoryScheduler's \
-         step-2 list-schedule order and the scan's free-list reuse own \
-         the remainder); an owner closed or a new divergence opened"
+        diff_sections, 6,
+        "the staged-diff section ledger changed — expected 6 diverging \
+         sections of 158 (the MILE-55 state: buffer.Constant converged \
+         byte-identical; the remaining 6 are root 2's barrier machinery \
+         — managedBarrier + the two task.dma sections + their rela \
+         symtabs + rela.program.workItem, all size-equal payload-only \
+         deltas); an owner closed or a new divergence opened"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

@@ -2708,20 +2708,34 @@ fn fold_const_affine_reshape(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         }
     }
     let mut out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-    // MILE-7 (the quant surface): the ContentAttr chain's final TYPE
-    // keeps the input const's element type (the per-axis quant dim
-    // remap lands in the CastElemType TRANSFORM arg — the reference's
-    // own ConstFoldQuant CHECK pins this split: the folded const's
-    // type prints the input's !qElemType while the transform carries
-    // the remapped !qElemType1). inferElemTypeAffineReshape computes
-    // the remap (const/utils/affine_reshape.cpp:14-55).
+    // The product const's TYPE is the AR OP's own result type — the
+    // fold materializes at `op->getResultTypes()`
+    // (GreedyPatternRewriteDriver.cpp:529-531 materializeConstant),
+    // and the AR's inferReturnTypeComponents already carries the
+    // REMAPPED per-axis quant (IE/IR/ops/affine_reshape.cpp:53-61 —
+    // inferElemTypeAffineReshape, remap on success / the input elem on
+    // nullopt). The transform chain keeps the existing CastElemType
+    // args UNTOUCHED — the reference appends the AffineReshape and
+    // never rewrites them (the ConstFoldQuant fixture's
+    // `type !qElemType / transform !qElemType1` print split is the
+    // ALIAS REGENERATOR at work: the output's first-visited alias name
+    // lands on the result type, the second on the chain arg — both
+    // this form and the inverted one print identically, so the bytes
+    // never discriminated them; the downstream consumers
+    // (convert-to-palletization-lut's quantized_dim, the
+    // convert-to-mixed-precision axes gate) read the TYPE and do).
+    // MILE-55 (round 9): the previous `out_ty.quant = in_ty.quant`
+    // clobber kept the UNREMAPPED dim on the folded const and
+    // declined the whole [184]/[185] weights chain (the F16
+    // materialization at dequantize-const).
     let in_ty = ctx.value(input).ty.clone();
-    let mut quant_remap: Option<crate::vpux::ir::types::QuantizedType> = None;
     if in_ty.quant.is_some() {
         let ar_out_shape = out_ty.shape.raw().to_vec();
-        quant_remap = infer_elem_type_affine_reshape(&in_ty, &mapping, &ar_out_shape);
+        let remapped = infer_elem_type_affine_reshape(&in_ty, &mapping, &ar_out_shape);
         out_ty.elem_type = in_ty.elem_type;
-        out_ty.quant = in_ty.quant.clone();
+        out_ty.quant = Some(std::rc::Rc::new(
+            remapped.unwrap_or_else(|| in_ty.quant.as_deref().unwrap().clone()),
+        ));
     }
     let bytes = ctx
         .get_attr(def, "content_bytes")
@@ -2769,36 +2783,6 @@ fn fold_const_affine_reshape(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         def,
         format!("#const.AffineReshape<[{mapping_text}], [{shape_text}]>"),
     );
-    // the remapped quant type replaces the LAST CastElemType's type
-    // argument in the carried chain (the transformations.cpp
-    // composition pushes the reshape's elem remap into the cast —
-    // :418-505's changeAxis site; the fixture's own
-    // `#const.CastElemType<!qElemType1>` form)
-    if let Some(new_q) = quant_remap {
-        if new_q != *in_ty.quant.as_deref().unwrap() {
-            if let Some(crate::vpux::ir::Attribute::Opaque(t)) =
-                ctx.get_attr(new, "lit_transforms").cloned()
-            {
-                if let Some(pos) = t.rfind("#const.CastElemType<") {
-                    let arg_start = pos + "#const.CastElemType<".len();
-                    if let Some(rel) = t[arg_start..].find('>') {
-                        let arg_end = arg_start + rel;
-                        let rewritten = format!(
-                            "{}{}{}",
-                            &t[..arg_start],
-                            new_q.to_mlir_string(),
-                            &t[arg_end..]
-                        );
-                        ctx.set_attr(
-                            new,
-                            "lit_transforms",
-                            crate::vpux::ir::Attribute::Opaque(rewritten),
-                        );
-                    }
-                }
-            }
-        }
-    }
     Some(ctx.op(new).results[0])
 }
 

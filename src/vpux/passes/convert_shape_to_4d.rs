@@ -1226,6 +1226,27 @@ fn is_4d_legal_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
     in_shape.len() == TARGET_TENSOR_DIM || out_dynamic
 }
 
+fn is_legal_fq_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // isLegalFqOp (:4292-4305). The FQ preserves shape (the in != out
+    // arm is a verifier throw, not a decline — every FQ this pass sees
+    // has equal input/output shapes); an unbounded shape above 4D
+    // cannot reify its merge axes and is kept unchanged (:4300-4303);
+    // otherwise legal iff the rank is already 4.
+    let od = ctx.op(op);
+    let in_shape = ctx.value(od.operands[0]).ty.shape.raw();
+    let out_shape = ctx.value(od.results[0]).ty.shape.raw();
+    let _ = out_shape;
+    if in_shape.len() > TARGET_TENSOR_DIM
+        && od
+            .operands
+            .iter()
+            .any(|&v| ctx.value(v).ty.shape.is_dynamic())
+    {
+        return true;
+    }
+    in_shape.len() == TARGET_TENSOR_DIM
+}
+
 fn all_operands_are_4d(ctx: &IrContext, op: OpId) -> bool {
     // (:4307-4312)
     ctx.op(op)
@@ -1594,6 +1615,12 @@ impl Pass for ConvertShapeTo4DPass {
                 Box::new(|ctx, op, _c| all_operands_are_4d(ctx, op)),
             );
         }
+        // isLegalFqOp (:4292-4305) — without this entry the IE
+        // dialect-level legality above keeps every FQ legal and the
+        // FakeQuantizeConverter never runs (the weights FQs stay at
+        // their imported rank instead of the 4-D form + the trailing
+        // reshape the reference builds).
+        target.add_dynamic_op(OpName::new("IE", "FakeQuantize"), Box::new(is_legal_fq_op));
         for name in [
             "ReduceL1",
             "ReduceL2",

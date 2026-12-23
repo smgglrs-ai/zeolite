@@ -711,7 +711,7 @@ impl RewritePattern for UseConstDequant {
             // today the census walk and the layout legality checks
             // read only shapes/types).
             let out_ty2 = rw.ctx.value(result_of(rw.ctx, op)).ty.clone();
-            let new_const = rw.create_before(op, DECLARE(), vec![], vec![out_ty2]);
+            let new_const = rw.create_before(op, DECLARE(), vec![], vec![out_ty2.clone()]);
             rw.ctx.op_mut(new_const).loc = Some(format!("{loc}.const_dequantized"));
             rw.ctx.set_attr(
                 new_const,
@@ -729,6 +729,18 @@ impl RewritePattern for UseConstDequant {
                 new_const,
                 "const_dequantize",
                 Attribute::Str(q_elem_type.to_mlir_string()),
+            );
+            // the quant axis's SHAPE AT STAMP TIME: the per-axis
+            // quantized_dim indexes the stamp-time type (the [1,OC,1,K]
+            // 4-D form here); the downstream AR/Reshape folds change
+            // the shape without touching the linear element order, so
+            // the reader indexes the channel over THIS shape, never
+            // the final reshaped type (whose dim-1 names a different
+            // axis).
+            rw.ctx.set_attr(
+                new_const,
+                "const_dequantize_shape",
+                Attribute::IntArray(out_ty2.shape.raw().to_vec()),
             );
             let new_out = result_of(rw.ctx, new_const);
             rw.ctx.replace_all_uses_with(result_of(rw.ctx, op), new_out);

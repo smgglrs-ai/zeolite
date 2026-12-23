@@ -645,7 +645,7 @@ pub fn create_or_fold_reshape(
             ctx,
             OpName::new("const", "Declare"),
             vec![],
-            vec![content_ty],
+            vec![content_ty.clone()],
             Some(loc.to_string()),
             pos,
         );
@@ -664,6 +664,14 @@ pub fn create_or_fold_reshape(
         if let Some(a) = ctx.op(decl).attrs.get("storage_elem").cloned() {
             ctx.set_attr(new, "storage_elem", a);
         }
+        // ...and the :549 dequantize stamp rides the same window (see
+        // propagate_storage_elem)
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize").cloned() {
+            ctx.set_attr(new, "const_dequantize", a);
+        }
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize_shape").cloned() {
+            ctx.set_attr(new, "const_dequantize_shape", a);
+        }
         // the base window's splat count survives a reshape unchanged
         if let Some(a) = ctx.op(decl).attrs.get("lit_splat_count").cloned() {
             ctx.set_attr(new, "lit_splat_count", a);
@@ -679,6 +687,25 @@ pub fn create_or_fold_reshape(
             decl,
             format!("#const.Reshape<[{shape_text}]>"),
         );
+        // The fold product's CSE identity is the base const's identity
+        // + the transform (the reference's ContentAttr: base content
+        // + the appended transform — GreedyPatternRewriteDriver.cpp:
+        // 529-531 materializes the folded attr; the folder's
+        // uniquedConstants key is the ATTR, so resource-backed bases
+        // never merge on equal bytes alone). Without the derived key
+        // the product's `content` rides as materialized Bytes and the
+        // bytes-hash regime merges two createOrFold products of
+        // DIFFERENT import consts whose values happen to be equal (the
+        // LLM's Select zero-bound vs the FQ in_low class).
+        {
+            let tok = ctx.type_token(&content_ty);
+            let key = crate::vpux::passes::canonicalizer::derived_content_attr(
+                ctx,
+                decl,
+                format!("reshape::t{tok}"),
+            );
+            ctx.set_attr(new, "content_attr", key);
+        }
         return ctx.op(new).results[0];
     }
     let shape_attr = out_ty.shape.raw().to_vec();
@@ -741,7 +768,7 @@ pub fn create_or_fold_convert(
             ctx,
             OpName::new("const", "Declare"),
             vec![],
-            vec![out_ty],
+            vec![out_ty.clone()],
             Some(loc.to_string()),
             pos,
         );
@@ -796,6 +823,28 @@ pub fn create_or_fold_convert(
                 crate::vpux::ir::Attribute::Str(in_ty.elem_type.name().to_string()),
             );
             ctx.set_attr(new, "storage_elem", deepest);
+        }
+        // the :549 dequantize stamp rides the window through the cast
+        // (see propagate_storage_elem)
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize").cloned() {
+            ctx.set_attr(new, "const_dequantize", a);
+        }
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize_shape").cloned() {
+            ctx.set_attr(new, "const_dequantize_shape", a);
+        }
+        // The fold product's CSE identity: the base const's identity +
+        // the transform (create_or_fold_reshape's comment — the same
+        // ContentAttr-model fix; without it the product's materialized
+        // Bytes content collides two products of different import
+        // consts with equal values).
+        {
+            let tok = ctx.type_token(&out_ty);
+            let key = crate::vpux::passes::canonicalizer::derived_content_attr(
+                ctx,
+                decl,
+                format!("convert::t{tok}"),
+            );
+            ctx.set_attr(new, "content_attr", key);
         }
         return ctx.op(new).results[0];
     }
@@ -965,20 +1014,81 @@ pub fn f16_bits_to_f32_pub(h: u16) -> f32 {
 /// product (every const fold that carries the content window over must
 /// keep the storage — the reference's transforms all operate on
 /// `getStorageElemType()` buffers).
+///
+/// MILE-55 (round 9): the `const_dequantize` stamp (the :549 symbolic
+/// form's quant params) rides the same window — the reference's chain
+/// keeps the quant casts composed through every transform (the FA
+/// chain carries CastElemType<quant.uniform<...>> under the
+/// Reshape/AffineReshape), so a fold product that keeps the raw
+/// window keeps the dequantize too. Without the copy the AR/Reshape
+/// folds orphaned the params and the blob-side reader fell back to
+/// the plain element widening.
 pub fn propagate_storage_elem(ctx: &mut IrContext, new: OpId, from: OpId) {
     if let Some(a) = ctx.op(from).attrs.get("storage_elem").cloned() {
         ctx.set_attr(new, "storage_elem", a);
+    }
+    if let Some(a) = ctx.op(from).attrs.get("const_dequantize").cloned() {
+        ctx.set_attr(new, "const_dequantize", a);
+    }
+    if let Some(a) = ctx.op(from).attrs.get("const_dequantize_shape").cloned() {
+        ctx.set_attr(new, "const_dequantize_shape", a);
     }
 }
 
 /// A const's content bytes materialized at its FINAL element type (the
 /// `getValues<type.elem>` read — the blob-side and sparsify-side form).
+///
+/// MILE-55 (round 9): a const carrying the `const_dequantize` stamp
+/// (the :549 symbolic form — split_fake_quant's const_dequantized)
+/// materializes THROUGH the dequantize: the raw storage window
+/// unpacked at the storage element, `(v - zp) * scale` per channel,
+/// realized at the expressed element — the reference's own chain
+/// reader (getValues over getStorageElemType + the
+/// DequantizeTransformation composed in the ContentAttr). The plain
+/// element widening below is NOT that read: it maps u8 232 to f16
+/// 232.0 where the chain maps it to (232 - zp) * scale.
 pub fn const_bytes_at_type(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
     let bytes = ctx
         .get_attr(op, "content_bytes")
         .or_else(|| ctx.get_attr(op, "content"))?
         .as_byte_slice()?;
-    let to = ctx.value(ctx.op(op).results[0]).ty.elem_type;
+    let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let to = ty.elem_type;
+    if let Some(crate::vpux::ir::Attribute::Str(spelling)) = ctx.get_attr(op, "const_dequantize") {
+        if let Ok(q) = crate::vpux::ir::types::parse_quantized_type(spelling) {
+            let storage_elem = storage_elem_of(ctx, op).or_else(|| match q.storage() {
+                crate::vpux::ir::types::QuantStorage::Elem(e) => Some(*e),
+                _ => None,
+            })?;
+            let vals =
+                crate::vpux::passes::split_fake_quant::unpack_storage_values(bytes, storage_elem)?;
+            // The quant axis indexes the STAMP-TIME shape (the
+            // [1,OC,1,K] form the :549 arm stamped); the reshape
+            // folds preserve the linear element order, so the channel
+            // is computed over that shape — the final reshaped type's
+            // dim-1 names a different axis.
+            let shape: Vec<i64> = ctx
+                .get_attr(op, "const_dequantize_shape")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .unwrap_or_else(|| ty.shape.raw().to_vec());
+            let (scales, zps, qdim) = match &q {
+                crate::vpux::ir::types::QuantizedType::Uniform {
+                    scale, zero_point, ..
+                } => (vec![*scale], vec![*zero_point], 0usize),
+                crate::vpux::ir::types::QuantizedType::UniformPerAxis {
+                    scales,
+                    zero_points,
+                    quantized_dim,
+                    ..
+                } => (scales.clone(), zero_points.clone(), *quantized_dim as usize),
+                _ => return None,
+            };
+            return Some(crate::vpux::passes::split_fake_quant::dequantize_values(
+                &vals, &shape, &scales, &zps, qdim, to,
+            ));
+        }
+    }
     match storage_elem_of(ctx, op) {
         Some(from) if from != to => Some(materialize_elem_bytes(&bytes, from, to)),
         _ => Some(bytes.to_vec()),

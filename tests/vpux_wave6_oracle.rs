@@ -334,6 +334,16 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
 fn build_characterization() -> String {
     let mut out = String::new();
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
+    out.push_str("# STAGE55-DS55 (2026-12-23): the gqa-rot const.Declare 15 -> 16 from the\n");
+    out.push_str("# 09-cse boundary onward (one pair of equal-valued createOrFold\n");
+    out.push_str("# products no longer CSE-merges). ROOT-1's createOrFold CSE identity\n");
+    out.push_str("# fix: the fold products now stamp the derived content_attr (the base\n");
+    out.push_str("# const's identity + the transform), matching the reference's\n");
+    out.push_str("# ContentAttr-keyed folder — two products of DIFFERENT import consts\n");
+    out.push_str("# with equal values stay apart there too (the reference's own\n");
+    out.push_str("# gqa-cse96 dump carries three unmerged tensor<1xf16> Select_561\n");
+    out.push_str("# consts). The extra const dies before the blob (all five corpus\n");
+    out.push_str("# byte gates green) — a live-count pin change only.\n");
     out.push_str("# STAGE46-DS27 (2026-12-05): the MILE-27 bufferization patterns — the\n");
     out.push_str("# SPARSE arm of allocateBuffers at Copy bufferization\n");
     out.push_str("# (allocate_buffers.cpp:76-91) LANDED: a Copy over a grouped value\n");

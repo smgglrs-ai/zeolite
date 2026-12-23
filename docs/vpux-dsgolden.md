@@ -6404,3 +6404,68 @@ pins hold at the round-7 state); fmt clean. THE LEDGER: **7 size-equal
 sections, UNCHANGED** (root 1 root-caused to the exact line with the fix
 proven at the IE level and parked; root 2 not reached — its round-7
 instruments stand ready). Report: docs/vpux-ds54-report.md.
+
+### (j.57) MILE-55 / ROUND-9 — ROOT 1 LANDED AND CLOSED (the [106] fix + its four downstream layers); the 1.5-GB buffer.Constant section BYTE-IDENTICAL, the ledger 7 → 6
+
+**(a) THE FIVE-FIX CHAIN** (all in our folds' product typing — the CSE/
+fold semantics themselves were already right):
+
+1. The **[106] fix verbatim** (the round-8 appendix): `is_legal_fq_op`
+   translated + registered — the weights FQs 4-D-ify exactly like the
+   reference (the FQ cluster + the trailing reshape; the round-7
+   member-170 check achieved: C at position 0, the IE-exit pair at the
+   reference's exact slot, the IE-EXIT CENSUS GATE PASS).
+2. **The AR-const fold's product type**
+   (canonicalizer.rs `fold_const_affine_reshape`): typed at the AR op's
+   own result type — the REMAPPED per-axis quant
+   (IE/IR/ops/affine_reshape.cpp:53-61; the fold materializes at
+   `op->getResultTypes()`, GreedyPatternRewriteDriver.cpp:529-531) —
+   with the chain's CastElemType args untouched. The previous
+   `out_ty.quant = in_ty.quant` clobber kept the unremapped dim-1 on
+   the [2048,128,1,1] products and declined the whole [184]/[185]
+   weights chain (the palletization `quantized_dim` keep +
+   findQuantizedInput's {OC=0} axes gate), pushing 2,969 Dequantizes to
+   IE.dequantize-const's 17-s F16 materialization. The ConstFoldQuant
+   fixture's `type !qElemType / transform !qElemType1` split — the
+   MILE-7 "pin" of the old behavior — is the ALIAS REGENERATOR at
+   work: both semantics print identically; only the downstream TYPE
+   readers discriminate.
+3. **The createOrFold CSE identity** (ie.rs
+   create_or_fold_reshape/convert): the const-input fold arms stamp the
+   derived `content_attr` (base identity + transform) — the
+   import-backed bases key on their resource identity (the op-id
+   fallback in derived_content_attr), the Bytes-backed dense bases keep
+   the byte-equality key. The LLM's Select zero-bound vs FQ-in_low
+   collision (the +1,728 pool-slot residue) is gone; the corpus
+   oracle's gqa-rot pair honestly surfaces the un-merge (15 → 16 live
+   consts from the 09-cse boundary — the reference's own gqa-cse96 dump
+   carries three unmerged tensor<1xf16> Select_561 consts; the extra
+   const dies before the blob — all five corpus byte gates green).
+4. **The const_dequantize blob reader** (ie.rs `const_bytes_at_type`):
+   the :549 symbolic stamp finally has its reader — the raw storage
+   window dequantized `(v − zp) × scale` per channel at the expressed
+   element (the reference's chain reader), never the plain u8→f16
+   widening. The stamp rides the folds (propagate_storage_elem + the
+   createOrFold arms copy it).
+5. **The stamp-time shape** (`const_dequantize_shape`): the per-axis
+   quant dim indexes the STAMP's [1,OC,1,K] form; the reshape folds
+   preserve the linear order, so the reader computes the channel over
+   the stamp's shape (our first version indexed the final 2-D type —
+   the 151,936 scales applied along the 1,536-axis).
+
+**(b) THE CONVERGENCE** (the blob-level ladder): run3 +1,728 (the merged
+Select/in_low slot) → run4 +480,832 (C's head — the widened u8) → run5
++480,834 (C's element 1 — the axis) → **run6: the buffer.Constant
+section (1,522,165,632 B) IDENTICAL** — the [head][A][C] pool order and
+every dequantized payload. **THE LEDGER: 7 → 6** — the remaining six
+(managedBarrier + task.dma.0.0/0.1 + their rela symtabs +
+rela.program.workItem) are root 2's barrier machinery alone.
+
+GATES: vpux_gate_check 10/10 (corpus sha `795525b2…c96` EXACT — run
+after every fix); the qwen full-blob gate IDENTICAL; the full default
+suite green (1,522 — the wave-6 oracle re-pinned with the note); the
+LLM walk's IE-EXIT/NCE-EXIT/SHAVE-EXIT/DHW-ENTRY census gates ALL PASS
+(the DHW-ENTRY at 15,741 ops — the first time past round 7; the DHW
+walk completes 81 members, the DHW-38 tiling guard passes on the
+quantized filters); fmt clean. Report: docs/vpux-ds55-report.md. NEXT:
+(1) root 2's barrier-merge root; (2) THE GATE.
