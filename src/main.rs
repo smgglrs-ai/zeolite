@@ -2738,6 +2738,15 @@ fn main() {
                 .ok()
                 .and_then(|v| v.parse().ok());
             let mut stopped_at: Option<&'static str> = None;
+            // ds53: ZEOLITE_DSIE_IE_IR_BT=169,170 + ZEOLITE_DSIE_IE_IR=<prefix>
+            // — the full-IR dump after those IE members (the const-order
+            // bisect's ground truth; the same print form as the backend
+            // BT dump, one file per member: <prefix>-ie<N>.ir)
+            let ie_ir_bts: Vec<usize> = std::env::var("ZEOLITE_DSIE_IE_IR_BT")
+                .ok()
+                .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+                .unwrap_or_default();
+            let ie_ir_prefix = std::env::var("ZEOLITE_DSIE_IE_IR").ok();
             // mile-17: ZEOLITE_DSIE_TRACE_LOC=<substr> — after EVERY
             // member, print the ops whose loc contains the substr (name +
             // result shapes) — the shape-provenance bisect for the
@@ -2747,9 +2756,18 @@ fn main() {
                 .filter(|v| !v.is_empty());
             let trace_loc_fn = |ctx: &zeolite::vpux::ir::IrContext, i: usize| {
                 let sub = trace_loc.as_deref().unwrap_or("");
+                // ds53: the comma-list form — several substrs in one walk
+                // (the const-order bisect needs two locs traced together,
+                // their print order = the walk order)
+                let subs: Vec<&str> = sub.split(',').collect();
                 for op in ctx.walk_block(ctx.module_block()) {
                     let od = ctx.op(op);
-                    if !od.loc.as_deref().map(|l| l.contains(sub)).unwrap_or(false) {
+                    if !od
+                        .loc
+                        .as_deref()
+                        .map(|l| subs.iter().any(|s| l.contains(s)))
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     let shapes: Vec<String> = od
@@ -2920,6 +2938,23 @@ fn main() {
                                 pre = post;
                                 if trace_loc.is_some() {
                                     trace_loc_fn(&ctx, i);
+                                }
+                                // ds53: the IE-member IR dump (the const-order
+                                // bisect; the backend BT dump's print form)
+                                if ie_ir_bts.contains(&i) {
+                                    if let Some(prefix) = ie_ir_prefix.clone() {
+                                        let mut out = String::new();
+                                        if let Some(fb) = net_func_block_for_dump(&ctx) {
+                                            let mut ordinals = Default::default();
+                                            ir_dump_block(&ctx, fb, 0, &mut out, &mut ordinals);
+                                        }
+                                        let path = format!("{prefix}-ie{i}.ir");
+                                        std::fs::write(&path, out)
+                                            .expect("write the IE-member IR dump");
+                                        println!(
+                                            "vpux-dsie: IE IR dump after member {i} -> {path}"
+                                        );
+                                    }
                                 }
                                 if use_trace.is_some() {
                                     use_trace_fn(&ctx, i);
@@ -4330,129 +4365,11 @@ fn main() {
                                                                 // (the reference printer's
                                                                 // form: op head + operands +
                                                                 // regions)
-                                                                fn dump_block(
-                                                                    ctx: &zeolite::vpux::ir::IrContext,
-                                                                    block: zeolite::vpux::ir::BlockId,
-                                                                    depth: usize,
-                                                                    out: &mut String,
-                                                                    ordinals: &mut std::collections::HashMap<
-                                                                        zeolite::vpux::ir::OpId,
-                                                                        usize,
-                                                                    >,
-                                                                )
-                                                                {
-                                                                    use std::fmt::Write as _;
-                                                                    let pad = "  ".repeat(depth);
-                                                                    for &op in &ctx.block(block).ops
-                                                                    {
-                                                                        // the dump ordinal — the
-                                                                        // producer disambiguator
-                                                                        // (multiple ConfigureBarriers
-                                                                        // share locs)
-                                                                        let ord = ordinals.len();
-                                                                        ordinals.insert(op, ord);
-                                                                        let od = ctx.op(op);
-                                                                        let res: Vec<String> = od
-                                                                            .results
-                                                                            .iter()
-                                                                            .map(|&r| {
-                                                                                let t = &ctx.value(r).ty;
-                                                                                format!(
-                                                                                    "{:?}|{:?}|{:?}|{:?}|{}",
-                                                                                    t.shape.raw(),
-                                                                                    t.order.to_permutation(),
-                                                                                    t.elem_type,
-                                                                                    t.mem_kind,
-                                                                                    match &t.quant {
-                                                                                        Some(q) => q
-                                                                                            .to_mlir_string(),
-                                                                                        None =>
-                                                                                            "-".to_string(),
-                                                                                    }
-                                                                                )
-                                                                            })
-                                                                            .collect();
-                                                                        let _ = writeln!(
-                                                                            out,
-                                                                            "{pad}{} loc=[{}] res=[{}]",
-                                                                            od.name,
-                                                                            od.loc.clone().unwrap_or_default(),
-                                                                            res.join(", ")
-                                                                        );
-                                                                        for (k, &v) in od
-                                                                            .operands
-                                                                            .iter()
-                                                                            .enumerate()
-                                                                        {
-                                                                            let prod = ctx
-                                                                                .defining_op(v)
-                                                                                .map(|p| {
-                                                                                    format!(
-                                                                                        "{}#{}@{}",
-                                                                                        ctx.op(p).name.op,
-                                                                                        ordinals.get(&p).copied().unwrap_or(usize::MAX),
-                                                                                        ctx.op(p).loc.clone().unwrap_or_default()
-                                                                                    )
-                                                                                })
-                                                                                .unwrap_or_else(|| "arg".into());
-                                                                            let t =
-                                                                                &ctx.value(v).ty;
-                                                                            let _ = writeln!(
-                                                                                out,
-                                                                                "{pad}  op{k}: <- {prod} {:?}|{:?}|{:?}|{:?}",
-                                                                                t.shape.raw(),
-                                                                                t.order.to_permutation(),
-                                                                                t.elem_type,
-                                                                                t.mem_kind
-                                                                            );
-                                                                        }
-                                                                        for (k, a) in &od.attrs {
-                                                                            if let Some(arr) = a.as_int_array() {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}={arr:?}"
-                                                                                );
-                                                                            } else if let zeolite::vpux::ir::Attribute::Int { value, .. } = a {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}={value}"
-                                                                                );
-                                                                            } else if let Some(s) = a.as_str() {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}={s:?}"
-                                                                                );
-                                                                            } else if matches!(
-                                                                                a,
-                                                                                zeolite::vpux::ir::Attribute::Unit
-                                                                            ) {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}=unit"
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                        for &r in &od.regions {
-                                                                            for &b in &ctx
-                                                                                .region(r)
-                                                                                .blocks
-                                                                            {
-                                                                                dump_block(
-                                                                                    ctx,
-                                                                                    b,
-                                                                                    depth + 1,
-                                                                                    out,
-                                                                                    ordinals,
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
                                                                 let mut out = String::new();
                                                                 if let Some(fb) =
                                                                     net_func_block_for_dump(&ctx)
                                                                 {
-                                                                    dump_block(
+                                                                    ir_dump_block(
                                                                         &ctx,
                                                                         fb,
                                                                         0,
@@ -11869,4 +11786,92 @@ fn dump_command_buffer(
 
     assert!(pass, "cmdbuf-dump: layout verification FAILED");
     println!("  cmdbuf-dump: all layout checks PASS");
+}
+
+/// The net-func IR dump printer (the BT-dump print form: op head +
+/// operands + attrs + regions, the producer-ordinal disambiguator).
+/// File-scope so the IE-member dump (ZEOLITE_DSIE_IE_IR_BT) shares the
+/// exact print form with the backend tail dump (the ds45-ours-bt-ir.sh
+/// artifacts diff apples-to-apples).
+fn ir_dump_block(
+    ctx: &zeolite::vpux::ir::IrContext,
+    block: zeolite::vpux::ir::BlockId,
+    depth: usize,
+    out: &mut String,
+    ordinals: &mut std::collections::HashMap<zeolite::vpux::ir::OpId, usize>,
+) {
+    use std::fmt::Write as _;
+    let pad = "  ".repeat(depth);
+    for &op in &ctx.block(block).ops {
+        // the dump ordinal — the
+        // producer disambiguator
+        // (multiple ConfigureBarriers
+        // share locs)
+        let ord = ordinals.len();
+        ordinals.insert(op, ord);
+        let od = ctx.op(op);
+        let res: Vec<String> = od
+            .results
+            .iter()
+            .map(|&r| {
+                let t = &ctx.value(r).ty;
+                format!(
+                    "{:?}|{:?}|{:?}|{:?}|{}",
+                    t.shape.raw(),
+                    t.order.to_permutation(),
+                    t.elem_type,
+                    t.mem_kind,
+                    match &t.quant {
+                        Some(q) => q.to_mlir_string(),
+                        None => "-".to_string(),
+                    }
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{pad}{} loc=[{}] res=[{}]",
+            od.name,
+            od.loc.clone().unwrap_or_default(),
+            res.join(", ")
+        );
+        for (k, &v) in od.operands.iter().enumerate() {
+            let prod = ctx
+                .defining_op(v)
+                .map(|p| {
+                    format!(
+                        "{}#{}@{}",
+                        ctx.op(p).name.op,
+                        ordinals.get(&p).copied().unwrap_or(usize::MAX),
+                        ctx.op(p).loc.clone().unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|| "arg".into());
+            let t = &ctx.value(v).ty;
+            let _ = writeln!(
+                out,
+                "{pad}  op{k}: <- {prod} {:?}|{:?}|{:?}|{:?}",
+                t.shape.raw(),
+                t.order.to_permutation(),
+                t.elem_type,
+                t.mem_kind
+            );
+        }
+        for (k, a) in &od.attrs {
+            if let Some(arr) = a.as_int_array() {
+                let _ = writeln!(out, "{pad}  {k}={arr:?}");
+            } else if let zeolite::vpux::ir::Attribute::Int { value, .. } = a {
+                let _ = writeln!(out, "{pad}  {k}={value}");
+            } else if let Some(s) = a.as_str() {
+                let _ = writeln!(out, "{pad}  {k}={s:?}");
+            } else if matches!(a, zeolite::vpux::ir::Attribute::Unit) {
+                let _ = writeln!(out, "{pad}  {k}=unit");
+            }
+        }
+        for &r in &od.regions {
+            for &b in &ctx.region(r).blocks {
+                ir_dump_block(ctx, b, depth + 1, out, ordinals);
+            }
+        }
+    }
 }
