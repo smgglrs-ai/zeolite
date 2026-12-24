@@ -129,6 +129,16 @@ pub fn run_ngraph_passes(model: &mut OvModel<'_>) -> Result<NGraphPassReport, St
     constant_folding(model, &mut report)?;
     cf_round_debug(model, 2);
 
+    // NB: the reference's SliceToStridedSlice (IE.cpp:6030-6031) is NOT
+    // run here — recorded in docs/vpux-lfm-golden.md (c): the v8-Slice
+    // import arm (parse_slice) already imports both spellings as
+    // IE.StridedSlice, so the blob pipeline is spelling-independent;
+    // converting the nGraph layer form changes the qwen pipeline state
+    // (a surviving slice reaches bufferize as VPU.StridedSlice — the
+    // untranslated bufferize pattern), while the canonical instrument
+    // alone sees the spelling. The 21-row Slice-vs-StridedSlice census
+    // residue is the recorded LFM round-1 gate state.
+
     // ---- 3c: AlignEltwiseInputRanks (MOC member) ------------------------
     // (inside CommonOptimizations AFTER the CF sweeps that fold the
     // neg-scalar Converts — the aligned Constants are the fold products)
@@ -160,6 +170,11 @@ fn cf_round_debug(model: &OvModel<'_>, round: u32) {
         "__module.model/aten::slice/Slice_5",
         "SliceAssign_488/Reshape_3",
         "__module.model/aten::mul_/Multiply",
+        // the LFM conv-state write-back chain (the r1 campaign's
+        // attribution instrument)
+        "__module.model.model.layers.0.conv/aten::copy_/Broadcast",
+        "__module.model.model.layers.0.conv/aten::slice/Slice_7",
+        "__module.model.model.layers.0.conv/aten::cat/Concat",
     ];
     for l in &model.layers {
         if watch.contains(&l.friendly_name.as_str()) {
@@ -668,6 +683,47 @@ fn fold_eval(layer: &OvLayer, inputs: &[EvalTensor]) -> Result<Vec<EvalTensor>, 
                         shape,
                         data: EvalData::Floats(
                             av.iter().zip(&bv).map(|(&x, &y)| x.max(y)).collect(),
+                        ),
+                    })
+                }
+            }
+        }
+        // Mod (opset1) has evaluate() (mod.cpp:22-37, the autobroadcast
+        // binop over func::mod<T>, mod.hpp:71-83): integral inputs take
+        // the C remainder `x % y` (mod.hpp:22-27), floating inputs the
+        // truncation form `x - trunc(x/y) * y` (mod.hpp:29-32). Like
+        // Maximum, int-ness is preserved — the LFM conv ListUnpack's
+        // i32 scalars (`seq % conv_L_cache`) must fold as integers (the
+        // write-back type check rejects a float fold of an integer-typed
+        // op).
+        "Mod" => {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let shape = broadcast_shapes(&a.shape, &b.shape)?;
+            let a = broadcast_to(a, &shape)?;
+            let b = broadcast_to(b, &shape)?;
+            match (&a.data, &b.data) {
+                (EvalData::Ints(_), EvalData::Ints(_)) => {
+                    let av = a.as_ints()?;
+                    let bv = b.as_ints()?;
+                    out(EvalTensor {
+                        shape,
+                        data: EvalData::Ints(
+                            av.iter().zip(bv.iter()).map(|(&x, &y)| x % y).collect(),
+                        ),
+                    })
+                }
+                _ => {
+                    let mut av = Vec::new();
+                    let mut bv = Vec::new();
+                    a.as_f64s(&mut av)?;
+                    b.as_f64s(&mut bv)?;
+                    out(EvalTensor {
+                        shape,
+                        data: EvalData::Floats(
+                            av.iter()
+                                .zip(&bv)
+                                .map(|(&x, &y)| x - (x / y).trunc() * y)
+                                .collect(),
                         ),
                     })
                 }
@@ -1721,6 +1777,11 @@ fn squeeze_unsqueeze_to_reshape(
             // SIMPLE_MATCHER_PASS_DEFINITION(EliminateBroadcast,
             // eliminate_nop, v1::Broadcast, v3::Broadcast)): a Broadcast
             // whose output shape equals its input shape is a pass-through.
+            // replace_output_update_name (graph_util.cpp:281-297) moves
+            // the friendly name onto the input's node IFF the output
+            // feeds a Result — the LFM conv-state write-back's
+            // `aten::copy_/Broadcast` name lands on the window Slice
+            // (which SliceToStridedSlice then converts, name intact).
             if l.type_name == "Broadcast" {
                 if let (Some(inp), Some(outp)) = (
                     l.input_ports.first().map(|p| &p.dims[..]),
@@ -1728,6 +1789,16 @@ fn squeeze_unsqueeze_to_reshape(
                 ) {
                     if inp == outp {
                         if let Some((src, _)) = l.inputs.first().and_then(|x| *x) {
+                            let feeds_result = snapshot.iter().any(|c| {
+                                c.type_name == "Result"
+                                    && c.inputs
+                                        .iter()
+                                        .any(|inp| matches!(inp, Some((ci, _)) if *ci == i))
+                            });
+                            if feeds_result {
+                                let name = l.friendly_name.clone();
+                                model.layers[src].friendly_name = name;
+                            }
                             decisions.insert(i, NopDecision::Alias(src));
                         }
                     }
@@ -2277,9 +2348,25 @@ fn align_eltwise_input_ranks(model: &mut OvModel<'_>, report: &mut NGraphPassRep
 // ---------------------------------------------------------------------
 
 /// `nodes_are_equal` (:96-124): same type, same input count, every input
-/// either the SAME source value or an equal-content Constant, and equal
-/// `<data>` attributes.
-fn ops_are_equal(model: &OvModel<'_>, a: &OvLayer, b: &OvLayer) -> bool {
+/// either the SAME source value (through the sweep's redirects) or an
+/// equal-content Constant, and equal `<data>` attributes.
+fn ops_are_equal(
+    model: &OvModel<'_>,
+    redirect: &HashMap<(usize, usize), (usize, usize)>,
+    a: &OvLayer,
+    b: &OvLayer,
+) -> bool {
+    let resolve = |mut key: (usize, usize)| -> (usize, usize) {
+        let mut guard = 0;
+        while let Some(&next) = redirect.get(&key) {
+            key = next;
+            guard += 1;
+            if guard > 10_000 {
+                break;
+            }
+        }
+        key
+    };
     if a.type_name != b.type_name || a.inputs.len() != b.inputs.len() {
         return false;
     }
@@ -2289,10 +2376,12 @@ fn ops_are_equal(model: &OvModel<'_>, a: &OvLayer, b: &OvLayer) -> bool {
     for (ia, ib) in a.inputs.iter().zip(&b.inputs) {
         match (ia, ib) {
             (Some((la, pa)), Some((lb, pb))) => {
+                let (la, pa) = resolve((*la, *pa));
+                let (lb, pb) = resolve((*lb, *pb));
                 if la == lb && pa == pb {
-                    continue; // same source
+                    continue; // same source (post-redirect)
                 }
-                let (ca, cb) = (&model.layers[*la], &model.layers[*lb]);
+                let (ca, cb) = (&model.layers[la], &model.layers[lb]);
                 if ca.type_name != "Constant" || cb.type_name != "Constant" {
                     return false;
                 }
@@ -2319,68 +2408,18 @@ fn ops_are_equal(model: &OvModel<'_>, a: &OvLayer, b: &OvLayer) -> bool {
     true
 }
 
-/// `shared_node_optimization` (:125-171): for every output value with
-/// more than one consumer, group the consumers by type and merge each
-/// later equal op into the earliest (topologically) —
-/// `replace_outputs_update_name`. Constants are never merged directly
-/// (they have no inputs to share); duplicate constants go DEAD as a side
-/// effect and are removed by the DCE.
+/// `shared_node_optimization` (:125-182): ONE topological walk over the
+/// producers; each output value's consumers are grouped by type and
+/// merged into the earliest, IN PLACE — the redirects land in the map as
+/// the walk proceeds, so later groups in the SAME sweep see the merged
+/// producers through `ops_are_equal`'s redirect resolution (the
+/// reference's chain-merge semantics: a consumer group reached after
+/// its producers' group merged sees one shared input and merges too).
 fn shared_op_optimization(model: &mut OvModel<'_>, report: &mut NGraphPassReport) {
-    // consumers of each (layer, out-port)
-    let mut consumers: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
-    for (i, l) in model.layers.iter().enumerate() {
-        for inp in &l.inputs {
-            if let Some((li, oo)) = *inp {
-                consumers.entry((li, oo)).or_default().push(i);
-            }
-        }
-    }
-    // old (layer, out-port) -> replacement (root layer, out-port)
     let mut redirect: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
-    for (_, mut group) in consumers {
-        if group.len() < 2 {
-            continue;
-        }
-        group.sort_unstable();
-        group.dedup();
-        // group by type_name
-        let mut by_type: HashMap<&str, Vec<usize>> = HashMap::new();
-        for &g in &group {
-            by_type
-                .entry(model.layers[g].type_name.as_str())
-                .or_default()
-                .push(g);
-        }
-        for (_, members) in by_type {
-            if members.len() < 2 {
-                continue;
-            }
-            let mut members = members;
-            members.sort_unstable();
-            let mut merged: Vec<usize> = vec![members[0]];
-            for &m in &members[1..] {
-                let mut absorbed = false;
-                for &root in &merged {
-                    if ops_are_equal(model, &model.layers[root], &model.layers[m]) {
-                        for o in 0..model.layers[m].output_ports.len() {
-                            redirect.insert((m, o), (root, o));
-                        }
-                        report.cse_merged += 1;
-                        absorbed = true;
-                        break;
-                    }
-                }
-                if !absorbed {
-                    merged.push(m);
-                }
-            }
-        }
-    }
-    if redirect.is_empty() {
-        return;
-    }
-    // resolve redirect chains (B→A, C→B)
-    let resolve = |mut key: (usize, usize)| -> (usize, usize) {
+    let resolve = |redirect: &HashMap<(usize, usize), (usize, usize)>,
+                   mut key: (usize, usize)|
+     -> (usize, usize) {
         let mut guard = 0;
         while let Some(&next) = redirect.get(&key) {
             key = next;
@@ -2391,10 +2430,79 @@ fn shared_op_optimization(model: &mut OvModel<'_>, report: &mut NGraphPassReport
         }
         key
     };
+    for i in 0..model.layers.len() {
+        let n_out = model.layers[i].output_ports.len();
+        for o in 0..n_out {
+            // the CURRENT consumers of (i, o), resolved through the
+            // sweep's redirects so far
+            let mut group: Vec<usize> = Vec::new();
+            for (j, l) in model.layers.iter().enumerate() {
+                if l.inputs.iter().any(|inp| match inp {
+                    Some((li, oo)) => resolve(&redirect, (*li, *oo)) == (i, o),
+                    None => false,
+                }) {
+                    group.push(j);
+                }
+            }
+            if group.len() < 2 {
+                continue;
+            }
+            group.sort_unstable();
+            group.dedup();
+            // group by type_name
+            let mut by_type: HashMap<String, Vec<usize>> = HashMap::new();
+            for &g in &group {
+                by_type
+                    .entry(model.layers[g].type_name.clone())
+                    .or_default()
+                    .push(g);
+            }
+            for (_, members) in by_type {
+                if members.len() < 2 {
+                    continue;
+                }
+                let mut merged: Vec<usize> = vec![members[0]];
+                for &m in &members[1..] {
+                    let mut absorbed = false;
+                    for &root in &merged {
+                        if ops_are_equal(model, &redirect, &model.layers[root], &model.layers[m]) {
+                            for po in 0..model.layers[m].output_ports.len() {
+                                redirect.insert((m, po), (root, po));
+                            }
+                            // replace_output_update_name's name transfer
+                            // (graph_util.cpp:290-292): the ROOT takes
+                            // the CHILD's friendly name iff the child's
+                            // output feeds a Result
+                            let feeds_result = model.layers.iter().any(|c| {
+                                c.type_name == "Result"
+                                    && c.inputs.iter().any(|inp| match inp {
+                                        Some((ci, _)) => *ci == m,
+                                        None => false,
+                                    })
+                            });
+                            if feeds_result {
+                                let name = model.layers[m].friendly_name.clone();
+                                model.layers[root].friendly_name = name;
+                            }
+                            report.cse_merged += 1;
+                            absorbed = true;
+                            break;
+                        }
+                    }
+                    if !absorbed {
+                        merged.push(m);
+                    }
+                }
+            }
+        }
+    }
+    if redirect.is_empty() {
+        return;
+    }
     for l in model.layers.iter_mut() {
         for inp in l.inputs.iter_mut() {
             if let Some((li, oo)) = *inp {
-                *inp = Some(resolve((li, oo)));
+                *inp = Some(resolve(&redirect, (li, oo)));
             }
         }
     }
@@ -2586,6 +2694,253 @@ mod tests {
         assert!(report.folded.get("Convert").is_none());
         assert!(m.layers.iter().any(|l| l.type_name == "Convert"));
         assert!(m.layers.iter().any(|l| l.type_name == "Multiply"));
+    }
+
+    #[test]
+    #[test]
+    fn nop_broadcast_transfers_result_name() {
+        // The LFM conv-state write-back shape: a shape-equal numpy
+        // Broadcast over a Result-feeding Slice — eliminate_nop's
+        // replace_output_update_name moves the Broadcast's name onto the
+        // input (graph_util.cpp:290-292).
+        let xml = br#"<?xml version="1.0"?>
+<net name="T" version="11">
+  <layers>
+    <layer id="0" name="x" type="Parameter" version="opset1">
+      <data shape="1,3" element_type="f32" />
+      <output><port id="0" precision="FP32"><dim>1</dim><dim>3</dim></port></output>
+    </layer>
+    <layer id="1" name="b" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="0" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="2" name="e" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="8" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="3" name="s" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="16" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="4" name="ax" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="24" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="5" name="the_slice" type="Slice" version="opset8">
+      <input><port id="0"><dim>1</dim><dim>4</dim></port><port id="1"><dim>1</dim></port><port id="2"><dim>1</dim></port><port id="3"><dim>1</dim></port><port id="4"><dim>1</dim></port></input>
+      <output><port id="5" precision="FP32"><dim>1</dim><dim>3</dim></port></output>
+    </layer>
+    <layer id="6" name="in4" type="Parameter" version="opset1">
+      <data shape="1,4" element_type="f32" />
+      <output><port id="0" precision="FP32"><dim>1</dim><dim>4</dim></port></output>
+    </layer>
+    <layer id="7" name="tgt" type="Const" version="opset1">
+      <data element_type="i64" shape="2" offset="32" size="16" />
+      <output><port id="0" precision="I64"><dim>2</dim></port></output>
+    </layer>
+    <layer id="10" name="the_bcast" type="Broadcast" version="opset3">
+      <data mode="numpy" />
+      <input><port id="0"><dim>1</dim><dim>3</dim></port><port id="1"><dim>2</dim></port></input>
+      <output><port id="2" precision="FP32"><dim>1</dim><dim>3</dim></port></output>
+    </layer>
+    <layer id="11" name="out" type="Result" version="opset1">
+      <input><port id="0"><dim>1</dim><dim>3</dim></port></input>
+    </layer>
+  </layers>
+  <edges>
+    <edge from-layer="6" from-port="0" to-layer="5" to-port="0" />
+    <edge from-layer="1" from-port="0" to-layer="5" to-port="1" />
+    <edge from-layer="2" from-port="0" to-layer="5" to-port="2" />
+    <edge from-layer="3" from-port="0" to-layer="5" to-port="3" />
+    <edge from-layer="4" from-port="0" to-layer="5" to-port="4" />
+    <edge from-layer="5" from-port="5" to-layer="10" to-port="0" />
+    <edge from-layer="7" from-port="0" to-layer="10" to-port="1" />
+    <edge from-layer="10" from-port="2" to-layer="11" to-port="0" />
+  </edges>
+</net>"#;
+        let mut bin: Vec<u8> = Vec::new();
+        for v in [1i64, 4, 1, 1] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        bin.extend_from_slice(&1i64.to_le_bytes());
+        bin.extend_from_slice(&3i64.to_le_bytes());
+        let mut m = model(xml, &bin);
+        run_ngraph_passes(&mut m).unwrap();
+        // the Broadcast is gone; the window Slice carries its name (the
+        // v8 layer keeps the Slice spelling — the recorded judgment in
+        // run_ngraph_passes; the import normalizes both spellings)
+        assert!(m.layers.iter().all(|l| l.type_name != "Broadcast"));
+        let sl = m
+            .layers
+            .iter()
+            .find(|l| l.type_name == "Slice")
+            .expect("the window slice");
+        assert_eq!(sl.friendly_name, "the_bcast");
+    }
+
+    #[test]
+    fn cse_merges_chains_in_one_sweep() {
+        // The LFM conv-mask-chain shape: two identical
+        // Slice→Unsqueeze→Convert chains off one Parameter must merge
+        // in ONE topological sweep (the in-place walk — the second
+        // Unsqueeze is a consumer of the merged Slice within the same
+        // sweep, shared_node_optimization.cpp:125-182).
+        let xml = br#"<?xml version="1.0"?>
+<net name="T" version="11">
+  <layers>
+    <layer id="0" name="mask" type="Parameter" version="opset1">
+      <data shape="3" element_type="f32" />
+      <output><port id="0" precision="FP32"><dim>3</dim></port></output>
+    </layer>
+    <layer id="1" name="b0" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="0" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="2" name="e0" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="8" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="3" name="s0" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="16" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="4" name="ax0" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="24" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="5" name="sl0" type="Slice" version="opset8">
+      <input><port id="0"><dim>3</dim></port><port id="1"><dim>1</dim></port><port id="2"><dim>1</dim></port><port id="3"><dim>1</dim></port><port id="4"><dim>1</dim></port></input>
+      <output><port id="5" precision="FP32"><dim>2</dim></port></output>
+    </layer>
+    <layer id="6" name="axu0" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="32" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="7" name="u0" type="Unsqueeze" version="opset1">
+      <input><port id="0"><dim>2</dim></port><port id="1"><dim>1</dim></port></input>
+      <output><port id="2" precision="FP32"><dim>1</dim><dim>2</dim></port></output>
+    </layer>
+    <layer id="8" name="c0" type="Convert" version="opset1">
+      <data destination_type="f32" />
+      <input><port id="0"><dim>1</dim><dim>2</dim></port></input>
+      <output><port id="1" precision="FP32"><dim>1</dim><dim>2</dim></port></output>
+    </layer>
+    <layer id="9" name="sl1" type="Slice" version="opset8">
+      <input><port id="0"><dim>3</dim></port><port id="1"><dim>1</dim></port><port id="2"><dim>1</dim></port><port id="3"><dim>1</dim></port><port id="4"><dim>1</dim></port></input>
+      <output><port id="5" precision="FP32"><dim>2</dim></port></output>
+    </layer>
+    <layer id="10" name="axu1" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="32" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="11" name="u1" type="Unsqueeze" version="opset1">
+      <input><port id="0"><dim>2</dim></port><port id="1"><dim>1</dim></port></input>
+      <output><port id="2" precision="FP32"><dim>1</dim><dim>2</dim></port></output>
+    </layer>
+    <layer id="12" name="c1" type="Convert" version="opset1">
+      <data destination_type="f32" />
+      <input><port id="0"><dim>1</dim><dim>2</dim></port></input>
+      <output><port id="1" precision="FP32"><dim>1</dim><dim>2</dim></port></output>
+    </layer>
+    <layer id="13" name="out0" type="Result" version="opset1">
+      <input><port id="0"><dim>1</dim><dim>2</dim></port></input>
+    </layer>
+    <layer id="14" name="out1" type="Result" version="opset1">
+      <input><port id="0"><dim>1</dim><dim>2</dim></port></input>
+    </layer>
+  </layers>
+  <edges>
+    <edge from-layer="0" from-port="0" to-layer="5" to-port="0" />
+    <edge from-layer="1" from-port="0" to-layer="5" to-port="1" />
+    <edge from-layer="2" from-port="0" to-layer="5" to-port="2" />
+    <edge from-layer="3" from-port="0" to-layer="5" to-port="3" />
+    <edge from-layer="4" from-port="0" to-layer="5" to-port="4" />
+    <edge from-layer="5" from-port="5" to-layer="7" to-port="0" />
+    <edge from-layer="6" from-port="0" to-layer="7" to-port="1" />
+    <edge from-layer="7" from-port="2" to-layer="8" to-port="0" />
+    <edge from-layer="0" from-port="0" to-layer="9" to-port="0" />
+    <edge from-layer="1" from-port="0" to-layer="9" to-port="1" />
+    <edge from-layer="2" from-port="0" to-layer="9" to-port="2" />
+    <edge from-layer="3" from-port="0" to-layer="9" to-port="3" />
+    <edge from-layer="4" from-port="0" to-layer="9" to-port="4" />
+    <edge from-layer="9" from-port="5" to-layer="11" to-port="0" />
+    <edge from-layer="10" from-port="0" to-layer="11" to-port="1" />
+    <edge from-layer="11" from-port="2" to-layer="12" to-port="0" />
+    <edge from-layer="8" from-port="1" to-layer="13" to-port="0" />
+    <edge from-layer="12" from-port="1" to-layer="14" to-port="0" />
+  </edges>
+</net>"#;
+        let mut bin: Vec<u8> = Vec::new();
+        for v in [1i64, 3, 1, 0, 0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut m = model(xml, &bin);
+        let report = run_ngraph_passes(&mut m).unwrap();
+        // one shared chain: the second Slice/Unsqueeze/Convert merged away
+        assert!(report.cse_merged >= 2);
+        let outs: Vec<&str> = m
+            .layers
+            .iter()
+            .filter(|l| l.type_name == "Result")
+            .map(|l| {
+                let (li, _) = l.inputs[0].unwrap();
+                m.layers[li].friendly_name.as_str()
+            })
+            .collect();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0], outs[1], "both Results read the merged chain");
+    }
+
+    #[test]
+    fn folds_mod_int_preserving() {
+        // The LFM conv ListUnpack shape arithmetic: Const i32 % Const
+        // i32 scalar (numpy broadcast) folds to an INTEGER Constant —
+        // the reference's func::mod<integral> `x % y` (mod.hpp:22-27),
+        // never the float truncation form.
+        let xml = br#"<?xml version="1.0"?>
+<net name="T" version="11">
+  <layers>
+    <layer id="0" name="v" type="Const" version="opset1">
+      <data element_type="i32" shape="2" offset="0" size="8" />
+      <output><port id="0" precision="I32"><dim>2</dim></port></output>
+    </layer>
+    <layer id="1" name="m" type="Const" version="opset1">
+      <data element_type="i32" shape="" offset="8" size="4" />
+      <output><port id="0" precision="I32"></port></output>
+    </layer>
+    <layer id="2" name="mod" type="Mod" version="opset1">
+      <data auto_broadcast="numpy" />
+      <input><port id="0"><dim>2</dim></port><port id="1"></port></input>
+      <output><port id="2" precision="I32"><dim>2</dim></port></output>
+    </layer>
+    <layer id="3" name="out" type="Result" version="opset1">
+      <input><port id="0"><dim>2</dim></port></input>
+    </layer>
+  </layers>
+  <edges>
+    <edge from-layer="0" from-port="0" to-layer="2" to-port="0" />
+    <edge from-layer="1" from-port="0" to-layer="2" to-port="1" />
+    <edge from-layer="2" from-port="2" to-layer="3" to-port="0" />
+  </edges>
+</net>"#;
+        let mut bin: Vec<u8> = Vec::new();
+        bin.extend_from_slice(
+            &[5i32, 7i32]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        bin.extend_from_slice(&3i32.to_le_bytes());
+        let mut m = model(xml, &bin);
+        let report = run_ngraph_passes(&mut m).unwrap();
+        assert_eq!(report.folded.get("Mod"), Some(&1));
+        assert!(m.layers.iter().all(|l| l.type_name != "Mod"));
+        let out = m.layers.iter().find(|l| l.type_name == "Result").unwrap();
+        let (ci, _) = out.inputs[0].unwrap();
+        let cl = &m.layers[ci];
+        assert_eq!(cl.type_name, "Constant");
+        let v = read_constant(&m, cl).unwrap();
+        assert_eq!(v.as_ints().unwrap(), &[2, 1]);
     }
 
     #[test]

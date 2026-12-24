@@ -319,6 +319,11 @@ drr_rename!(
     SLICE,
     vpu::SLICE
 );
+// NB: :1490-1507 — IE.StridedSlice -> VPU.StridedSlice
+// (RewriteStridedSlice) is a RECORDED GAP — enabling it surfaces the
+// surviving StridedSlice population at bufferize (the untranslated
+// bufferize_vpu_ops_interface.cpp:905-931 pattern); the pairing is the
+// next round's surface.
 // :354-373 — IE.MaxPool -> VPU.MaxPool (createMaxPoolOp carries input,
 // kernel_size, strides, pads_begin, pads_end, rounding_type, post_op,
 // clamp — the substrate's attrs ride the rename; the DRR's

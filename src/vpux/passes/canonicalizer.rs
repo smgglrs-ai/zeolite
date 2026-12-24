@@ -3261,6 +3261,16 @@ pub fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<V
         if is_dynamic(dim) {
             return if is_dynamic(quotient) { Some(1) } else { None };
         }
+        if dim == 0 {
+            // PROBE: the reference's C++ `% 0` is UB it never reaches —
+            // a 0-dim here means OUR graph diverged upstream. Print the
+            // pair and decline (the reference's SIGFPE equivalent would
+            // crash; we name the divergence loudly instead).
+            eprintln!(
+                "create_reassociation_map: divideDim({quotient}, {dim}) — in={in_shape:?} out={out_shape:?}",
+            );
+            return None;
+        }
         if is_dynamic(quotient) || quotient % dim != 0 {
             return None;
         }
@@ -7281,6 +7291,12 @@ impl Pass for CanonicalizerPass {
             // (quantize_cast.cpp:99-103) — FuseQuantizeCasts
             set.add(Box::new(FuseQuantizeCasts));
             set.add(Box::new(ScatterUpdateConvertConstToAttr));
+            // NB: IE.StridedSliceOp::getCanonicalizationPatterns
+            // (strided_slice.cpp:328-336) is a RECORDED GAP — folding
+            // the const operands into the begins/ends/strides attrs
+            // changes which downstream folds fire (the qwen identity
+            // windows); the pairing with the bufferize pattern is the
+            // next round's surface.
             // IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
             // (scatter_elements_update.cpp:117-121) — ConvertConstToAttr
             // (with the negative-axis normalization) then the splat fold
