@@ -4633,6 +4633,394 @@ impl RewritePattern for FuseConvAndBias {
 }
 
 // ---------------------------------------------------------------------------
+// IE::GroupConvolutionOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/convolution.cpp:357-360) — GroupsToAttr.
+//
+// LFM ROUND-12 ROOT (the temporal-conv [130] stop): the importer leaves
+// `groups` unset (the group count rides the filter's [G, C/G, ...]
+// leading dim, IE.cpp:1504-1505) and THIS canonicalizer arm is what
+// normalizes the form: it stamps `groups = filterShape[0]` and collapses
+// the filter to [G×C/G, ...]. Without it the LFM depthwise temporal conv
+// ([1,2048,4] data over a [2048,1,1,3] filter) keeps its rank-4 filter
+// into IE.convert-nce-ops-to-4d, whose legality gate
+// `(filterRank + hasGroups) != 4` then fires ConvGeneralExpansion on the
+// rank-4/rank-3 pair and EXTENDS the filter to rank 5
+// ([2048,1,1,3,1]) — the 5-D kernel form that later breaks
+// IE.convert-paddings-to-floor-mode's kernel derivation (k=[1,3,1] vs
+// ksdp=2). With the arm firing at the first canonicalizer the filter is
+// already [2048,1,3] + groups=2048, the gate reads (3+1) != 4, the
+// extension appends Width=1 ([2048,1,3,1]) and the floor-mode pass sees
+// the reference's own kernel [3,1] — the const-transform engine folding
+// the whole chain over the base const as
+// #const.AffineReshape<[[0],[1],[1],[2,3]], [2048,1,3,1]> (the
+// reference's ie-exit form, refdump/lfm/lfm-ie-exit.BEFORE.ir:104).
+// ---------------------------------------------------------------------------
+
+/// convolution.cpp:299-355 `GroupsToAttr` — the groups-attr-less
+/// GroupConvolution (the importer's form) re-stamped with
+/// `groups = filterShape[0]` and the filter collapsed
+/// `[G, C/G, ...] -> [G×C/G, ...]` (a createOrFold Reshape — const
+/// inputs fold into the const's transform chain). Shape-conserving:
+/// inferGroupConvolutionOutputShapeInfo (utils/infer_output_shape.cpp
+/// :480-536) divides the input's C by groups on the attr form, so the
+/// product infers the original output shape.
+struct GroupsToAttr;
+
+impl RewritePattern for GroupsToAttr {
+    fn name(&self) -> &'static str {
+        "GroupsToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/convolution.cpp:299-355 (registered :357-360)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "GroupConvolution"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "GroupConvolution") {
+            return Ok(false);
+        }
+        // :302-304 — groups already stamped: decline
+        if rw.ctx.get_attr(op, "groups").is_some() {
+            return Ok(false);
+        }
+        let filter = rw.ctx.op(op).operands[1];
+        let filter_shape = rw.ctx.value(filter).ty.shape.raw().to_vec();
+        if filter_shape.len() < 2 {
+            // the :312-313 shape[1] *= shape[0] / erase(begin) pair is UB
+            // below rank 2 — no valid IE.GroupConvolution reaches it (the
+            // op requires at least one spatial dim); decline loudly
+            // rather than mirror the UB.
+            return Err(format!(
+                "GroupsToAttr: rank-{} filter {:?} — convolution.cpp:312 reads shape[1] \
+                 out of bounds (no valid op reaches this)",
+                filter_shape.len(),
+                filter_shape
+            ));
+        }
+        // :305-306 — groups = filterShape[0]
+        let groups = filter_shape[0];
+
+        // :308-320 — getNewShapeValue: shape[1] *= shape[0]; erase begin
+        // (createOrFold<IE::ReshapeOp>(takeOpLoc(convOp, suffix), ...))
+        let new_shape_value = |rw: &mut PatternRewriter, input: ValueId, suffix: &str| -> ValueId {
+            let mut shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+            shape[1] *= shape[0];
+            shape.remove(0);
+            let loc = ie::take_op_loc(rw.ctx, op, suffix);
+            ie::create_or_fold_reshape(
+                rw.ctx,
+                crate::vpux::ir::InsertPos::Before(op),
+                &loc,
+                input,
+                shape,
+            )
+        };
+
+        // :322-344 — the FakeQuantize-filtered weights arm: the FQ over a
+        // const.Declare input is rebuilt over the reshaped const + the
+        // four reshaped bound tensors (the FQ's OTHER attrs — the
+        // [103]-stamped precise-params pair among them — do NOT carry:
+        // the create call passes levels + auto_broadcast only).
+        let new_filter = match rw.ctx.defining_op(filter) {
+            Some(fq) if rw.ctx.op(fq).name == OpName::new("IE", "FakeQuantize") => {
+                let fq_input = rw.ctx.op(fq).operands[0];
+                match rw.ctx.defining_op(fq_input) {
+                    Some(cst) if rw.ctx.op(cst).name == OpName::new("const", "Declare") => {
+                        let new_weights = new_shape_value(rw, fq_input, "weights");
+                        let new_in_low = new_shape_value(rw, rw.ctx.op(fq).operands[1], "in_low");
+                        let new_in_high = new_shape_value(rw, rw.ctx.op(fq).operands[2], "in_high");
+                        let new_out_low = new_shape_value(rw, rw.ctx.op(fq).operands[3], "out_low");
+                        let new_out_high =
+                            new_shape_value(rw, rw.ctx.op(fq).operands[4], "out_high");
+                        // FakeQuantizeOp::create(rewriter, weightsFQ->getLoc(), ...)
+                        // — the result takes the reshaped weights' type
+                        // (the FQ preserves the input element type).
+                        let fq_ty = rw.ctx.value(new_weights).ty.clone();
+                        let new_fq = rw.create_before(
+                            op,
+                            OpName::new("IE", "FakeQuantize"),
+                            vec![
+                                new_weights,
+                                new_in_low,
+                                new_in_high,
+                                new_out_low,
+                                new_out_high,
+                            ],
+                            vec![fq_ty],
+                        );
+                        rw.ctx.op_mut(new_fq).loc = rw.ctx.op(fq).loc.clone();
+                        for key in ["levels_or_low_fp_type", "auto_broadcast"] {
+                            if let Some(a) = rw.ctx.get_attr(fq, key).cloned() {
+                                rw.ctx.set_attr(new_fq, key, a);
+                            }
+                        }
+                        rw.ctx.op(new_fq).results[0]
+                    }
+                    // weightsFQ.getInput() not const-backed: newFilter
+                    // stays the ORIGINAL filter (:321)
+                    _ => filter,
+                }
+            }
+            // :345-347 — the plain arm
+            _ => new_shape_value(rw, filter, "weights"),
+        };
+
+        // :349-355 — replaceOpWithNewOp<IE::GroupConvolutionOp>: same
+        // input/bias + the collapsed filter, the four array attrs carried
+        // verbatim (getStridesAttr() & co — the ATTRS, not re-parsed
+        // values) and the groups attr stamped; the result type is
+        // re-inferred (shape-conserving — see the module note).
+        let mut operands = vec![rw.ctx.op(op).operands[0], new_filter];
+        if let Some(&bias) = rw.ctx.op(op).operands.get(2) {
+            operands.push(bias);
+        }
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_conv = rw.create_before(
+            op,
+            OpName::new("IE", "GroupConvolution"),
+            operands,
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new_conv).loc = rw.ctx.op(op).loc.clone();
+        for key in [
+            "strides",
+            "pads_begin",
+            "pads_end",
+            "dilations",
+            "post_op",
+            "clamp",
+            "output_padding",
+            "input_padding",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_conv, key, a);
+            }
+        }
+        rw.ctx.set_attr(
+            new_conv,
+            "groups",
+            Attribute::Int {
+                value: groups,
+                width: 64,
+            },
+        );
+        let out = rw.ctx.op(new_conv).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IE::PadOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/pad.cpp:168-171) — ConvertConstToAttr.
+//
+// LFM ROUND-12 (the [216] adjust-layouts root, second layer): the
+// importer creates the Pad with the pads as OPERANDS (IE.cpp:3554-3589,
+// "the *_attr fields stay null"); THIS canonicalizer arm folds the
+// const pads_begin/pads_end/pad_value operands into the
+// pads_begin_attr/pads_end_attr/pad_value_attr attrs so the
+// Pad-unwrapping passes ([140] negative-pad, [141] non-constant-pad,
+// [143] pad-to-concat — all attr-form readers, pad_extract.cpp:20-26's
+// missing-attr decline) can fire. Without it the LFM mask-pad
+// ([1,1152]→[1,2303] BOOL CONSTANT) keeps its rank-1 pads OPERANDS
+// into IE.adjust-layouts, whose SameAny SW model fills every input
+// with input-0's order and dies on the rank check
+// (ops_interfaces.cpp:397-405) — the reference unwraps the Pad at
+// [143] (its ie-exit census carries NO IE.Pad; the mask-pad is the
+// const.Declare + Concat pair).
+//
+// NOTE (recorded judgment): the substrate's Vec-operand model has no
+// null slots for mlir's Optional operands — a PARTIAL fold (one pads
+// operand const, the other not) drops exactly the folded operands.
+// Every live graph's pads pair comes from one nGraph Pad node (both
+// const or neither); the corner is recorded here, not worked around.
+// ---------------------------------------------------------------------------
+
+/// pad.cpp:66-160 `ConvertConstToAttr` — the const pads/pad_value
+/// operands fold into their attrs; the pad_value operand is ALWAYS
+/// dropped by the rebuild (nullptr in the create call — the attr
+/// replaces it).
+struct PadConvertConstToAttr;
+
+impl RewritePattern for PadConvertConstToAttr {
+    fn name(&self) -> &'static str {
+        "PadConvertConstToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/pad.cpp:66-160 (registered :168-171)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Pad"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Pad") {
+            return Ok(false);
+        }
+        // :69-72 — any attr already stamped: decline
+        if rw.ctx.get_attr(op, "pads_begin_attr").is_some()
+            || rw.ctx.get_attr(op, "pads_end_attr").is_some()
+            || rw.ctx.get_attr(op, "pad_value_attr").is_some()
+        {
+            return Ok(false);
+        }
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() < 3 {
+            // the importer's form is 3-4 operands; the 1-operand attr
+            // forms the Pad passes create carry all attrs and decline
+            // above — nothing else reaches here
+            return Ok(false);
+        }
+        // :76-89 — the const-ness gate: neither pads operand const ⇒
+        // CONSTANT mode + const pad_value, else decline
+        let is_const_declare = |v: ValueId| -> bool {
+            rw.ctx
+                .defining_op(v)
+                .map(|d| rw.ctx.op(d).name == OpName::new("const", "Declare"))
+                .unwrap_or(false)
+        };
+        let pads_begin_is_const = is_const_declare(operands[1]);
+        let pads_end_is_const = is_const_declare(operands[2]);
+        let pad_value = operands.get(3).copied();
+        let pad_value_is_const = pad_value.map(is_const_declare).unwrap_or(false);
+        if !pads_begin_is_const && !pads_end_is_const {
+            let mode_is_constant = matches!(
+                rw.ctx.get_attr(op, "mode"),
+                Some(Attribute::Opaque(m))
+                    if m.trim() == "#IE.pad_mode<CONSTANT>"
+            );
+            if !mode_is_constant {
+                return Ok(false);
+            }
+            if !pad_value_is_const {
+                return Ok(false);
+            }
+        }
+        // extractPads (IE/utils/pad_extract.cpp:20-50, the 4-arg form):
+        // a const operand is read (shape-validated), a non-const one
+        // extracts EMPTY (the operand stays); the shape-mismatch is the
+        // reference's errorAt decline.
+        let input_rank = rw.ctx.value(operands[0]).ty.shape.raw().len();
+        let extract_pads = |v: ValueId, is_const: bool| -> Result<Option<Vec<i64>>, String> {
+            if !is_const {
+                return Ok(None);
+            }
+            let shape = rw.ctx.value(v).ty.shape.raw().to_vec();
+            if shape.len() != 1 || shape[0] != input_rank as i64 {
+                // pad_extract.cpp:38-41
+                return Err(format!(
+                    "pad shape is not compatible with input tensor. The length of the list must \
+                     be equal to the number of dimensions in the input tensor — \
+                     at {:?}",
+                    rw.ctx.op(op).loc
+                ));
+            }
+            let def = rw.ctx.defining_op(v).unwrap();
+            let Some((bytes, elem)) = const_value_window(rw.ctx, def) else {
+                return Ok(None);
+            };
+            let width = (elem.bit_width() / 8).max(1) as usize;
+            if bytes.is_empty() || bytes.len() % width != 0 {
+                return Err(format!(
+                    "pad const window is not a whole number of elements — at {:?}",
+                    rw.ctx.op(op).loc
+                ));
+            }
+            let mut values = Vec::with_capacity(bytes.len() / width);
+            for c in bytes.chunks_exact(width) {
+                let f = crate::vpux::lit::mlir::elem_to_f64(c, elem).ok_or_else(|| {
+                    format!("pad const element decode — at {:?}", rw.ctx.op(op).loc)
+                })?;
+                values.push(f as i64);
+            }
+            Ok(Some(values))
+        };
+        // :100-105 — extractPads failures are declines
+        let pads_begin = extract_pads(operands[1], pads_begin_is_const)?;
+        let pads_end = extract_pads(operands[2], pads_end_is_const)?;
+        // :107-109 — VPUX_THROW_WHEN both null (the malformed guard):
+        // the 3-operand form always carries the pads pair, so a both-
+        // empty extraction means neither operand was a readable const
+        // DESPITE the gate above passing — the loud-unreachable arm
+        if pads_begin.is_none() && pads_end.is_none() && pads_begin_is_const && pads_end_is_const {
+            return Err(format!(
+                "PadOp is malformed: required input 'pads_begin' is not provided — at {:?}",
+                rw.ctx.op(op).loc
+            ));
+        }
+        // :111-113 — pad_value: 1-element splat const → the f64 attr
+        let mut pad_value_attr: Option<Attribute> = None;
+        if let Some(pv) = pad_value {
+            let ty = rw.ctx.value(pv).ty.clone();
+            let num_elements: i64 = ty.shape.raw().iter().product();
+            if num_elements != 1 {
+                return Ok(false);
+            }
+            if !pad_value_is_const {
+                // :129-131 errorAt — the decline
+                return Ok(false);
+            }
+            let def = rw.ctx.defining_op(pv).unwrap();
+            let Some((bytes, elem)) = const_value_window(rw.ctx, def) else {
+                return Ok(false);
+            };
+            let width = (elem.bit_width() / 8).max(1) as usize;
+            if bytes.is_empty() || bytes.len() % width != 0 {
+                return Ok(false);
+            }
+            let first = &bytes[..width];
+            if !bytes.chunks_exact(width).all(|c| c == first) {
+                // :133-135 — not a splat: the decline
+                return Ok(false);
+            }
+            let value = crate::vpux::lit::mlir::elem_to_f64(first, elem)
+                .ok_or_else(|| format!("pad_value const decode — at {:?}", rw.ctx.op(op).loc))?;
+            pad_value_attr = Some(Attribute::Float(value));
+        }
+        // :137-160 — replaceOpWithNewOp<IE::PadOp>: the folded operands
+        // dropped, the attrs stamped, the optional attrs + mode carried
+        let mut new_operands = vec![operands[0]];
+        if pads_begin.is_none() {
+            new_operands.push(operands[1]);
+        }
+        if pads_end.is_none() {
+            new_operands.push(operands[2]);
+        }
+        // NOTE: the pad_value operand is ALWAYS dropped (the reference
+        // passes nullptr — the attr replaces it; a non-const pad_value
+        // declined above)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_pad = rw.create_before(op, OpName::new("IE", "Pad"), new_operands, vec![out_ty]);
+        rw.ctx.op_mut(new_pad).loc = rw.ctx.op(op).loc.clone();
+        for key in [
+            "mode",
+            "output_padding",
+            "input_padding",
+            "output_shape",
+            "output_bounds",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_pad, key, a);
+            }
+        }
+        if let Some(v) = pads_begin {
+            rw.ctx
+                .set_attr(new_pad, "pads_begin_attr", Attribute::IntArray(v));
+        }
+        if let Some(v) = pads_end {
+            rw.ctx
+                .set_attr(new_pad, "pads_end_attr", Attribute::IntArray(v));
+        }
+        if let Some(a) = pad_value_attr {
+            rw.ctx.set_attr(new_pad, "pad_value_attr", a);
+        }
+        let out = rw.ctx.op(new_pad).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // IE.MemPermuteOp::getCanonicalizationPatterns
 // (dialect/IE/IR/ops/mem_permute.cpp:706-712 + MemPermuteOp::fold :733-745)
 //
@@ -7327,6 +7715,18 @@ impl Pass for CanonicalizerPass {
             // (scale_shift.cpp:184-189; FuseScaleShifts is the scoped gap)
             set.add(Box::new(FuseScaleAndBias));
             set.add(Box::new(FuseConvAndBias));
+            // IE::GroupConvolutionOp::getCanonicalizationPatterns
+            // (convolution.cpp:357-360) — GroupsToAttr, the LFM
+            // temporal-conv root fix (the groups-attr stamp + the
+            // [G, C/G, ...] -> [G×C/G, ...] filter collapse; see the
+            // pattern's doc block)
+            set.add(Box::new(GroupsToAttr));
+            // IE::PadOp::getCanonicalizationPatterns
+            // (pad.cpp:168-171) — ConvertConstToAttr, the LFM
+            // mask-pad root fix (the const pads/pad_value operands
+            // fold into the attrs the Pad-unwrapping passes read; see
+            // the pattern's doc block)
+            set.add(Box::new(PadConvertConstToAttr));
             // IE.MemPermuteOp::getCanonicalizationPatterns
             // (mem_permute.cpp:706-716) — the MemPermute population
             // collapse the round-4 dump chain identified (see the
@@ -8424,6 +8824,304 @@ mod mile21_tests {
             ctx.op(stamped).operands.len(),
             1,
             "the beta operand dropped (replaceOpWithNewOp input, nullptr, attr)"
+        );
+    }
+
+    /// convolution.cpp:299-355 `GroupsToAttr` — the LFM temporal-conv form:
+    /// the groups-attr-less GroupConvolution ([1,2048,4] data over a
+    /// [2048,1,1,3] filter) stamps groups = 2048 and collapses the filter
+    /// to [2048,1,3] via a materialized IE.Reshape (the non-const
+    /// createOrFold arm); the four array attrs and the result type carry
+    /// verbatim.
+    #[test]
+    fn groups_to_attr_collapses_the_lfm_filter() {
+        fn f16t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F16,
+                MemoryKind::DDR,
+            )
+        }
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let input = ctx.add_block_arg(body, f16t(vec![1, 2048, 4]));
+        let filter = ctx.add_block_arg(body, f16t(vec![2048, 1, 1, 3]));
+        let mut b = OpBuilder::new(&mut ctx);
+        let gc = b.create(
+            OpName::new("IE", "GroupConvolution"),
+            vec![input, filter],
+            vec![f16t(vec![1, 2048, 2])],
+            body,
+        );
+        for (k, v) in [
+            ("strides", Attribute::IntArray(vec![1])),
+            ("pads_begin", Attribute::IntArray(vec![0])),
+            ("pads_end", Attribute::IntArray(vec![0])),
+            ("dilations", Attribute::IntArray(vec![1])),
+        ] {
+            b.ctx().set_attr(gc, k, v);
+        }
+        b.ctx().op_mut(gc).loc = Some("__module".into());
+        let gcv = b.ctx().op(gc).results[0];
+        b.create(OpName::new("func", "return"), vec![gcv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let convs: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "GroupConvolution"))
+            .collect();
+        assert_eq!(convs.len(), 1, "the rewrite replaces in place");
+        let conv = convs[0];
+        assert_eq!(
+            ctx.get_attr(conv, "groups"),
+            Some(&Attribute::Int {
+                value: 2048,
+                width: 64
+            }),
+            "groups = filterShape[0] stamped (convolution.cpp:305-306)"
+        );
+        // the collapsed filter rides a materialized reshape
+        // [2048,1,1,3] -> [2048,1,3] (IE.Reshape from the createOrFold;
+        // ConvertToAffineReshape may retype it to IE.AffineReshape within
+        // the same canonicalizer sweep — the reference's own [94]-BEFORE
+        // boundary dump carries the AffineReshape form)
+        let filter_res = ctx.op(conv).operands[1];
+        assert_eq!(
+            ctx.value(filter_res).ty.shape.raw().to_vec(),
+            vec![2048, 1, 3],
+            "shape[1] *= shape[0]; erase begin (:312-313)"
+        );
+        let reshape = ctx.defining_op(filter_res).unwrap();
+        assert!(
+            ctx.op(reshape).name == OpName::new("IE", "Reshape")
+                || ctx.op(reshape).name == OpName::new("IE", "AffineReshape"),
+            "the collapse reshape materialized as {}",
+            ctx.op(reshape).name
+        );
+        assert!(
+            ctx.op(reshape)
+                .loc
+                .as_deref()
+                .map(|l| l == "__module.weights" || l == "__module")
+                .unwrap_or(false),
+            "takeOpLoc(convOp, \"weights\") (:315-316) — got {:?}",
+            ctx.op(reshape).loc
+        );
+        assert_eq!(
+            ctx.value(ctx.op(conv).results[0]).ty.shape.raw().to_vec(),
+            vec![1, 2048, 2],
+            "the result type carries (inferGroupConvolutionOutputShapeInfo is shape-conserving)"
+        );
+        for (k, v) in [
+            ("strides", Attribute::IntArray(vec![1])),
+            ("pads_begin", Attribute::IntArray(vec![0])),
+            ("pads_end", Attribute::IntArray(vec![0])),
+            ("dilations", Attribute::IntArray(vec![1])),
+        ] {
+            assert_eq!(ctx.get_attr(conv, k), Some(&v), "{k} carried verbatim");
+        }
+    }
+
+    /// convolution.cpp:302-304 — groups already present: the pattern
+    /// declines (the convert-scaleshift-to-depthwise products, the
+    /// [8]-canonicalized forms).
+    #[test]
+    fn groups_to_attr_declines_when_groups_present() {
+        fn f16t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F16,
+                MemoryKind::DDR,
+            )
+        }
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let input = ctx.add_block_arg(body, f16t(vec![1, 2048, 4, 1]));
+        let filter = ctx.add_block_arg(body, f16t(vec![2048, 1, 3, 1]));
+        let mut b = OpBuilder::new(&mut ctx);
+        let gc = b.create(
+            OpName::new("IE", "GroupConvolution"),
+            vec![input, filter],
+            vec![f16t(vec![1, 2048, 2, 1])],
+            body,
+        );
+        for (k, v) in [
+            ("strides", Attribute::IntArray(vec![1, 1])),
+            ("pads_begin", Attribute::IntArray(vec![0, 0])),
+            ("pads_end", Attribute::IntArray(vec![0, 0])),
+            ("dilations", Attribute::IntArray(vec![1, 1])),
+            (
+                "groups",
+                Attribute::Int {
+                    value: 2048,
+                    width: 64,
+                },
+            ),
+        ] {
+            b.ctx().set_attr(gc, k, v);
+        }
+        let gcv = b.ctx().op(gc).results[0];
+        b.create(OpName::new("func", "return"), vec![gcv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let convs: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "GroupConvolution"))
+            .collect();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(ctx.op(convs[0]).operands[1], filter, "the op is untouched");
+    }
+
+    /// pad.cpp:66-160 `ConvertConstToAttr` — the LFM mask-pad form: the
+    /// const pads_begin/pads_end/pad_value OPERANDS fold into the
+    /// pads_begin_attr/pads_end_attr/pad_value_attr attrs (the
+    /// Pad-unwrapping passes' reading form); the rebuilt op keeps ONLY
+    /// the input operand.
+    #[test]
+    fn pad_convert_const_to_attr_folds_the_lfm_mask_pad() {
+        fn f16t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F16,
+                MemoryKind::DDR,
+            )
+        }
+        fn i64t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::I64,
+                MemoryKind::DDR,
+            )
+        }
+        fn f32t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F32,
+                MemoryKind::DDR,
+            )
+        }
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let input = ctx.add_block_arg(body, f16t(vec![1, 1152]));
+        // the pads/pad_value consts
+        let mut b = OpBuilder::new(&mut ctx);
+        let pb = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![i64t(vec![2])],
+            body,
+        );
+        b.ctx().set_attr(
+            pb,
+            "content_bytes",
+            Attribute::Bytes(
+                [0i64, 0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>()
+                    .into(),
+            ),
+        );
+        let pe = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![i64t(vec![2])],
+            body,
+        );
+        b.ctx().set_attr(
+            pe,
+            "content_bytes",
+            Attribute::Bytes(
+                [0i64, 1151]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>()
+                    .into(),
+            ),
+        );
+        let pv = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![f32t(vec![1])],
+            body,
+        );
+        b.ctx().set_attr(
+            pv,
+            "content_bytes",
+            Attribute::Bytes(0f32.to_le_bytes().to_vec().into()),
+        );
+        let (pbv, pev, pvv) = (
+            b.ctx().op(pb).results[0],
+            b.ctx().op(pe).results[0],
+            b.ctx().op(pv).results[0],
+        );
+        let pad = b.create(
+            OpName::new("IE", "Pad"),
+            vec![input, pbv, pev, pvv],
+            vec![f16t(vec![1, 2303])],
+            body,
+        );
+        b.ctx().set_attr(
+            pad,
+            "mode",
+            Attribute::Opaque("#IE.pad_mode<CONSTANT>".into()),
+        );
+        let padv = b.ctx().op(pad).results[0];
+        b.create(OpName::new("func", "return"), vec![padv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let pads: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "Pad"))
+            .collect();
+        assert_eq!(pads.len(), 1, "the rewrite replaces in place");
+        let pad = pads[0];
+        assert_eq!(
+            ctx.op(pad).operands.len(),
+            1,
+            "the folded pads/pad_value operands dropped (:137-146)"
+        );
+        assert_eq!(ctx.op(pad).operands[0], input);
+        assert_eq!(
+            ctx.get_attr(pad, "pads_begin_attr"),
+            Some(&Attribute::IntArray(vec![0, 0])),
+            "extractPads read the const operand (pad_extract.cpp:33-44)"
+        );
+        assert_eq!(
+            ctx.get_attr(pad, "pads_end_attr"),
+            Some(&Attribute::IntArray(vec![0, 1151]))
+        );
+        assert_eq!(
+            ctx.get_attr(pad, "pad_value_attr"),
+            Some(&Attribute::Float(0.0)),
+            "getSplatValue<float> (:137-139)"
+        );
+        assert_eq!(
+            ctx.get_attr(pad, "mode"),
+            Some(&Attribute::Opaque("#IE.pad_mode<CONSTANT>".into())),
+            "the mode carried verbatim"
         );
     }
 }

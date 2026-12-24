@@ -120,7 +120,8 @@ impl ConversionPattern for LayerRewriter {
         };
         // adjust_layouts.cpp:49-50
         let mut order_info = LayerLayoutInfo::of(rw.ctx, op);
-        infer_layout_info(rw.ctx, op, &model, &mut order_info)?;
+        infer_layout_info(rw.ctx, op, &model, &mut order_info)
+            .map_err(|e| format!("{e} — at {:?} ({})", rw.ctx.op(op).loc, rw.ctx.op(op).name))?;
 
         // :54-65 — the inputs
         let operand_count = rw.ctx.op(op).operands.len();

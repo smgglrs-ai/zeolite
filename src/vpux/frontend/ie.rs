@@ -1529,10 +1529,10 @@ impl<'m, 'a> Importer<'m, 'a> {
             ));
         }
         let mode = match layer.data_attr("pad_mode").unwrap_or("constant") {
-            "constant" => "CONSTANT",
-            "edge" => "EDGE",
-            "reflect" => "REFLECT",
-            "symmetric" => "SYMMETRIC",
+            "constant" => "#IE.pad_mode<CONSTANT>",
+            "edge" => "#IE.pad_mode<EDGE>",
+            "reflect" => "#IE.pad_mode<REFLECT>",
+            "symmetric" => "#IE.pad_mode<SYMMETRIC>",
             other => return Err(format!("Unknown PadMode {other}")),
         };
         let mut operands = Vec::with_capacity(size);
@@ -1544,7 +1544,7 @@ impl<'m, 'a> Importer<'m, 'a> {
             OpName::new("IE", "Pad"),
             operands,
             self.result_types(layer),
-            vec![("mode", IeAttr::Enum(mode))],
+            vec![("mode", IeAttr::Opaque(mode))],
         );
         Ok(())
     }

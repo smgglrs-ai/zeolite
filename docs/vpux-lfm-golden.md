@@ -283,7 +283,7 @@ in the reference canonical — a 0-dim EMERGES in our [94]-[106] band).
 **Envelope**: the walk's early members peak at 2,067 MB RSS (the
 1.5B-model envelope is ~5.7 GB) — the 1.2B model sits well under it.
 
-## (e) THE FIRST LEDGER — PENDING (the walk's first stop stands in: [130], the conv floor-mode/kernel class above)
+## (e) THE FIRST LEDGER — PENDING (the walk's stops stand in: the DHW-38 tiling-strategy pin set — the next round's first job — and the bufferize MatMul-transpose stop behind it)
 
 ## (f) Reproduce (round 1)
 
@@ -301,3 +301,134 @@ Gates round 1: `cargo test --release --test vpux_gate_check` **10/10**
 on the final tree; the nGraph unit suite 9/9 (the Mod fold, the
 StridedSlice masks, the nop-broadcast name transfer, the CSE
 chain-merge); `cargo fmt --all --check` clean.
+
+## (g) Round 12 — THE TEMPORAL-CONV ROOT LANDED + THE WALK THROUGH THE IE/NCE/SHAVE STAGES TO THE DHW-38 PINNED BOUNDARY
+
+Four LLM-fresh roots fixed 1:1 this round, each root-caused
+dump-first against the reference's own boundary dumps
+(`scripts/lfm-bracket.sh r12-bracket` — the r10-ref-bracket form,
+`IE_NPU_IR_PRINTING_FILTER='ConvertNCEOpsTo4D|ConvertPaddingsToFloorMode'`,
+ORDER=BEFORE_AFTER):
+
+1. **The temporal-conv rank-normalization root (the [130] stop)** —
+   `GroupsToAttr`, the IE::GroupConvolutionOp CANONICALIZER arm
+   (convolution.cpp:299-355, registered :357-360): the importer
+   leaves `groups` unset (the count rides the filter's [G, C/G, ...]
+   leading dim) and THIS arm stamps `groups = filterShape[0]` while
+   collapsing the filter to `[G×C/G, ...]`. THE BRACKET PROOF
+   (r12-bracket.ir): entering [94] the reference's conv carries
+   `groups = 2048 : i64` with the filter `[2048,1,3]` via
+   `IE.AffineReshape<[[0],[1],[1],[2]], [2048,1,3]>` over the base
+   const — the GroupsToAttr product fired at the FIRST canonicalizer;
+   [94]'s ConvGeneralExpansion then reads the legality
+   `(filterRank + hasGroups) != 4` as `(3+1) != 4` → FIRES → the
+   filter extended to `[2048,1,3,1]` (kernel [3,1] = ksdp 2). OUR
+   walk lacked the arm: the filter stayed rank-4 at [94], was
+   extended to the 5-D `[2048,1,1,3,1]`, and [130]'s
+   convert-paddings-to-floor-mode derived k=[1,3,1] vs ksdp=2 — the
+   stop. The reference's [130]-entry form (the bracket's BEFORE
+   section) is the const-composed
+   `#const.AffineReshape<[[0],[1],[1],[2,3]], [2048,1,3,1]>` —
+   GroupsToAttr's collapse + [94]'s extension fused over the base
+   const, the ie-exit form verbatim. TRANSLATED: `GroupsToAttr` in
+   the canonicalizer (registered after FuseConvAndBias), with the
+   FakeQuantize-filtered weights arm (the rebuilt FQ over the
+   reshaped const + bounds — levels + auto_broadcast only, the
+   precise-params attrs do NOT carry) and the shape-conserving result
+   type (inferGroupConvolutionOutputShapeInfo :480-536 — the groups≠0
+   arm divides the input's C, the same output shape).
+
+2. **The [216] adjust-layouts root — TWO LAYERS** (the mask-pad
+   `[1,1152]→[1,2303]` BOOL CONSTANT): (a) the MODE-SPELLING
+   divergence — our importer stamped the Pad mode as the
+   `Enum("CONSTANT")` Debug-print ride while all three Pad-unwrapping
+   passes read the reference's canonical `#IE.pad_mode<CONSTANT>`
+   spelling (parse_pad now stamps it; `IeAttr::Opaque` added); (b)
+   the missing `IE::PadOp::getCanonicalizationPatterns` arm —
+   `ConvertConstToAttr` (pad.cpp:66-160, registered :168-171): the
+   const pads_begin/pads_end/pad_value OPERANDS fold into the
+   pads_begin_attr/pads_end_attr/pad_value_attr attrs, the prereq for
+   [143]'s convert-pad-to-concat (the reference's ie-exit census
+   carries NO IE.Pad — the mask-pad is the const.Declare + Concat
+   pair). OUR Pad kept its rank-1 pads OPERANDS into [216], whose
+   SameAny SW model fills every input with input-0's order and dies
+   on the rank check (ops_interfaces.cpp:397-405). TRANSLATED:
+   `PadConvertConstToAttr` in the canonicalizer (extractPads
+   pad_extract.cpp:20-50: the shape-validated const read, the
+   non-const operand stays; the pad_value 1-element splat → the f64
+   attr; the rebuilt op drops the pad_value operand ALWAYS).
+
+3. **The [243] adjust-group-conv-shape root — the loud-gap ladder**:
+   step 1 (`SliceGroupConvInput` :252-324) was a stub that ERRORED at
+   channel<4 before the reference's later decline gates — the full
+   gate chain translated 1:1 (the C<4 candidates decline at
+   groups==1 / the const-shape gate; the unroll :325-385 stays loud,
+   unreachable on the gated graphs); step 2 (`ReshapeGroupConvInput`
+   :185-207) — the elementwise InDimC/CanNotAlign fallback arms
+   translated (shape_infer.cpp:213-237 + :275-344, getFactors
+   :121-138, getPrimeFactors utils/factors.cpp:54-63,
+   VPU_DIMENSION_LIMIT=8192 nce_invariant.hpp:41, isElementWised's
+   splat gate :132-139). The reference's ie-exit GroupConvolution
+   groups histogram (30×2048 / 6×32 / 16×8192) is the downstream
+   convergence arbiter.
+
+4. **The NCE-stage root — `alignDepthWiseWeightsTensor`'s non-const
+   path** (const_utils.cpp:345-391): the IE stage's adjust-layouts
+   wraps the conv filters in Reorders (the OIYX/OYXI marshalling), so
+   the depthwise convs reach ConvertIEToVPUNCE with NON-const filters
+   — the ShapeCast → PermuteCast(NCHW) → zero-pad Concat(C) →
+   PermuteCast(NHWC) chain translated (the const path was already
+   translated; the quantized pad-content arm stays loud, unreachable
+   on the f16 filters).
+
+**THE WALK (r10, the final tree)**: IE import COMPLETE (1,984 ops) →
+the IE pipeline COMPLETE (all ~300 members: [130] floor-mode PASS,
+[216] adjust-layouts PASS, [243] adjust-group-conv-shape PASS) → the
+NCE stage COMPLETE (ConvertIEToVPUNCE) → the SHAVE stage COMPLETE
+(ConvertLayers2VPU) → the DHW walk runs to **member 38
+VPU.TilingStrategyAssignment** — the PINNED-SIGNATURE boundary: the
+layers.0 conv.in_proj filter [6144,128,1,1] I4 (393,216 B >
+ceil(CMX×0.25), the large-filter PIPELINING arm) matches no pinned
+tiling signature — the zdec13 closed-library treatment (the LLM
+strategies are pinned from the reference's own dump; the search
+algorithms — getSWLayerTilingStrategy / the HW pipelining search /
+the VPUNN LayerCostModel — are not translated). THE NEXT ROUND'S
+FIRST JOB: the LFM strategy pin set (the r10-ref-bracket form at the
+TilingStrategyAssignment boundary) — the DS campaign's own method
+(its 17,073-op graph pinned 1,139 strategies). Behind it: the
+BUFFERIZE stop on the DHW-38-truncated state — `MatMul sw kernel does
+not support transpose` at layers.0.conv.out_proj
+(sw_kernel.cpp:1628-1629) — expected to dissolve once the DHW leg
+completes (the MatMuls become NCE tasks).
+
+**The 0-dim divideDim pair (round 11's item 3) CHARACTERIZED by the
+probe**: `create_reassociation_map: divideDim(0, 0) — in=[1, 0, 1]
+out=[1, 1, 0, 1]` (370 firings across the canonicalizer sweeps) — a
+zero-extent rank-3 tensor 4-D-ified. The decline arm holds (the walk
+proceeds); the upstream [1,0,1] producer is the residue to root (it
+does not exist in the reference canonical).
+
+**The StridedSlice pairing (round 11's item 2) NOT landed this
+round** — the walk-blocking conv/Pad/groupconv-shape roots consumed
+the budget; the four pieces stay as recorded (the nGraph-level
+SliceToStridedSlice at ngraph_passes.rs:132, the StridedSlice
+canonicalizer set strided_slice.cpp:331-336, RewriteStridedSlice
+convert_layers_to_VPU.td:1490-1507, the VPU.StridedSlice bufferize
+pattern bufferize_vpu_ops_interface.cpp:192-212) — the honest state:
+the blob pipeline remains spelling-independent (wall-proven) and the
+21-row nGraph census residue stands.
+
+**Envelope**: the walk peaks 2,196 MB RSS — well under the 1.5B
+campaign's ~5.5-GB envelope.
+
+## (h) Reproduce (round 12)
+
+```
+scripts/lfm-bracket.sh r12-bracket      # the reference's conv-family boundary dumps
+scripts/lfm-run.sh lfm-ours-r10         # the walk (IE/NCE/SHAVE complete; DHW-38 stop)
+```
+
+Gates round 12 (the final tree): the three walls'
+results recorded in the round-12 commit; the GroupsToAttr +
+PadConvertConstToAttr unit tests green (the LFM forms + the
+declines); `cargo fmt --all --check` clean.

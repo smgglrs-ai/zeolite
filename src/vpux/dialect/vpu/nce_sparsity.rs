@@ -799,11 +799,137 @@ pub fn align_depth_wise_weights_tensor(
         .map(|d| ctx.op(d).name == crate::vpux::ir::OpName::new("const", "Declare"))
         .unwrap_or(false);
     if !is_const {
-        return Err(
-            "alignDepthWiseWeightsTensor non-const path (ShapeCast/PermuteCast/Concat chain) \
-             not translated — no corpus depthwise conv has a non-const filter"
-                .into(),
+        // :345-391 `getAlignedNonConstWeights` — the op chain. The IE
+        // stage's adjust-layouts wraps the conv filters in Reorders
+        // (the OIYX/OYXI marshalling), so the NCE conversion sees
+        // non-const filters; the chain re-flattens, pads, and
+        // re-permutes them:
+        //   ShapeCast [OC, IC*KY*KX, 1, 1] (orig order)
+        //   -> PermuteCast NCHW -> Concat(zero pad [OC, padding, 1, 1],
+        //   C) -> PermuteCast NHWC.
+        let flat_shape: Vec<i64> = vec![oc, flat_weight_channels_count, 1, 1];
+        // Step 1 (:349-353)
+        let flat_ty = {
+            let mut t = filter_ty.clone();
+            t.shape = crate::vpux::ir::types::Shape(flat_shape.clone());
+            t.strides = None;
+            t
+        };
+        let shape_cast = crate::vpux::ir::create_op_at(
+            ctx,
+            crate::vpux::ir::OpName::new("IE", "ShapeCast"),
+            vec![orig_filter],
+            vec![flat_ty.clone()],
+            Some(loc.to_string()),
+            pos,
         );
+        ctx.set_attr(shape_cast, "shape", Attribute::IntArray(flat_shape.clone()));
+        let flat_val = ctx.op(shape_cast).results[0];
+        // Step 2 (:355-362): PermuteCast to NCHW
+        let perm1 = crate::vpux::dialect::ie::get_permutation_from_orders(
+            &filter_ty.order,
+            &crate::vpux::ir::types::DimsOrder::NCHW,
+        );
+        let mem_perm1 = crate::vpux::ir::types::DimsOrder::from_permutation(
+            &perm1
+                .iter()
+                .map(|&p| crate::vpux::ir::types::Dim(p))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| format!("alignDepthWiseWeightsTensor: the NCHW permute: {e}"))?;
+        let pc1 = crate::vpux::dialect::ie::create_permute_cast(
+            ctx,
+            pos,
+            loc,
+            flat_val,
+            crate::vpux::ir::types::DimsOrder::NCHW,
+            mem_perm1,
+        )?;
+        let flat_nchw = ctx.op(pc1).results[0];
+        // Step 3 (:364-374): the zero pad const [OC, padding, 1, 1]
+        // NCHW (buildPadData :310-343 — the plain-elem arm; the
+        // quantized arm's zero-point content is loud, no gated graph
+        // reaches it)
+        if filter_ty.quant.is_some() {
+            return Err(
+                "alignDepthWiseWeightsTensor non-const path: the quantized pad-content arm \
+                 (const_utils.cpp:314-334, the zero-point bytes) is not translated"
+                    .into(),
+            );
+        }
+        let pad_shape = vec![oc, padding, 1, 1];
+        let per_byte = ((filter_ty.elem_type.bit_width() + 7) / 8).max(1) as usize;
+        let pad_bytes = vec![0u8; (oc * padding) as usize * per_byte];
+        let pad_ty = crate::vpux::ir::types::NdType::new(
+            crate::vpux::ir::types::Shape(pad_shape.clone()),
+            crate::vpux::ir::types::DimsOrder::NCHW,
+            filter_ty.elem_type,
+            filter_ty.mem_kind,
+        );
+        let pad_const = crate::vpux::ir::create_op_at(
+            ctx,
+            crate::vpux::ir::OpName::new("const", "Declare"),
+            vec![],
+            vec![pad_ty],
+            Some(loc.to_string()),
+            pos,
+        );
+        ctx.set_attr(
+            pad_const,
+            "content",
+            Attribute::Opaque(format!("Content(Content({} bytes @ 0))", pad_bytes.len())),
+        );
+        ctx.set_attr(
+            pad_const,
+            "content_bytes",
+            Attribute::Bytes(pad_bytes.into()),
+        );
+        let pad_val = ctx.op(pad_const).results[0];
+        // Step 4 (:376-378): Concat on C
+        let value_range = vec![flat_nchw, pad_val];
+        let concat_out = crate::vpux::passes::convert_pad_to_concat::infer_concat_out_type(
+            ctx,
+            &value_range,
+            1,
+        )?;
+        let concat = crate::vpux::ir::create_op_at(
+            ctx,
+            crate::vpux::ir::OpName::new("IE", "Concat"),
+            value_range,
+            vec![concat_out],
+            Some(loc.to_string()),
+            pos,
+        );
+        ctx.set_attr(
+            concat,
+            "per_axis",
+            Attribute::Int {
+                value: 1,
+                width: 64,
+            },
+        );
+        let concat_val = ctx.op(concat).results[0];
+        // Step 5 (:380-389): PermuteCast to NHWC
+        let perm2 = crate::vpux::dialect::ie::get_permutation_from_orders(
+            &crate::vpux::ir::types::DimsOrder::NCHW,
+            &crate::vpux::ir::types::DimsOrder::NHWC,
+        );
+        let mem_perm2 = crate::vpux::ir::types::DimsOrder::from_permutation(
+            &perm2
+                .iter()
+                .map(|&p| crate::vpux::ir::types::Dim(p))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| format!("alignDepthWiseWeightsTensor: the NHWC permute: {e}"))?;
+        let pc2 = crate::vpux::dialect::ie::create_permute_cast(
+            ctx,
+            pos,
+            loc,
+            concat_val,
+            crate::vpux::ir::types::DimsOrder::NHWC,
+            mem_perm2,
+        )?;
+        return Ok(ctx.op(pc2).results[0]);
     }
     let Some(def) = def else {
         return Err("no defining op for the filter".into());
