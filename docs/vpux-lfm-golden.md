@@ -604,6 +604,137 @@ prediction); the 5 new unit tests green (the span form, the
 view-source dispatch, the fold/exceeds/dynamic_tile arms);
 `cargo fmt --all --check` clean.
 
+## (q) Round 17 — THE FIRST CONVERGENCE ROUND: THE TASK-POPULATION LEDGER DECOMPOSED (the section size-deltas → record counts: −20 invariants / −320 variants, one class — MAXPOOL) + THE isEltwiseGroupConv SIZE-ONE TAIL LANDED (the marshalling band's [218] boundary now EXACT) + THE STANDING INSTRUMENTS (the final-state task diff, the IE-exit census gate)
+
+The DS campaign's convergence method ported to the LFM namespace; the
+round's first instrument translated the ledger's size-deltas into
+record counts via the emitter's own sizes (task_sections.rs:
+DpuInvariant 352 B / DpuVariant 224 B / VpuDMATask 224 B /
+barrier_map_entry 24 B / the 64-B work item —
+`1,226,368/352 = 3,484` ours vs `3,504` ref, `1,412,096/224 = 6,304`
+vs `6,624`, i.e. **−20 invariants × 16 workloads = −320 variants
+EXACTLY**), then the final-state bracket named the class.
+
+1. **THE FINAL-STATE BRACKET** (r17-ref-final — the reference's own
+   AFTER-only IR at the LAST backend member, FindWlmEnqueueBarrierWithPages,
+   583 MB, one compile via the LFM_BRACKET_ORDER=AFTER form; OURS the
+   BT-99 dump, r17-ours-final, the ZEOLITE_DSIE_BACKEND_IR_BT=99
+   walk): scripts/lfm-r17-final-diff.py extracts the task tables from
+   both grammars (the reference's pretty print demangled 2F/3A; our
+   compact loc= form). **THE TYPE-LEVEL RESULT: CONV 3085==3085,
+   AVEPOOL 128==128, DWCONV 195==195, ELTWISE 58==58 — every type
+   EXACT except MAXPOOL ours 18 vs ref 38 (+20)**: the reference
+   materializes **20 conv-state MaxPool NCE tasks** (2 per conv layer
+   × 16 workloads = the −320 variants; the blob arithmetic closes
+   exactly). Ours folds them away — the state-window marshalling
+   class, the IE-exit residue's own row (MaxPool 6 vs 16).
+
+2. **THE [218] OptimizeReorders BRACKET** (r17-ref-or — the
+   reference's BEFORE/AFTER at the pass; ours the ie217/ie218 dumps):
+   both sides ENTER the pass with IDENTICAL censuses (10,537 ops,
+   Reorder 3972, Conv 1806); the exits DIVERGE: ours +86
+   IE.LayoutCast (`in_layoutCast`/`out_layoutCast` pairs on the 42
+   `.as_scaleshift` chains — conv Multiply_2/Multiply_3 ×20,
+   feed_forward Multiply ×16, attention scale_multiply ×6), the
+   reference +2. THE ROOT: `ReorderWithGroupConv`'s gate
+   `DoesReorderWithGroupConvPatternMatch` → `isEltwiseGroupConv`
+   (convolution_utils.cpp:190-235) — the NON-CONST tail
+   (`if (bias && !isSizeOneOrBroadCastFromOne(bias)) return false;
+   return isSizeOneOrBroadCastFromOne(filter)`, :237-265) was NEVER
+   TRANSLATED: our `is_eltwise_group_conv` fell through to `true`. The
+   reference's `isSizeOneOrBroadCastFromOne` producer walk (the IE
+   view-like set — IE_ViewLikeOpInterface: AffineReshape/Reshape/
+   ShapeCast/Squeeze/Unsqueeze/QuantizeCast/LayoutCast/PermuteCast —
+   plus Reorder, down to a size-1 Const::Declare or a
+   Broadcast/Tile-of-one; ANY OTHER producer declines) fails on the
+   scaleshift filters (`AffineReshape → VariadicSplit` — not a view),
+   so the reference DECLINES all 42 sites, keeping the Reorders alive
+   for the MemPermute band. TRANSLATED 1:1 (optimize_reorders.rs:
+   `is_size_one_or_broadcast_from_one` + the non-const tail); two unit
+   tests (the VariadicSplit-filter decline — the round's root form;
+   the broadcast-from-one fire — the reference's own
+   @ReorderWithGroupConvToPermuteCast lit form).
+
+   **POST-FIX**: our [218]-exit = the reference's EXACTLY (Reorder
+   1013==1013, PermuteCast 158==158, AffineReshape 279==279, ZERO
+   LayoutCasts) and the IE-exit census residue COLLAPSED from 5 rows
+   (MaxPool −10, PermuteCast −25, AffineReshape −6, ShapeCast −7,
+   LayoutCast +79) to **2 (MaxPool −10, AffineReshape −6)** — the
+   GroupConv −10 / Multiply +10 mask-multiply rows round 16 already
+   closed. The blob: 1,064,302,456 B (+4,246,552 — the marshalling
+   now flows through the correct band; the DMA/barrier/workItem
+   deltas FLIPPED sign (dma.0.0 −10,976 / dma.0.1 −8,512 /
+   managedBarrier −648 / workItem −3,008 ours-fewer — the missing
+   pool tasks' own downstream mass), buffer.Constant +4,351,360 (the
+   const pool moved with the marshalling).
+
+3. **THE POOL-CONVERSION BAND DECOMPOSED** (r17b-ref-amp /
+   r17b-ref-c2mp — the reference at AdjustMemPermuteAroundOp and
+   ConvertToMemPermute; ours the ie228/229/233/235/239 dumps): at the
+   band's end ([239]-exit ours, [240]-entry ref) both sides carry 16
+   MemPermutes — but **ours are IDENTITY-perm no-ops over
+   ALREADY-TRANSPOSED shapes** (10 × `GroupConvolution.reorder_in_0.
+   memperm` [1,1,4,2048] identity + 6 × `transpose_v.memperm_NCWH`
+   [1,8,64,1152] identity) while **the reference's carry the real
+   (d0,d1,d3,d2) transposes over the untransposed forms** (10 ×
+   state-READ `[1,1,2048,3]→[1,1,3,2048]` over the raw parameters +
+   6 × SDPA `[1,8,1152,64]→[1,8,64,1152]` + 10 × state-WRITE
+   `(d0,d3,d1,d2)` over copy_/Broadcast). The reference's [262]
+   convert-mem-permute-to-op pools the WRITE class + SDPA (16 → the
+   10 conv-state + 6 SDPA MaxPools, exactly the blob's −20
+   invariants); ours pools only the 6 SDPA no-ops. The
+   state-READ/WRITE MemPermutes never form on ours.
+
+4. **THE NEXT ROOT, BRACKET-PINNED (enters BEFORE [165])**: the
+   window-chain ORDER stamping. At [165]-exit BOTH sides carry the
+   NHWC-SHAPED window (the state arm's
+   `AffineReshape{shape_value [1,2048,3,1]}`, the Concat
+   [1,2048,4,1]) — but the ORDER fields differ (the reference's
+   NHWC-decorated, ours identity-NCHW), and between [165] and [212]
+   ours re-derives the whole chain into the identity form
+   (`Concat[1,1,2048,4] → AffineReshape [1,2048,4,1]`) while the
+   reference adds the per-arm `Reorder{NHWC}` marshalling (the
+   [175]/[210] band) and its [262] pools the WRITE class. The next
+   round brackets the pre-[165] members (the order-stamping band:
+   the scaleshift conversion, adjust-layouts's ancestors) to the
+   divergence's entry member, then the state-ring's NHWC marshalling
+   lands and the −20-invariant class closes.
+
+**THE STANDING INSTRUMENTS (committed)**: scripts/lfm-ours-bracket.sh
+(the our-side BT-dump walk driver, the r10-ours-bracket form),
+scripts/lfm-r17-final-diff.py (the final-state task-population diff —
+both grammars, the type/loc tables), docs/data/census/lfm-ie-exit.txt
+(the reference's ie-exit census — the walk's IE-EXIT CENSUS GATE now
+prints the diff at every run), the LFM_BRACKET_ORDER=AFTER form in
+scripts/lfm-bracket.sh (the single-section final-state captures).
+
+## (r) Reproduce (round 17)
+
+```
+LFM_BRACKET_FILTER='FindWlmEnqueueBarrierWithPages' LFM_BRACKET_ORDER=AFTER \
+    scripts/lfm-bracket.sh r17-ref-final
+                                         # THE FINAL-STATE BRACKET: the reference's emitter
+                                         # input (583 MB, one compile)
+bash scripts/lfm-ours-bracket.sh r17-ours-final 99
+                                         # OUR walk with the BT-99 dump (the blob + the dump)
+bash scripts/mem-gate.sh python3 scripts/lfm-r17-final-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r17-ref-final.ir ~/.cache/zeolite/refdump/lfm/r17-ours-final
+                                         # THE TASK-POPULATION DIFF (MAXPOOL ours 18 vs ref 38
+                                         # — the +20 class, every other type EXACT)
+LFM_BRACKET_FILTER='OptimizeReorders' LFM_BRACKET_ORDER=BEFORE_AFTER \
+    scripts/lfm-bracket.sh r17-ref-or   # the [218] boundary bracket (the fix's proof)
+cargo test --release --lib vpux::passes::optimize_reorders
+                                         # the 2 new unit tests (the VariadicSplit-filter
+                                         # decline + the broadcast-from-one fire)
+```
+
+Gates round 17 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the lib suite 1,309 passed 0 failed; the
+qwen full-blob gate **IDENTICAL** (1 passed, 817 s); the
+ds_shave_exit_gate **IDENTICAL** (1 passed, 1096 s); the LFM walk
+determinism triple-run byte-equal (1,064,302,456 B, one sha across
+three walks); `cargo fmt --all --check` clean.
+
 ## (p) Reproduce (round 16)
 
 ```

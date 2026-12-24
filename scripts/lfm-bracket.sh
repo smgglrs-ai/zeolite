@@ -13,13 +13,16 @@
 #                              (k=[3,1], ksdp=2 — the guard that our
 #                              rank-5 form broke); AFTER: the floor
 #                              pads.
-# Optional extra passes ride the FILTER env var.
+# Optional extra passes ride the FILTER env var; ORDER rides
+# LFM_BRACKET_ORDER (default BEFORE_AFTER; the r17 convergence rounds
+# use AFTER for the single-section final-state captures).
 #
 # usage: scripts/lfm-bracket.sh [stem]
 set -euo pipefail
 
 STEM=${1:-r12-bracket}
 FILTER=${LFM_BRACKET_FILTER:-ConvertNCEOpsTo4D|ConvertPaddingsToFloorMode}
+ORDER=${LFM_BRACKET_ORDER:-BEFORE_AFTER}
 
 NPU_BIN=$HOME/.cache/zeolite/ov-src/bin/intel64/Release
 OV_LIB=$NPU_BIN/lib
@@ -40,7 +43,7 @@ done
 export LD_LIBRARY_PATH="$OV_LIB:$STAGE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export ZEOLITE_VCL_LIB="$STAGE/libopenvino_intel_npu_compiler_loader.so"
 export IE_NPU_IR_PRINTING_FILTER="$FILTER"
-export IE_NPU_IR_PRINTING_ORDER=BEFORE_AFTER
+export IE_NPU_IR_PRINTING_ORDER="$ORDER"
 export IE_NPU_IR_PRINTING_LOCATION="$OUT/$STEM.ir"
 rm -f "$OUT/$STEM.ir"
 
