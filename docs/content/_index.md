@@ -2,7 +2,7 @@
 title = "zeolite"
 
 [extra]
-lead = "A Rust-native Intel NPU stack whose compiler emits BYTE-IDENTICAL blobs to Intel's own NPU compiler — proven on a real 1.5B-parameter LLM — plus a drop-in libze_intel_npu.so.1 Level Zero driver validated bit-for-bit against Intel's UMD."
+lead = "A Rust-native Intel NPU stack whose compiler emits BYTE-IDENTICAL blobs to Intel's own NPU compiler — proven on a real 1.5B-parameter LLM — plus a drop-in libze_intel_npu.so.1 Level Zero driver validated bit-for-bit against Intel's UMD. The verification method taught across the org: <a href=\"https://smgglrs-ai.github.io/org/docs/method/\">smgglrs-ai.github.io/org/docs/method</a>."
 url = "/docs/getting-started/"
 url_button = "Get started"
 repo_version = "GitHub"
