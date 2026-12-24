@@ -708,6 +708,136 @@ both grammars, the type/loc tables), docs/data/census/lfm-ie-exit.txt
 prints the diff at every run), the LFM_BRACKET_ORDER=AFTER form in
 scripts/lfm-bracket.sh (the single-section final-state captures).
 
+## (s) Round 18 — THE PRE-[165] ORDER-STAMPING ROOT LANDED (IE.insert-reorder-between-layer-and-concat — member 209, the state-ring NHWC marshalling; the −20 invariant/−320 variant class CLOSED: every DPU task type EXACT, MAXPOOL 38==38) + THE [262] POOLING BAND CONVERGED (−16 MemPermute/+16 MaxPool) + THE LEDGER 17 → 17 DIFF SECTIONS (the count flat; the COMPOSITION transformed: dpu.invariant/variant, MetadataSection, perf.metrics, mapped_inference all SIZE-EQUAL)
+
+The round-17 bracket-pinned root, landed 1:1. The convergence chain, each
+step dump-proven against the reference's own instruments:
+
+1. **THE ROOT — MEMBER 209, `IE.insert-reorder-between-layer-and-concat`**
+   (file `insert_reorder_before_concat.cpp`, the pass NAME
+   InsertReorderBetweenLayerAndConcat; the buildAdjustLayoutPipeline site
+   IE/transforms/pipelines.cpp:219, gated on `options.enableForceZMajorConcat`
+   — default TRUE for DefaultHW, passes.hpp:72-74; setupReferenceSWOptions
+   Common:218 is the only FALSE setter, and the LLM compiles run DefaultHW).
+   The pass was a recorded GAP whose wave-6-era note read "no Concat in the
+   corpus" — the corpus-declined judgment the LFM graph breaks (the
+   naming-artifact trap). THE BRACKET PROOF (r18-par-probe, the reference's
+   PropagateAffineReshape BEFORE/AFTER + its own LOG_TRACE; r18-irbc-probe,
+   the reference's own member-209 BEFORE/AFTER): the [209]-BEFORE carries
+   the plain state-ring concat — `Concat(AR{[[0],[0],[1],[2,3]],
+   [1,2048,3,1]}(state), mul2FMultiply_2)` with static_offsets — and the
+   [209]-AFTER carries the REORDER SANDWICH: `Reorder{NHWC}` per input
+   (at `{concat_loc}.reorder_{i}`), the **per_axis axis-form Concat (NO
+   static_offsets — the type inference's either/or, concat.cpp:249-251;
+   output order/mem inferred from input0, :253-275)**, and
+   `Reorder{NCHW}` output (at `{concat_loc}.reorder_output`). The
+   reference's own member-210 trace then DECLINES the product
+   ("[MoveThroughConcat]: Incorrect Concat parameters" —
+   propagate_affine_reshape.cpp:630-631, `static_offsets == nullptr`),
+   keeping the per-arm marshalling. FIRES 10× (one per conv layer,
+   exactly the state-ring READ concats; the rotary concat declines — its
+   Convolution parents fail hasRequiredParent; the 16-arm out_proj
+   concats decline on inputs.size()). TRANSLATED 1:1
+   (src/vpux/passes/insert_reorder_before_concat.rs):
+   `deduceAxis` (:26-37), `shouldConvertConcatOp` (:39-73 — the 2-input
+   gate, the per_axis offset/stride declensions structural no-ops on the
+   substrate's bare-Int per_axis, hasRequiredParent
+   Transpose/AffineReshape, hasApprovedParent FakeQuantize or the
+   NPU37XX AlignedChannels external-model attachment
+   [aligned_channels_ops.cpp:98-113, reused verbatim by NPU40XX —
+   interfaces_registry.cpp:38]: Convolution/GroupConvolution/MaxPool/
+   AvgPool/Add/Multiply/Subtract/Interpolate/TransposedConvolution/Pad/
+   MatMul/FullyConnected/SoftMax/Attention/FlashSDPA; else the
+   `IE::getConcatAxis` == Dims4D::Act::W gate [concat_utils.cpp:153-183]),
+   `ConcatOpConverter` (:112-142 — the sandwich + `deduceAxis` over the
+   reordered input0 vs the original output, VPUX_THROW_WHEN(-1)), and
+   `safeRunOnFunc` (:144-151) on `walkAndApplyPatterns` (the post-order
+   one-application-per-op driver, WalkPatternRewriteDriver.cpp — the
+   substrate's drivers::walk_and_apply_patterns). 5 unit tests (the
+   state-ring fire with the per_axis product pinned, the 3-input
+   decline, the no-required-parent decline, the W-axis gate pair, the
+   sandwich-product rerun decline).
+
+2. **THE DIVERGENCE MECHANISM, CLOSED**: without member 209 our walk's
+   member 210 `MoveThroughConcat` single-AR path FIRED on the still-
+   offsets-form state-ring concat (our old ie210/ie212 dumps: the
+   `Concat[1,1,2048,4] → AR.reshape_out[1,2048,4,1]` identity flip),
+   re-deriving the whole chain into the NCHW-shaped identity form and
+   collapsing the marshalling to identity-perm MemPermute no-ops. With
+   member 209 landed, our [209]-exit is the reference's [209]-exit 1:1
+   (the sandwich, the same locs/orders/per_axis), our [210] declines on
+   the same `static_offsets == nullptr` gate, and the [213]/[217]
+   ConvertPerAxisToOffsets + the [215]-[218] band compose the sandwich
+   into the ref's [222]-entry form (the state arm's `Reorder{NHWC}` over
+   the AR + the NHWC-ordered concat + the NHWC-ordered conv — the
+   marshalling that becomes the state-READ/WRITE MemPermutes at [228]
+   and pools at [262]).
+
+3. **THE CONVERGENCE, MEASURED**:
+   - **[209]**: +30 IE.Reorder (10 sites × 3 — the reference's exact
+     firing count).
+   - **[262] convert-mem-permute-to-op**: −16 IE.MemPermute, +16
+     IE.MaxPool, +12 IE.PermuteCast (was +6 MaxPool — only the SDPA
+     no-ops; the WRITE-class pooling now fires).
+   - **IE-EXIT CENSUS**: the MaxPool row GONE (16==16); the residue now
+     2 smaller rows (AffineReshape −6, PermuteCast −10).
+   - **THE FINAL-STATE TASK POPULATION (r18-ours-final vs
+     r17-ref-final)**: nce tasks 3,504==3,504, dpu variants
+     6,624==6,624, and **every DPU type EXACT — CONV 3085, DWCONV 195,
+     MAXPOOL 38, AVEPOOL 128, ELTWISE 58** (MAXPOOL was ours 18 vs ref
+     38: the +20 conv-state MaxPool NCE invariants, 2 per conv layer —
+     the blob's −20×352/−320×224 arithmetic closes exactly).
+   - **THE LEDGER (vpux-diff vs the golden)**: **73 OK / 17 DIFF** (the
+     count flat at round 17's 17 — the COMPOSITION transformed), total
+     +4,136,056 B (0.39%). The task-population sections went
+     SIZE-EQUAL — task.dpu.invariant.0.0 1,233,408==1,233,408 (3,504
+     records), task.dpu.variant.0.0 1,483,776==1,483,776 (6,624),
+     MetadataSection 459,344==459,344, perf.metrics 320==320,
+     program.mapped_inference 2,432==2,432 — leaving payload-only
+     content diffs on each. The size-delta band that remains:
+     buffer.Constant.0 +4,153,728 (the const-pool class — the next
+     root), task.dma.0.0 −8,288, task.dma.0.1 −5,152,
+     program.managedBarrier −696, program.workItem −1,920, and their
+     rela tables.
+
+4. **THE STANDING INSTRUMENTS, EXTENDED**: the r18 probes
+   (r18-par-probe — the reference's PropagateAffineReshape boundary +
+   trace; r18-irbc-probe — the reference's own member-209 BEFORE/AFTER),
+   our r18-ours-ie-{209,210,218} dumps, and the type-rollup form of the
+   final-state diff.
+
+## (t) Reproduce (round 18)
+
+```
+IR_FILTER=PropagateAffineReshape LOG_FILTER=propagate-affine-reshape \
+    scripts/lfm-oc-probe.sh r18-par-probe
+                                         # THE ROOT BRACKET: the ref's [210]
+                                         # BEFORE carries the member-209
+                                         # sandwich (per_axis concat); its
+                                         # own trace shows MoveThroughConcat
+                                         # declining "Incorrect Concat
+                                         # parameters" (3.4 GB, 6 sections)
+IR_FILTER=InsertReorderBetweenLayerAndConcat \
+    LOG_FILTER=insert-reorder-between-layer-and-concat \
+    scripts/lfm-oc-probe.sh r18-irbc-probe
+                                         # the member-209 boundary itself:
+                                         # BEFORE the plain per-arm concat,
+                                         # AFTER the reorder sandwich
+bash scripts/lfm-ours-bracket.sh r18-ours-final 99
+                                         # our final state (the blob + the
+                                         # BT-99 dump)
+cargo test --release --lib vpux::passes::insert_reorder_before_concat
+                                         # the 5 unit tests
+```
+
+Gates round 18 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — member 209 is corpus-neutral, the corpus
+concats decline its gates); the lib suite 1,314 passed 0 failed (5 new
+unit tests); the qwen full-blob gate **IDENTICAL** (1 passed, 850 s);
+the ds_shave_exit_gate **IDENTICAL** (1 passed, 837 s); the LFM walk
+determinism triple-run byte-equal (1,064,191,960 B, one sha
+`4c9a8718…` across three walks); `cargo fmt --all --check` clean.
+
 ## (r) Reproduce (round 17)
 
 ```

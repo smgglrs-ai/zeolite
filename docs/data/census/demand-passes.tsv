@@ -208,7 +208,7 @@ IE	205	translated	IE.upstream-slice	dialect/IE/transforms/passes/upstream_slice.
 IE	206	translated	IE.convert-branches-concat-to-conv	dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp:1174-1191
 IE	207	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
 IE	208	gap	IE.swap-mvn-with-transpose	dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)
-IE	209	gap	IE.insert-reorder-between-layer-and-concat	dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)
+IE	209	translated	IE.insert-reorder-between-layer-and-concat	dialect/IE/transforms/passes/insert_reorder_before_concat.cpp:26-151 (the ConcatOpConverter + shouldConvertConcatOp + walkAndApplyPatterns; enableForceZMajorConcat=true, passes.hpp:72-74; the LFM round-18 state-ring root — fires on the 10 conv-state window concats)
 IE	210	translated	IE.propagate-affine-reshape	dialect/IE/transforms/passes/propagate_affine_reshape.cpp:1927-1959 (safeRunOnFunc)
 IE	211	translated	IE.propagate-transpose	dialect/IE/transforms/passes/propagate_transpose.cpp:946-987 (safeRunOnFunc)
 IE	212	translated	IE.uniquify-branches	dialect/IE/transforms/passes/uniquify_branches.cpp:1070-1091 (UniquifyBranches::safeRunOnFunc)

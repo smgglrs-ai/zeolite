@@ -156,6 +156,7 @@ pub mod handle_large_kernels;
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod initial_low_precision_transformations;
+pub mod insert_reorder_before_concat;
 pub mod legalize_dilated_conv;
 pub mod legalize_nd_mempermute;
 pub mod mem_permute_processing;

@@ -2246,10 +2246,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.swap-mvn-with-transpose",
         "dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)",
     ));
-    v.push(gap(
-        "IE.insert-reorder-between-layer-and-concat",
-        "dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)",
-    ));
+    // LFM ROUND-18 (the state-ring NHWC marshalling root — the blob's
+    // biggest mass): member 209 fires on the 10 conv-state window
+    // concats (2 inputs; the state arm's AffineReshape parent; the mul
+    // arm's AlignedChannels GroupConvolution) — the reference's own
+    // product is the Reorder{NHWC} sandwich + the per_axis axis-form
+    // concat (r18-par-probe.ir, its PropagateAffineReshape BEFORE
+    // section), which is what makes member 210's MoveThroughConcat
+    // decline ("Incorrect Concat parameters" — the r18-par-probe trace)
+    // and keeps the per-arm marshalling whose MemPermutes become the 20
+    // conv-state MaxPool NCE tasks. The wave-6 gap note ("no Concat in
+    // the corpus") was the corpus-era judgment; the LFM graph
+    // discriminates it.
+    v.push(pass(
+        crate::vpux::passes::insert_reorder_before_concat::InsertReorderBetweenLayerAndConcatPass,
+    )); // :219 — enableForceZMajorConcat=true (passes.hpp:72-74)
     v.push(pass(
         crate::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
     )); // :222 — TRANSLATED (wave 6): FIRES on zdec2 (AR 45->37)
