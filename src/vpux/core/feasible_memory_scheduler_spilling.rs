@@ -1899,11 +1899,17 @@ impl FeasibleMemorySchedulerSpilling {
                     let mut new_view_ops: Vec<OpId> = vec![];
                     let mut vmap = HashMap::new();
                     for &view_op_for_master_buffer in &view_ops_for_master_buffer {
+                        // cpp:1722-1723 — builder.setInsertionPointToStart
+                        // (userOfSpilledOpBodyBlock): the injected view
+                        // chain lands at the BODY START, ahead of the
+                        // body ops and the async.yield terminator (the
+                        // BlockEnd form put the clones after the yield —
+                        // BT 51's malformed-body stop)
                         let new_view_op =
-                            crate::vpux::backend::vpux_ip::async_scheduling::clone_op_into_block_pub(
+                            crate::vpux::backend::vpux_ip::async_scheduling::clone_op_into_block_at(
                                 ctx,
                                 view_op_for_master_buffer,
-                                user_body,
+                                crate::vpux::ir::InsertPos::BlockStart(user_body),
                                 &mut vmap,
                             );
                         new_view_ops.push(new_view_op);

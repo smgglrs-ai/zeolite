@@ -204,7 +204,7 @@ IE	201	gap	IE.split-and-map-bilinear-interpolate-on-dpu	dialect/IE/transforms/pi
 IE	202	translated	IE.convert-batched-layer-to-1n	dialect/IE/transforms/passes/convert_batched_layer_to_1n.cpp:687-741
 IE	203	translated	IE.convert-broadcast-to-tile	dialect/IE/transforms/passes/convert_broadcast_to_tile.cpp:138-152 (safeRunOnFunc)
 IE	204	gap	IE.unroll-batch	dialect/IE/transforms/pipelines.cpp:69-71 (gated on batchUnrollOptions — absent in the DefaultHW config; the graph is batch-1)
-IE	205	gap	IE.upstream-slice	dialect/IE/transforms/passes/upstream_slice.cpp (pipelines.cpp:72; untranslated — the recorded registry debt)
+IE	205	translated	IE.upstream-slice	dialect/IE/transforms/passes/upstream_slice.cpp:42-390 (pipelines.cpp:72)
 IE	206	translated	IE.convert-branches-concat-to-conv	dialect/IE/transforms/passes/convert_branches_concat_to_conv.cpp:1174-1191
 IE	207	translated	mlir.canonicalizer	llvm mlir/lib/Transforms/Canonicalizer.cpp + GreedyPatternRewriteDriver.cpp (the IE fold/canonicalization hooks — see HOOK_GAPS for the unwired surface)
 IE	208	gap	IE.swap-mvn-with-transpose	dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)

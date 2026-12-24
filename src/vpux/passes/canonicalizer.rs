@@ -5201,7 +5201,7 @@ fn strided_slice_extract(
 /// begins/ends/strides OPERANDS fold into the begins/ends/strides
 /// attrs; an operand whose extraction is EMPTY (non-const, no attr)
 /// stays an operand.
-struct StridedSliceConvertConstToAttr;
+pub struct StridedSliceConvertConstToAttr;
 
 impl RewritePattern for StridedSliceConvertConstToAttr {
     fn name(&self) -> &'static str {
@@ -5278,7 +5278,7 @@ impl RewritePattern for StridedSliceConvertConstToAttr {
 /// (all-zero-mask, positive-bounds) slices: begin = first.begin +
 /// next.begin * first.stride, end = first.begin + next.end *
 /// first.stride, stride = the product; the >2-strides>1 decline rides.
-struct StridedSliceComposeStridedSlice;
+pub struct StridedSliceComposeStridedSlice;
 
 impl RewritePattern for StridedSliceComposeStridedSlice {
     fn name(&self) -> &'static str {
@@ -5399,7 +5399,7 @@ impl RewritePattern for StridedSliceComposeStridedSlice {
 /// carry no negative-stride slices; the gates translate 1:1 so a
 /// future graph fails loudly at the un-translated ReverseSequence
 /// creation rather than silently diverging.
-struct StridedSliceConvertNegStride2Reverse;
+pub struct StridedSliceConvertNegStride2Reverse;
 
 impl RewritePattern for StridedSliceConvertNegStride2Reverse {
     fn name(&self) -> &'static str {

@@ -181,8 +181,12 @@ pub mod swap_operations;
 pub mod swap_operations_with_gather_and_slice;
 pub mod swap_view_op_and_clamp;
 pub mod transpose_to_permute_cast;
+// LFM ROUND-16: the mask-window marshalling root's own member (IE 205
+// — the SliceUpstreamWithAffineReshape firing on the [69] restore
+// chain; round 15's BT-42 stop's owner)
 pub mod unroll_fully_connected;
 pub mod unroll_group_quantize;
+pub mod upstream_slice;
 // MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
 // 90 — the mnist input/output Convert pair's owner)
 pub mod use_user_precision;

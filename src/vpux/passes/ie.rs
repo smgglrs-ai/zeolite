@@ -767,7 +767,7 @@ impl RewritePattern for VariadicSplitRewriter {
         let axis = if axis < 0 { axis + rank as i64 } else { axis } as usize;
         // getInferredSplitLengths: the explicit split_lengths attr, else
         // equal splits from num_splits (the opset1::Split semantics)
-        let split_lengths: Vec<i64> = match rw.ctx.get_attr(op, "split_lengths") {
+        let mut split_lengths: Vec<i64> = match rw.ctx.get_attr(op, "split_lengths") {
             Some(Attribute::IntArray(v)) => v.clone(),
             _ => {
                 let num_splits = rw
@@ -779,6 +779,20 @@ impl RewritePattern for VariadicSplitRewriter {
                 (0..num_splits).map(|_| split_len).collect()
             }
         };
+        // variadic_split.cpp:15-26 `inferLastSplitLength` — the -1
+        // ("infer the rest") entry resolves against the input's axis
+        // size: the -1 rides in the accumulate as -1, +1 corrects.
+        // LFM ROUND-16 (the [1,0,1,1] buffer root): the conv
+        // ListUnpack's (2048, 2048, -1) over [1,6144,1] — without the
+        // inference our third window was [4096, 4095) (the literal -1
+        // in ends), the StridedSlice resolve clamped it to size 0, and
+        // the ten empty gating-multiply buffers reached
+        // FeasibleAllocation's LinearScan as size-0 allocations (the
+        // partitioner's size > 0 assert — BT 42's new stop).
+        if let Some(neg) = split_lengths.iter().position(|&l| l == -1) {
+            let sum: i64 = split_lengths.iter().sum::<i64>() + 1;
+            split_lengths[neg] = in_shape[axis] - sum;
+        }
 
         let mut slice_values: Vec<ValueId> = Vec::with_capacity(split_lengths.len());
         let mut split_offset: i64 = 0;
@@ -794,7 +808,37 @@ impl RewritePattern for VariadicSplitRewriter {
             let strides = vec![1i64; rank];
             // the StridedSlice result type: the split's i-th output type
             let ty = result_tys[index].clone();
-            let slice = rw.create_before(op, ie::STRIDED_SLICE(), vec![input], vec![ty]);
+            // :49-59 — the insertion point is the output's FIRST USER
+            // (TODO #-155244: "We set the insertion point to the user
+            // operation to mimic the exact behaviour of the original
+            // ngraph pass. This is to circumvent a problem in
+            // FeasibleAllocationPass that would generate a different
+            // schedule otherwise.") — getFirstUser (analysis.cpp:21-29):
+            // the earliest user in block order, the op itself when
+            // unused.
+            let anchor = {
+                let users = rw.ctx.users(result_tys_index_value(rw.ctx, op, index));
+                let block = rw.ctx.op(op).block.expect("VariadicSplit has a block");
+                let mut first: Option<OpId> = None;
+                for &u in &users {
+                    let od = rw.ctx.op(u);
+                    if od.block == Some(block) {
+                        match first {
+                            Some(cur) => {
+                                let pos_cur =
+                                    rw.ctx.block(block).ops.iter().position(|&o| o == cur);
+                                let pos_u = rw.ctx.block(block).ops.iter().position(|&o| o == u);
+                                if pos_u < pos_cur {
+                                    first = Some(u);
+                                }
+                            }
+                            None => first = Some(u),
+                        }
+                    }
+                }
+                first.unwrap_or(op)
+            };
+            let slice = rw.create_before(anchor, ie::STRIDED_SLICE(), vec![input], vec![ty]);
             for (k, v) in [
                 ("begins", Attribute::IntArray(begins)),
                 ("ends", Attribute::IntArray(ends)),
@@ -813,6 +857,12 @@ impl RewritePattern for VariadicSplitRewriter {
         rw.replace_op(op, &slice_values);
         Ok(true)
     }
+}
+
+/// The i-th result Value of the VariadicSplit (the op is still live at
+/// the anchor resolution — replace_op runs after the loop).
+fn result_tys_index_value(ctx: &IrContext, op: OpId, index: usize) -> ValueId {
+    ctx.op(op).results[index]
 }
 
 /// convert_variadic_split_to_strided_slice.cpp:96-107 — a partial
@@ -2169,10 +2219,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.unroll-batch",
         "dialect/IE/transforms/pipelines.cpp:69-71 (gated on batchUnrollOptions — absent in the DefaultHW config; the graph is batch-1)",
     ));
-    v.push(gap(
-        "IE.upstream-slice",
-        "dialect/IE/transforms/passes/upstream_slice.cpp (pipelines.cpp:72; untranslated — the recorded registry debt)",
-    ));
+    // LFM ROUND-16 (the mask-window marshalling root): member 205 —
+    // the reference's own UpstreamSlice BEFORE/AFTER (r16-us-probe)
+    // shows SliceUpstreamWithAffineReshape firing on the attention-
+    // mask window chain (the [69] UseUserPrecision restore IS the
+    // pattern's eltwise — IE_ConvertOp carries IE_EltwiseOp,
+    // data_type.td:26): the slice re-roots at the raw-parameter AR
+    // side and the restore rebuilds BELOW it, where the trailing
+    // canonicalizer composes the AR pairs to the identity fold and
+    // fuses the restore into the conv-mul Convert — the IE-exit
+    // `Slice %attention_mask [0,1151] -> AR -> Convert{f16}` inline
+    // form. Without the member our walk kept the restore between the
+    // parameter and the slice; member 210's MoveThroughSlice then
+    // 4-D-ified the slice over the far-away [1,1,1,1152] I32
+    // SW-convert — round 15's BT-42 SSA-dominance violation.
+    v.push(pass(crate::vpux::passes::upstream_slice::UpstreamSlicePass)); // :72 — the BatchTransformation site
     v.push(pass(
         crate::vpux::passes::convert_branches_concat_to_conv::ConvertBranchesConcatToConvPass,
     )); // :73 — the BatchTransformation site (the 2nd; the

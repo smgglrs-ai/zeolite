@@ -283,7 +283,136 @@ in the reference canonical — a 0-dim EMERGES in our [94]-[106] band).
 **Envelope**: the walk's early members peak at 2,067 MB RSS (the
 1.5B-model envelope is ~5.7 GB) — the 1.2B model sits well under it.
 
-## (e) THE FIRST LEDGER — PENDING (the walk's stops stand in: the round-15 BT-42 stop — the mask-window marshalling residue's own dominance symptom, the next round's named surface — with the whole backend optimize-copies sub-pipeline + the async family crossed behind it)
+## (e) THE FIRST LEDGER — LANDED (round 16: the blob emits, the (f)-series begins)
+
+`zeolite vpux-diff` of the walk's blob against the golden
+(`~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob`):
+
+| | ours | golden |
+|---|---|---|
+| size | 1,063,378,008 B | 1,060,055,904 B (+3,322,104 B, 0.31%) |
+| first div | file offset 352 (MetadataSection) | — |
+| sections | **73 OK / 18 DIFF** of 91 | |
+
+**THE OK CLASSES (73)**: all 74 io.NetworkInput/Output sections,
+shave.text/data/runtime, task.shave.range.0.0,
+rela.shave.params/.task.shave.range/.task.shave.invocation symtabs,
+buffer.DDR.0, **buffer.CMX_NN.0 (1,571,392 B — the trace-pinned
+effective CMX, size EXACT)**, program.bootstrap,
+program.metadata.cmx, the note/PlatformInfo/compat/hash sections,
+symtab.io.NetworkInput/Output, symtab, rela.program.
+mapped_inference/.nnrt_config.
+
+**THE DIFF CLASSES (18)** — the DS-campaign-shaped residue (the same
+convergence-ladder classes docs/vpux-ds56-report.md closed):
+- **size-equal payload-only (6)**: MetadataSection (+371504),
+  shave.params (+1), task.shave.invocation.0.0 (+40),
+  program.mapped_inference (+96), perf.metrics (+16),
+  rela.task.dma.0.0/0.1.symtab.io.NetworkInput/Output;
+- **the size-delta band (12)**: buffer.Constant.0 (+3,394,944 — the
+  const pool, the marshalling/order class), task.dpu.variant.0.0
+  (−71,680), task.dpu.invariant.0.0 (−7,040), task.dma.0.0 (−5,152),
+  task.dma.0.1 (+6,720), program.managedBarrier (+816),
+  program.workItem (+1,920), rela.task.dma.0.0.symtab (+288),
+  rela.task.dma.0.1.symtab (+1,440), rela.program.workItem.symtab
+  (+696).
+
+The dpu.variant/invariant/dma deltas say the task population still
+differs upstream (the SDPA-band + the conv-state classes — the IE-exit
+residue's own rows); the managedBarrier/workItem/rela deltas are the
+barrier-band convergence ladder; the const-pool delta is the
+marshalling/order class. THE NEXT ROUNDS: the census brackets at the
+backend boundaries (the r10 bracket form), the addr-join/first-div
+counts, then the pass-by-pass convergence.
+
+## (o) Round 16 — THE MASK-WINDOW MARSHALLING ROOT LANDED (IE.upstream-slice translated 1:1 — the SliceUpstreamWithAffineReshape firing on the [69] restore chain) + THE −1 SPLIT-LENGTH INFERENCE (inferLastSplitLength) + THE ALIASES VIEW-SOURCE TABLE (ConcatView/Expand → the output-side operand) + THE SPILL VIEW-CHAIN INSERTION POINT (setInsertionPointToStart) + THE WALK ACROSS THE WHOLE BACKEND TAIL (BT 42-101) + THE FIRST LEDGER
+
+Four LLM-fresh roots, each dump-first against the reference's own
+probes; the walk crossed round 15's BT-42 stop, the whole remaining
+backend tail (60 members), and EMITTED THE FIRST BLOB.
+
+1. **THE MASK-WINDOW MARSHALLING ROOT — IE.upstream-slice (IE
+   member 205, a recorded GAP)**: the round-15 BT-42 stop's own
+   owner. THE BRACKET (r16-us-probe — the reference's UpstreamSlice
+   BEFORE/AFTER, the lfm-oc-probe form): entering member 205 the
+   reference's chain is `%Slice_10158 = IE.Slice %attention_mask_1744
+   [0,1151]` over the [69] UseUserPrecision restore
+   (`AR(%attention_mask) → Convert{si32} → AR` — the CSE-merged single
+   window all 10 conv layers share); the AFTER section carries the
+   rebuild `%attention_mask_1747 = AR(%attention_mask_1742) →
+   %Slice_10158 → %Slice_10158_1748 = AR{[[0,1,2],[3]]} →
+   %attention_mask_1749 = Convert{si32} → %Slice_10158_1750 = AR →
+   (the old AR + the f16 tail)` — the slice re-rooted at the
+   RAW-PARAMETER side, the restore rebuilt BELOW it. The trailing
+   canonicalizer composes the AR pairs to the identity (the
+   AffineReshapeOp::fold no-op) and fuses the restore into the
+   conv-mul Convert (FuseConverts' fused loc [fp-product,
+   mul/Convert, si64-restore, si32-restore]) — the reference's IE-exit
+   chain `Slice %attention_mask [0,1151] → AR → Convert{f16}`, the EIO
+   bracket's inline form. **THE PATTERN: `SliceUpstreamWithAffineReshape`
+   (upstream_slice.cpp:248-378) — the restore IS the pattern's
+   eltwise: IE_ConvertOp carries IE_EltwiseOp (data_type.td:26)**, and
+   the one-use gates pass because the 10 conv layers SHARE the window
+   (the CSE); getReassociationMap drives both rebuild ARs,
+   getDiffInOutSizeDims the single sliced axis. TRANSLATED 1:1
+   (src/vpux/passes/upstream_slice.rs, both patterns +
+   GenericSliceUpstreaming + the seeded Slice/StridedSlice
+   canonicalization sets, getFQAxisIndex/getQuantAxisIndex per
+   quantization.cpp:526-577), registered at the census slot; the
+   `lfm_mask_window_moves_upstream` unit test pins the rebuild. OUR
+   walk without the member kept the restore between the parameter and
+   the slice; member 210's MoveThroughSlice then 4-D-ified the slice
+   over the far-away [1,1,1,1152] I32 SW-convert — the BT-42
+   SSA-dominance violation.
+
+2. **THE −1 SPLIT-LENGTH INFERENCE (inferLastSplitLength,
+   variadic_split.cpp:15-26)** — the [1,0,1,1] buffer root, BT 42's
+   first stop after the marshalling fix: the conv ListUnpack's
+   (2048, 2048, −1) over [1,6144,1]. Our VariadicSplitRewriter built
+   the third window as [4096, 4096+(−1)) — the literal −1 in ends —
+   the StridedSlice resolve clamped it to size 0, and the ten
+   `[1,0,1,1]` gating-multiply buffers (Multiply_2.input-1-CMX, one
+   per conv layer) reached FeasibleAllocation's LinearScan as SIZE-0
+   allocations (the partitioner's `size > 0` assert — the reference's
+   own assert, so a real graph divergence). THE FIX 1:1: the
+   accumulate-with-+1 correction (`*negIt = axisSize − (Σ lengths) −
+   1 + ...`) + the rewriter's per-output FIRST-USER insertion point
+   (the TODO #-155244: "the insertion point ... to circumvent a
+   problem in FeasibleAllocationPass that would generate a different
+   schedule otherwise" — analysis.cpp:21-29 getFirstUser = earliest
+   in block order).
+
+3. **THE ALIASES WALK'S VIEW-SOURCE TABLE** — the SDPA-band stop (BT
+   42's second): a ConcatView over `[args..., output_buff]` aliased
+   its FIRST INPUT arg (an uncovered exec-body block arg — the
+   new_group_mul exec's softmax-slice args) instead of the output
+   buffer. Round 15's own view-source table
+   (`view_like_view_source` — ConcatView's inline getOutputBuff,
+   ops.td:1684-1687; Expand's LayerOp output-side operand) was never
+   wired into `aliases_info.rs`'s walk (the stale PURE_VIEW_OPS
+   operand-0 arm). FIXED: the walk's ViewLike arm now delegates to
+   the shared dispatch.
+
+4. **THE SPILL VIEW-CHAIN INSERTION POINT** (feasible_memory_
+   scheduler_spilling.cpp:1722-1723 `setInsertionPointToStart`) — BT
+   51's malformed-body stop: our `clone_op_into_block_pub` APPENDED
+   the injected view chain to the user exec's body END — AFTER the
+   async.yield (23 malformed bodies, bisected to BT 42's spilling).
+   FIXED: `clone_op_into_block_at` with `InsertPos::BlockStart`.
+
+**THE WALK (r16-ours-l)**: BT 42 FeasibleAllocation CROSSED
+(+11,835 VPURT.DeclareBuffer — the allocation lands, the spilling
+fires) → BT 43-50 (StaticAllocationDDR, OptimizeAsyncDeps,
+PatchWeightsTable, BreakDataFlow −744 ConcatView,
+ConvertAllocationsToDeclarations) → **BT 51-101 THE WHOLE REMAINING
+TAIL** (ConvertAsyncOpsToTasks, SplitControlGraph, BarrierOptimization
++4075 ConfigureBarrier, WlmSplitGraphToPages, DMAOutOfOrderOptimization,
+AssignPhysicalBarriers, UpdateSwKernelParams, FindWlmEnqueueBarrier-
+WithPages) → **THE BLOB: 1,063,378,008 B, 209 s, 4.1 GB RSS** (the
+envelope holds — well under the 1.5B campaign's ~5.5 GB).
+
+**Envelope**: the walk peaks 4,204 MB RSS (the spilling + the emission
+band); 209 s to the blob.
 
 ## (m) Round 15 — THE BT-14 CROSSING: THE OptimizeCopies CMX-OOM ARM LANDED (isInputCompatible 1:1 — getRequiredCMXSize + returnNonViewLikeType + getTotalCMXSize) + THE VIEW-SOURCE TABLE RESOLVED (the LayerOp getViewSource = getLayerViewSource discovery) + THE STRIDE-SPAN ALLOC FORM + THE WALK FROM BT 14 TO BT 41 (28 MEMBERS) + THE BT-42 STOP ROOTED TO THE MASK-WINDOW MARSHALLING RESIDUE (bracket-first)
 
@@ -473,6 +602,38 @@ span form byte-neutral on both frozen campaigns (their graphs never
 discriminated the old operand-0 shortcut, exactly the wave-6-era
 prediction); the 5 new unit tests green (the span form, the
 view-source dispatch, the fold/exceeds/dynamic_tile arms);
+`cargo fmt --all --check` clean.
+
+## (p) Reproduce (round 16)
+
+```
+IR_FILTER=UpstreamSlice LOG_FILTER=upstream-slice scripts/lfm-oc-probe.sh r16-us-probe
+                                         # THE ROOT BRACKET: the reference's UpstreamSlice
+                                         # BEFORE/AFTER — the SliceUpstreamWithAffineReshape
+                                         # firing on the [69] restore chain (the mask window
+                                         # re-roots at the raw-parameter AR side)
+IR_FILTER=SwapConvertWithReshapeKindOps LOG_FILTER=swap-convert-with-reshape-kind-ops \
+    scripts/lfm-oc-probe.sh r16-swap-probe
+                                         # the [165]-entry state (the restore still in the
+                                         # chain — the swap pass declines it)
+IR_FILTER=UniquifyBranches LOG_FILTER=uniquify-branches scripts/lfm-oc-probe.sh r16-ub-probe
+                                         # the [212]-entry state (the composed clean form —
+                                         # the fusion completing between 205 and 212)
+scripts/lfm-run.sh r16-ours-l            # THE WALK: the whole tail crossed, THE BLOB
+                                         # (1,063,378,008 B, 209 s, 4.1 GB RSS)
+zeolite vpux-diff <ours>.blob ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                         # THE FIRST LEDGER (73 OK / 18 DIFF, first div @352)
+cargo test --release --lib vpux::passes::upstream_slice
+                                         # the 2 new unit tests (the LFM rebuild + the decline)
+```
+
+Gates round 16 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the lib suite 1,307 passed 0 failed; the
+qwen full-blob gate **IDENTICAL** (1 passed, 903 s — re-run on the
+final tree after the spill fix); the ds_shave_exit_gate **IDENTICAL**
+(1 passed, 965 s — the spill path's own discriminator, the DS walk
+spills and the BlockStart form matches the reference); the LFM blob
+determinism double-run byte-equal (sha256 `4d5ea8ff…b8d`);
 `cargo fmt --all --check` clean.
 
 ## (f) Reproduce (round 1)

@@ -398,24 +398,41 @@ impl AliasesInfo {
                 }
             }
         } else if name.dialect == "VPUIP" && PURE_VIEW_OPS.contains(&name.op.as_str()) {
-            // ViewLikeOpInterface — getViewSource = operand 0
-            // (cpp:121-136)
-            let result = ctx.op(op).results[0];
-            let source = ctx.op(op).operands[0];
-            if is_bufferized_type(ctx, result) {
-                self.add_alias_raw(ctx, source, result);
+            // ViewLikeOpInterface (cpp:121-136) — getViewSource() via
+            // the shared round-15 membership table
+            // (backend/vpux_ip/ops.rs::view_like_view_source): the
+            // operand-0 views, AND the LayerOp output-side members
+            // (Copy/Expand/Upsampling + the DMA family) and
+            // ConcatView's inline getOutputBuff — the LAST operand.
+            // LFM ROUND-16 (the SDPA-band aliases stop): the walk's own
+            // stale table had ConcatView/Expand at OPERAND 0, so a
+            // ConcatView over [args..., output_buff] aliased its first
+            // INPUT arg — an exec-body block arg whose producer chain
+            // the walk had not covered yet (the new_group_mul exec's
+            // softmax-slice args) — instead of the output buffer, the
+            // reference's own source.
+            if let Some(source) = crate::vpux::backend::vpux_ip::ops::view_like_view_source(ctx, op)
+            {
+                let result = ctx.op(op).results[0];
+                if is_bufferized_type(ctx, result) && is_bufferized_type(ctx, source) {
+                    self.add_alias_raw(ctx, source, result);
+                }
+            } else {
+                for &result in &ctx.op(op).results {
+                    if is_bufferized_type(ctx, result) {
+                        self.add_alias_raw(ctx, result, result);
+                    }
+                }
             }
         } else if name.dialect == "VPUIP" && DMA_VIEW_OPS.contains(&name.op.as_str()) {
-            // ViewLikeOpInterface on the DMA task ops — getViewSource =
-            // output_buff = the LAST operand (ops.td:68-84)
-            let result = ctx.op(op).results[0];
-            let source = *ctx
-                .op(op)
-                .operands
-                .last()
-                .expect("DMA with no output operand");
-            if is_bufferized_type(ctx, result) {
-                self.add_alias_raw(ctx, source, result);
+            // the TaskOp DMA family — the same ViewLike arm (the
+            // shared dispatch's LayerOp output-side form)
+            if let Some(source) = crate::vpux::backend::vpux_ip::ops::view_like_view_source(ctx, op)
+            {
+                let result = ctx.op(op).results[0];
+                if is_bufferized_type(ctx, result) && is_bufferized_type(ctx, source) {
+                    self.add_alias_raw(ctx, source, result);
+                }
             }
         } else {
             // the default arm (cpp:252-266): every buffer-typed result
