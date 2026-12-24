@@ -1347,7 +1347,28 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         return None;
     }
     let content = ctx.op(def).attrs.get("content").cloned();
-    let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
+    // LFM ROUND 20: the base's payload attr — `content_bytes` OR
+    // `content` (the r19 DENSE-identity pad consts carry their payload
+    // under `content` alone; the emitter's own reader
+    // (const_bytes_at_type) reads the same precedence). Without this
+    // fallback the windowed const inherited the base's FULL payload
+    // bytes as its own (a [2048,15,1,1] const emitting its
+    // [8192,15,1,1] base's 245,760 B — the 2->5 windowing's
+    // four-fold pool excess, r20-ours vs the golden's 61,440-B windows).
+    let content_bytes = ctx
+        .op(def)
+        .attrs
+        .get("content_bytes")
+        .cloned()
+        .or_else(|| {
+            let c = ctx.op(def).attrs.get("content")?.clone();
+            match c {
+                crate::vpux::ir::Attribute::Bytes(_) | crate::vpux::ir::Attribute::Window { .. } => {
+                    Some(c)
+                }
+                _ => None,
+            }
+        });
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
     let new = crate::vpux::ir::create_op_at(
         ctx,
@@ -1365,7 +1386,7 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         // Composition: a Window base folds into the SHIFTED range of
         // the same base Arc (slice-of-slice chains never copy).
         // ZEOLITE_NO_LAZY_WINDOW=1 restores the materializing form.
-        let elem_bytes = (elem_bits / 8) as usize;
+        let elem_bytes = (elem_bits / 8).max(1) as usize;
         let start = (linear as usize) * elem_bytes;
         let end = start + (count as usize) * elem_bytes;
         let lazy = if std::env::var("ZEOLITE_NO_LAZY_WINDOW").is_err() {
