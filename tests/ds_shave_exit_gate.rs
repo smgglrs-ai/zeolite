@@ -529,17 +529,23 @@ fn shave_exit_census_gate() {
              no-op-proven ({row:?})"
         );
     }
-    // MILE-33: BT15's classification closure — OptimizeConcatViewCopies
-    // is md5-proven a no-op on the reference's own LLM graph ((j.36b):
-    // the member's BEFORE/AFTER section bodies byte-identical)
+    // LFM ROUND 20: BT15 TRANSLATED — OptimizeConcatViewCopies now
+    // runs (the 2->5 windowing pass). The (j.36b) no-op PROVEN ON OUR
+    // SIDE TOO: the member PASSES with ZERO census delta on the
+    // DeepSeek graph (all 535 concats decline the pattern's gates —
+    // the reference's own md5-identical boundary sections; the 16
+    // LFM firings are LFM-only, the naming-artifact trap class).
     {
         let row = stdout2
             .lines()
             .find(|l| l.contains("[BT 15]"))
             .unwrap_or("");
         assert!(
-            row.contains("no-op-proven"),
-            "the BT15 classification closure regressed ({row:?})"
+            row.contains("[BT 15] PASS VPUIP.OptimizeConcatViewCopies")
+                && !row.contains("[-")
+                && !row.contains("[+"),
+            "the BT15 member regressed on the DeepSeek graph ({row:?}) — \
+             the (j.36b) no-op must hold (PASS with zero census delta)"
         );
     }
     // MILE-33: BT3's classification closure — WrapWithPermuteAsNNDMA

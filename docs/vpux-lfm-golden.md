@@ -1188,9 +1188,17 @@ Gates round 20 (the final tree): `vpux_gate_check` 10/10 (the corpus
 sha `795525b2…c96` EXACT — the pass + the DCE extension + the fold fix
 are corpus-neutral, first try); the qwen full-blob gate **IDENTICAL**
 (1 passed, 863 s); the ds_shave_exit_gate **IDENTICAL** (the round-20
-commit records the run — the DS no-op holds: the (j.36b) md5 class);
-the lib suite 1,319 passed 0 failed (4 new unit tests); the LFM walk
-determinism double-run byte-equal; `cargo fmt --all --check` clean.
+commit records the run — the DS no-op holds: BT15 PASSES with ZERO
+census delta on the DeepSeek graph, all 535 concats declining the
+pattern's gates — the (j.36b) class now verified on OUR side; the
+gate's BT15 classification assert re-pinned to the translated-member
+form, and the ds28-osc-ours.txt BT14-exit census re-pinned
+memref.alloc 25,456 → 23,175 — the DCE extension erases 2,281 DEAD
+allocs our loud-gap products had left userless, moving our state
+TOWARD the reference's own 19,022 at the same boundary); the lib suite
+1,319 passed 0 failed (4 new unit tests); the LFM walk determinism
+double-run byte-equal (1,059,375,208 B, one sha `31611c3d…871` across
+two walks); `cargo fmt --all --check` clean.
 
 ## (r) Reproduce (round 17)
 

@@ -1355,20 +1355,15 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
     // bytes as its own (a [2048,15,1,1] const emitting its
     // [8192,15,1,1] base's 245,760 B — the 2->5 windowing's
     // four-fold pool excess, r20-ours vs the golden's 61,440-B windows).
-    let content_bytes = ctx
-        .op(def)
-        .attrs
-        .get("content_bytes")
-        .cloned()
-        .or_else(|| {
-            let c = ctx.op(def).attrs.get("content")?.clone();
-            match c {
-                crate::vpux::ir::Attribute::Bytes(_) | crate::vpux::ir::Attribute::Window { .. } => {
-                    Some(c)
-                }
-                _ => None,
+    let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned().or_else(|| {
+        let c = ctx.op(def).attrs.get("content")?.clone();
+        match c {
+            crate::vpux::ir::Attribute::Bytes(_) | crate::vpux::ir::Attribute::Window { .. } => {
+                Some(c)
             }
-        });
+            _ => None,
+        }
+    });
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
     let new = crate::vpux::ir::create_op_at(
         ctx,
