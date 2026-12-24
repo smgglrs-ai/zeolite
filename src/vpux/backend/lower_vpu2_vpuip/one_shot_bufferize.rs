@@ -756,6 +756,13 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             Ok(())
         }
         ("VPU", "Slice") => bufferize_slice(ctx, op),
+        // bufferize_vpu_ops_interface.cpp:189-212 — VPU.StridedSliceOp:
+        // SubView(begins_attr, outShape, strides_attr) + one output
+        // buffer + the Copy result. LFM ROUND-14 (the StridedSlice
+        // pairing, piece 4): the attr-form StridedSlices the resolve
+        // sites decline (the dynamic windows) cross ConvertLayers2VPU
+        // (piece 3) and land here.
+        ("VPU", "StridedSlice") => bufferize_strided_slice(ctx, op),
         // bufferize_vpu_ops_interface.cpp:168-182 — VPU.ExpandOp: one
         // output buffer + a VPUIP.Expand over the bufferized input
         // carrying the op's pads_begin/pads_end attrs
@@ -883,6 +890,97 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         // bufferizable surface is left as-is
         _ => Ok(()),
     }
+}
+
+/// bufferize_vpu_ops_interface.cpp:189-212 — the VPU.StridedSliceOp
+/// pattern (the StridedSlice pairing, piece 4):
+/// `createSubviewOp(newOutType, input, beginsAttr, outShapeAttr,
+/// stridesAttr)` — the strides ride the SubView EXPLICITLY (the
+/// Slice twin's nullptr arm) — + one output buffer
+/// (`allocateBuffers` :204-205) + `createCopyResult` (:206). The
+/// window's true strides are the source's strides scaled by the
+/// slice's (mlir SubViewOp inferReturnType — the same
+/// non-re-densifying convention bufferize_slice's type carries).
+fn bufferize_strided_slice(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
+    let int_arr = |key: &str| -> Result<Vec<i64>, PassError> {
+        ctx.get_attr(op, key)
+            .and_then(|a| a.as_int_array())
+            .map(|v| v.to_vec())
+            .ok_or_else(|| PassError {
+                pass: PASS,
+                message: format!(
+                    "VPU.StridedSlice at '{:?}' has no {key} attr \
+                     (bufferize_vpu_ops_interface.cpp:200-201)",
+                    ctx.op(op).loc
+                ),
+            })
+    };
+    let begins = int_arr("begins")?;
+    let strides = int_arr("strides")?;
+    let input = ctx.op(op).operands[0];
+    let result_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let out_shape = result_ty.shape.raw().to_vec();
+    let old_result = ctx.op(op).results[0];
+    let src_strides = ctx.value(input).ty.get_strides();
+    let sub_ty = crate::vpux::ir::types::NdType {
+        bounds: None,
+        order_explicit: false,
+        strides: Some(
+            src_strides
+                .iter()
+                .zip(strides.iter())
+                .map(|(s, k)| s * k)
+                .collect::<Vec<_>>(),
+        ),
+        ..result_ty.clone()
+    };
+    let sub_view = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "SubView"),
+        vec![input],
+        vec![sub_ty],
+        ctx.op(op).loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    ctx.set_attr(
+        sub_view,
+        "static_offsets",
+        crate::vpux::ir::Attribute::IntArray(begins),
+    );
+    ctx.set_attr(
+        sub_view,
+        "static_sizes",
+        crate::vpux::ir::Attribute::IntArray(out_shape),
+    );
+    ctx.set_attr(
+        sub_view,
+        "static_strides",
+        crate::vpux::ir::Attribute::IntArray(strides),
+    );
+    let sv_val = ctx.op(sub_view).results[0];
+    // allocateBuffers(individualBuffers = false) — one output buffer
+    let alloc = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("memref", "alloc"),
+        vec![],
+        vec![result_ty.clone()],
+        ctx.op(op).loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let buffer = ctx.op(alloc).results[0];
+    // createCopyResult — VPUIP.Copy(subView, buffer)
+    let copy = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "Copy"),
+        vec![sv_val, buffer],
+        vec![result_ty],
+        ctx.op(op).loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let new_result = ctx.op(copy).results[0];
+    ctx.replace_all_uses_with(old_result, new_result);
+    ctx.erase_op(op);
+    Ok(())
 }
 
 /// bufferize_vpu_ops_interface.cpp:229-243 — the VPU.SliceOp pattern:
@@ -1155,16 +1253,21 @@ fn bufferize_split(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
 /// strides of the base) — the same window-keeps-source-strides
 /// judgment bufferize_slice carries.
 fn bufferize_concat(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
-    if ctx.get_attr(op, "per_axis").is_some() {
-        return Err(PassError {
-            pass: PASS,
-            message: format!(
-                "VPU.Concat at '{:?}' carries per_axis — rewriteWithAxis \
-                 (bufferize_vpu_ops_interface.cpp:298-350) has no substrate \
-                 producer (no corpus Concat carries it); refusing to stand in",
-                ctx.op(op).loc
-            ),
-        });
+    // rewriteWithAxis (bufferize_vpu_ops_interface.cpp:298-350) — the
+    // per_axis form: one output buffer, per input a SubView at the
+    // WALKING offsets (svOffsets[axis] += svSizes[axis]) + a Copy,
+    // then the ConcatView. LFM ROUND-14 (the walk's bufferize stop):
+    // the FFN-gating ScaleShift Concat class
+    // (`.as_scaleshift.expand_act_channels`, [8192,1,1,1]+[8192,15,1,1]
+    // → [8192,16,1,1] on axis 1) is its first live producer. The
+    // substrate's per_axis Int is the IE_ConcatAttr's axis with the
+    // offset/stride fields at their null defaults (offset 0, stride
+    // 1 — concat.td:613-619's OptionalParameters), so the walk is the
+    // simple stride==1 arm; the offset/stride-bearing arms (the
+    // svElemStrides SubView + the offset step) are the recorded loud
+    // gap — no substrate op carries them.
+    if let Some(axis) = ctx.get_attr(op, "per_axis").and_then(|a| a.as_int()) {
+        return bufferize_concat_with_axis(ctx, op, axis);
     }
     if ctx.get_attr(op, "strides").is_some() {
         return Err(PassError {
@@ -1270,6 +1373,107 @@ fn bufferize_concat(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
             crate::vpux::ir::InsertPos::Before(op),
         );
         copy_results.push(ctx.op(copy).results[0]);
+    }
+
+    // VPUIP::ConcatViewOp::create(newOutType, results, outputBuffers[0])
+    let mut cv_operands = copy_results;
+    cv_operands.push(out_buff);
+    let concat_view = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "ConcatView"),
+        cv_operands,
+        vec![out_ty],
+        loc,
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let new_result = ctx.op(concat_view).results[0];
+    ctx.replace_all_uses_with(old_result, new_result);
+    ctx.erase_op(op);
+    Ok(())
+}
+
+/// bufferize_vpu_ops_interface.cpp:298-350 `rewriteWithAxis` — the
+/// per_axis Concat bufferization: svOffsets walk the concat axis by
+/// each input's extent (stride == 1, the null-default arm — the
+/// reference computes svElemStrides only when the PerAxisAttr's
+/// stride is set), per input a SubView over the ONE output buffer +
+/// a Copy into it, then the ConcatView over the copy results. The
+/// output buffer's compact strides ride the SubView types (the
+/// rewriteWithOffsets convention above).
+fn bufferize_concat_with_axis(ctx: &mut IrContext, op: OpId, axis: i64) -> Result<(), PassError> {
+    let operands: Vec<ValueId> = ctx.op(op).operands.clone();
+    let out_rank = ctx.value_type(ctx.op(op).results[0]).shape.rank();
+    if axis < 0 || axis as usize >= out_rank {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.Concat at '{:?}' per_axis {axis} out of rank {out_rank} \
+                 (bufferize_vpu_ops_interface.cpp:305)",
+                ctx.op(op).loc
+            ),
+        });
+    }
+    let axis = axis as usize;
+    let loc = ctx.op(op).loc.clone();
+    let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
+    let old_result = ctx.op(op).results[0];
+
+    // allocateBuffers(individualBuffers = false) — ONE output buffer
+    let alloc = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("memref", "alloc"),
+        vec![],
+        vec![out_ty.clone()],
+        loc.clone(),
+        crate::vpux::ir::InsertPos::Before(op),
+    );
+    let out_buff = ctx.op(alloc).results[0];
+    let base_strides = ctx.value_type(out_buff).get_strides();
+
+    // SmallVector<int64_t> svOffsets(outputRank, 0);
+    let mut sv_offsets = vec![0i64; out_rank];
+    let mut copy_results: Vec<ValueId> = Vec::with_capacity(operands.len());
+    for &input in &operands {
+        let in_ty = ctx.value_type(input).clone();
+        let sv_sizes = in_ty.shape.raw().to_vec();
+        let sub_ty = crate::vpux::ir::types::NdType {
+            bounds: None,
+            order_explicit: false,
+            strides: Some(base_strides.clone()),
+            ..in_ty.clone()
+        };
+        let sub_view = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "SubView"),
+            vec![out_buff],
+            vec![sub_ty.clone()],
+            loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        ctx.set_attr(
+            sub_view,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(sv_offsets.clone()),
+        );
+        ctx.set_attr(
+            sub_view,
+            "static_sizes",
+            crate::vpux::ir::Attribute::IntArray(sv_sizes.clone()),
+        );
+        let sv_val = ctx.op(sub_view).results[0];
+        // createCopyResult(newOutType, newInput, subView) — the Copy's
+        // destination is the SubView
+        let copy = crate::vpux::ir::create_op_at(
+            ctx,
+            OpName::new("VPUIP", "Copy"),
+            vec![input, sv_val],
+            vec![sub_ty],
+            loc.clone(),
+            crate::vpux::ir::InsertPos::Before(op),
+        );
+        copy_results.push(ctx.op(copy).results[0]);
+        // svOffsets[axis] += svSizes[axis] (the stride==1 step)
+        sv_offsets[axis] += sv_sizes[axis];
     }
 
     // VPUIP::ConcatViewOp::create(newOutType, results, outputBuffers[0])

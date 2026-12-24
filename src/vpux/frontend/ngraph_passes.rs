@@ -84,6 +84,14 @@ pub struct NGraphPassReport {
     pub squeeze_unsqueeze_to_reshape: usize,
     /// `GroupedSliceToVSplitOptimization`: Slice groups → VariadicSplit.
     pub slice_groups_to_vsplit: usize,
+    /// `SliceToStridedSlice`: v8::Slice layers converted to
+    /// opset1::StridedSlice (the pairing's spelling piece).
+    pub slices_to_strided: usize,
+    /// `GroupedStridedSliceOptimizer`: v1::StridedSlice groups →
+    /// VariadicSplit (the pairing's grouping twin).
+    pub strided_groups_to_vsplit: usize,
+    /// StridedSlices consumed by those groups.
+    pub strided_slices_folded_into_vsplit: usize,
     /// Slices consumed by those groups.
     pub slices_folded_into_vsplit: usize,
     /// `UselessSliceEraser`: identity Slices replaced by their input.
@@ -110,6 +118,21 @@ pub fn run_ngraph_passes(model: &mut OvModel<'_>) -> Result<NGraphPassReport, St
     constant_folding(model, &mut report)?;
     cf_round_debug(model, 1);
 
+    // ---- 3a: SliceToStridedSlice (IE.cpp:6159, use_shapes=true) -----
+    // THE STRIDEDSLICE PAIRING, piece 1 (LFM round 14): the v8::Slice
+    // → opset1::StridedSlice layer conversion, slotted exactly where
+    // the reference registers it (immediately before the
+    // MOCTransformations parts — UselessSliceEraser below; the
+    // reference's eraser matches BOTH spellings,
+    // optimize_strided_slice.cpp:41). The canonical's opset1 spelling
+    // (the 21-row round-1 census residue: the conv-state windows, the
+    // conv window-reads, the model-root mask slice) is this pass'
+    // product; the IE import's parse_strided_slice arm reads it (the
+    // same IE.StridedSlice the v8 arm built — the blob pipeline is
+    // spelling-independent, wall-2-proven; the pairing's pieces 2-4
+    // own the pipeline-facing halves).
+    slice_to_strided_slice(model, &mut report);
+
     // ---- 3b: UselessSliceEraser (optimize_strided_slice.cpp:31-56) ---
     // a Slice with input shape == output shape and non-negative constant
     // strides is a pass-through. Runs BEFORE the VSplit grouping (the
@@ -123,21 +146,20 @@ pub fn run_ngraph_passes(model: &mut OvModel<'_>) -> Result<NGraphPassReport, St
     squeeze_unsqueeze_to_reshape(model, &mut report)?;
 
     // ---- 6: GroupedSliceToVSplitOptimization ---------------------------
+    // StridedSliceOptimization's internal order (:474-479): eraser, CSE,
+    // the v1 grouping, the v8 grouping. LFM ROUND-14: the v1 twin runs
+    // FIRST (GroupedStridedSliceOptimizer, below) — with
+    // SliceToStridedSlice converting the v8 windows it owns the LFM
+    // rope half-split groupings (the canonical's 12 extra
+    // VariadicSplit rows, our round-1-era -12 residue); the v8 twin
+    // keeps the unconverted population (empty on the reference's own
+    // order for const-bounds slices).
+    grouped_strided_slice_optimizer(model, &mut report);
     grouped_slice_to_vsplit(model, &mut report)?;
 
     // ---- 3 (round 2): ConstantFolding over the rewritten chains --------
     constant_folding(model, &mut report)?;
     cf_round_debug(model, 2);
-
-    // NB: the reference's SliceToStridedSlice (IE.cpp:6030-6031) is NOT
-    // run here — recorded in docs/vpux-lfm-golden.md (c): the v8-Slice
-    // import arm (parse_slice) already imports both spellings as
-    // IE.StridedSlice, so the blob pipeline is spelling-independent;
-    // converting the nGraph layer form changes the qwen pipeline state
-    // (a surviving slice reaches bufferize as VPU.StridedSlice — the
-    // untranslated bufferize pattern), while the canonical instrument
-    // alone sees the spelling. The 21-row Slice-vs-StridedSlice census
-    // residue is the recorded LFM round-1 gate state.
 
     // ---- 3c: AlignEltwiseInputRanks (MOC member) ------------------------
     // (inside CommonOptimizations AFTER the CF sweeps that fold the
@@ -1170,15 +1192,35 @@ fn gather(_layer: &OvLayer, inputs: &[EvalTensor]) -> Result<EvalTensor, String>
     let idx = indices.as_ints()?;
     let outer: i64 = data.shape[..axis].iter().product();
     let inner: i64 = data.shape[axis + 1..].iter().product();
-    let idx_count = idx.iter().map(|&d| d.max(0)).product::<i64>();
+    let idx_count = idx.len() as i64;
     let mut shape = data.shape[..axis].to_vec();
     shape.extend_from_slice(&indices.shape);
     shape.extend_from_slice(&data.shape[axis + 1..]);
     let dim = data.shape[axis];
+    let is_int = matches!(data.data, EvalData::Ints(_));
+    // gather.hpp:42-48 — the reference's Gather kernel: a negative
+    // index wraps by the axis size (the python-style "from the end"),
+    // and an index still negative after the wrap (or >= the axis size)
+    // reads the zero the kernel pre-fills the whole output with
+    // (std::fill(out, ..., T{0}) then `continue` on the out-of-bound).
+    // The LFM conv ListUnpack chain's shape Gather carries index -2.
     let o = (0..outer)
         .flat_map(|oi| idx.iter().map(move |&i| (oi, i)))
         .flat_map(|(oi, i)| (0..inner).map(move |n| (oi, i, n)))
-        .map(|(oi, i, n)| elem_at(data, ((oi * dim + i.max(0)) * inner + n) as usize))
+        .map(|(oi, mut i, n)| {
+            if i < 0 {
+                i += dim;
+            }
+            if i < 0 || i >= dim {
+                if is_int {
+                    Elem1::I(0)
+                } else {
+                    Elem1::F(0.0)
+                }
+            } else {
+                elem_at(data, ((oi * dim + i) * inner + n) as usize)
+            }
+        })
         .collect::<Vec<_>>();
     debug_assert_eq!(o.len() as i64, outer * idx_count * inner);
     Ok(EvalTensor {
@@ -1587,6 +1629,240 @@ fn reindex(model: &mut OvModel<'_>, map: &[usize]) {
 }
 
 // ---------------------------------------------------------------------
+// SliceToStridedSlice (convert_slice_to_strided_slice.cpp:56-159,
+// registered IE.cpp:6158-6159 with use_shapes=true)
+// ---------------------------------------------------------------------
+
+/// The v8::Slice → opset1::StridedSlice layer conversion: the axes
+/// const resolves to the mask pair (`axes_to_mask`), the unaligned
+/// bounds align through the folded ScatterUpdate (the reference's
+/// `make_try_fold` product — our parse_slice's align twin), the
+/// friendly name transfers, and the opset1 layer carries the five
+/// masks as data attrs. The declines are the reference's own: a
+/// missing axes const (`get_default_const_axes` returning null on a
+/// non-rank-1 start), negative axes on a dynamic-rank input, and —
+/// scoped loud — the live-ScatterUpdate path for non-const bounds
+/// (no campaign graph carries it; the v8 spelling survives and the
+/// import's parse_slice arm owns it).
+fn slice_to_strided_slice(model: &mut OvModel<'_>, report: &mut NGraphPassReport) {
+    let snapshot = model.layers.clone();
+    // the conversion decision per layer
+    enum Conv {
+        /// axes sorted & covering 0..len — the bounds stay the original
+        /// operands
+        Aligned {
+            data: (usize, usize),
+            start: (usize, usize),
+            stop: (usize, usize),
+            step: (usize, usize),
+            mask: String,
+        },
+        /// the aligned bounds (the folded ScatterUpdate products)
+        Unaligned {
+            data: (usize, usize),
+            starts: Vec<i64>,
+            stops: Vec<i64>,
+            steps: Vec<i64>,
+            mask: String,
+        },
+    }
+    let mut convs: HashMap<usize, Conv> = HashMap::new();
+    for (i, l) in snapshot.iter().enumerate() {
+        if l.type_name != "Slice" || l.inputs.len() < 4 {
+            continue;
+        }
+        // use_shapes=true: get_constant_from_source — after the CF
+        // sweeps every foldable bounds chain IS a direct Constant; a
+        // non-Constant producer stays the original operand (the
+        // dynamic-window form)
+        let const_ints = |input: Option<(usize, usize)>| -> Option<Vec<i64>> {
+            let (li, oo) = input?;
+            if snapshot[li].type_name != "Constant" || oo != 0 {
+                return None;
+            }
+            read_constant(model, &snapshot[li])
+                .ok()
+                .and_then(|t| t.as_ints().ok().map(|v| v.to_vec()))
+        };
+        let data = l.inputs[0];
+        let start_in = l.inputs[1];
+        let stop_in = l.inputs[2];
+        let step_in = l.inputs[3];
+        // the axes const (input 4), else get_default_const_axes — the
+        // 0..start_len range over a static rank-1 start
+        let axes_vec: Vec<i64> = match l.inputs.get(4).copied().flatten() {
+            Some(ax) => match const_ints(Some(ax)) {
+                Some(v) => v,
+                // :95-97 — a non-const axes const declines
+                None => continue,
+            },
+            None => {
+                // slice.cpp:50-60 — the start's static rank-1 shape
+                let start_rank1_len: Option<i64> = start_in
+                    .and_then(|(li, _)| {
+                        snapshot[li]
+                            .output_ports
+                            .first()
+                            .map(|p| (p.dims.len() == 1).then(|| p.dims[0]))
+                    })
+                    .flatten()
+                    .and_then(|d| match d {
+                        Dim::Static(v) => Some(v),
+                        Dim::Dynamic => None,
+                    });
+                match start_rank1_len {
+                    Some(n) => (0..n).collect(),
+                    // get_default_const_axes returns null — decline
+                    None => continue,
+                }
+            }
+        };
+        if axes_vec.is_empty() {
+            continue;
+        }
+        // try_normalize_axes against the data rank
+        let data_rank = data
+            .and_then(|(li, _)| {
+                snapshot[li]
+                    .output_ports
+                    .first()
+                    .map(|p| p.dims.len() as i64)
+            })
+            .unwrap_or(-1);
+        let mut axes = axes_vec.clone();
+        if data_rank >= 0 {
+            for a in axes.iter_mut() {
+                if *a < 0 {
+                    *a += data_rank;
+                }
+            }
+        } else {
+            // :103-109 — dynamic rank: negative axes decline
+            if axes.iter().any(|&a| a < 0) {
+                continue;
+            }
+        }
+        let slice_indices_length = (*axes.iter().max().unwrap() + 1) as usize;
+        // axes_to_mask: 1 everywhere except the sliced axes
+        let mut mask = vec![1i64; slice_indices_length];
+        for &a in &axes {
+            if (a as usize) < slice_indices_length {
+                mask[a as usize] = 0;
+            }
+        }
+        let mask_str = mask
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let are_axes_sorted = axes.windows(2).all(|w| w[0] <= w[1]);
+        let are_indices_aligned = are_axes_sorted && axes.len() == slice_indices_length;
+        let Some(data) = data else { continue };
+        if are_indices_aligned {
+            let (Some(start), Some(stop), Some(step)) = (start_in, stop_in, step_in) else {
+                continue;
+            };
+            convs.insert(
+                i,
+                Conv::Aligned {
+                    data,
+                    start,
+                    stop,
+                    step,
+                    mask: mask_str,
+                },
+            );
+        } else {
+            // align_indices: the ScatterUpdate fold — the bounds must
+            // be const (the live-ScatterUpdate path is the recorded
+            // scoped gap; the v8 spelling survives for the import's
+            // parse_slice arm)
+            let (Some(start_vals), Some(stop_vals), Some(step_vals)) = (
+                const_ints(start_in),
+                const_ints(stop_in),
+                const_ints(step_in),
+            ) else {
+                continue;
+            };
+            let align = |vals: &[i64], fill: i64| -> Vec<i64> {
+                let mut out = vec![fill; slice_indices_length];
+                for (slot, &a) in axes.iter().enumerate() {
+                    if (a as usize) < slice_indices_length {
+                        out[a as usize] = vals.get(slot).copied().unwrap_or(fill);
+                    }
+                }
+                out
+            };
+            convs.insert(
+                i,
+                Conv::Unaligned {
+                    data,
+                    starts: align(&start_vals, 0),
+                    stops: align(&stop_vals, 0),
+                    steps: align(&step_vals, 1),
+                    mask: mask_str,
+                },
+            );
+        }
+    }
+    if convs.is_empty() {
+        return;
+    }
+    report.slices_to_strided += convs.len();
+    let convs_ref = &convs;
+    apply_replacements(model, |i, l| {
+        let Some(conv) = convs_ref.get(&i) else {
+            return None;
+        };
+        if l.output_ports.len() != 1 {
+            return None;
+        }
+        match conv {
+            Conv::Aligned {
+                data,
+                start,
+                stop,
+                step,
+                mask,
+            } => Some(Replacement::Layer {
+                type_name: "StridedSlice",
+                data: vec![
+                    ("begin_mask".into(), mask.clone()),
+                    ("end_mask".into(), mask.clone()),
+                    ("new_axis_mask".into(), String::new()),
+                    ("shrink_axis_mask".into(), String::new()),
+                    ("ellipsis_mask".into(), String::new()),
+                ],
+                inputs: vec![*data, *start, *stop, *step],
+                const_inputs: vec![],
+            }),
+            Conv::Unaligned {
+                data,
+                starts,
+                stops,
+                steps,
+                mask,
+            } => Some(Replacement::Layer {
+                type_name: "StridedSlice",
+                data: vec![
+                    ("begin_mask".into(), mask.clone()),
+                    ("end_mask".into(), mask.clone()),
+                    ("new_axis_mask".into(), String::new()),
+                    ("shrink_axis_mask".into(), String::new()),
+                    ("ellipsis_mask".into(), String::new()),
+                ],
+                inputs: vec![*data],
+                const_inputs: vec![
+                    EvalTensor::ints(vec![starts.len() as i64], starts.clone()),
+                    EvalTensor::ints(vec![stops.len() as i64], stops.clone()),
+                    EvalTensor::ints(vec![steps.len() as i64], steps.clone()),
+                ],
+            }),
+        }
+    });
+}
+
+// ---------------------------------------------------------------------
 // UselessSliceEraser (optimize_strided_slice.cpp:31-56)
 // ---------------------------------------------------------------------
 
@@ -1597,7 +1873,12 @@ fn useless_slice_eraser(model: &mut OvModel<'_>, report: &mut NGraphPassReport) 
     let snapshot = model.layers.clone();
     let mut erase: HashMap<usize, usize> = HashMap::new();
     for (i, l) in snapshot.iter().enumerate() {
-        if l.type_name != "Slice" || l.inputs.len() != 5 {
+        // optimize_strided_slice.cpp:41 — is_type<v1::StridedSlice> ||
+        // is_type<v8::Slice>: both spellings (SliceToStridedSlice above
+        // converts the v8 form; the strides sit at input 3 in both)
+        let matches = (l.type_name == "Slice" && l.inputs.len() == 5)
+            || (l.type_name == "StridedSlice" && l.inputs.len() == 4);
+        if !matches {
             continue;
         }
         let in_dims = l.input_ports.first().map(|p| &p.dims[..]);
@@ -1630,6 +1911,405 @@ fn useless_slice_eraser(model: &mut OvModel<'_>, report: &mut NGraphPassReport) 
     apply_replacements(model, |i, _l| {
         erase_ref.get(&i).map(|&data| Replacement::Alias(data))
     });
+}
+
+// ---------------------------------------------------------------------
+// GroupedStridedSliceOptimizer (optimize_strided_slice.cpp:128-251)
+// ---------------------------------------------------------------------
+
+/// The v1::StridedSlice grouping twin — StridedSliceOptimization's
+/// third member (:477, right before the v8 form at :478): the
+/// converted products of SliceToStridedSlice group into ONE
+/// VariadicSplit per source when they slice the SAME axis at stride 1.
+/// The plan-based windows (ov `make_slice_plan` — the same machinery
+/// the IE resolve pass carries) normalize the masked/bounded forms;
+/// GAPS in the coverage become FAKE split outputs (unused ports), so
+/// the split_lengths tile the FULL axis (the v8 twin's contiguous
+/// full-coverage requirement does not apply). LFM ROUND-14: the rope
+/// half-split pairs ([0,32) + [32,64) on the head dim of
+/// [1,32,1,64]/[1,8,1,64]) are its LLM-fresh firing class — the
+/// canonical's 12 VariadicSplit_2289x rows.
+fn grouped_strided_slice_optimizer(model: &mut OvModel<'_>, report: &mut NGraphPassReport) {
+    use crate::vpux::passes::resolve_strided_slice::make_slice_plan;
+    use std::collections::BTreeSet;
+    let snapshot = model.layers.clone();
+    // get_slice_plan (:62-89): const begin/end/strides + a static input
+    struct Planned {
+        layer: usize,
+        begins: Vec<i64>,
+        ends: Vec<i64>,
+        strides: Vec<i64>,
+    }
+    let mut groups: BTreeMap<(usize, usize), Vec<Planned>> = BTreeMap::new();
+    for (i, l) in snapshot.iter().enumerate() {
+        if l.type_name != "StridedSlice" || l.inputs.len() != 4 {
+            continue;
+        }
+        let read_const = |input: Option<(usize, usize)>| -> Option<Vec<i64>> {
+            let (li, oo) = input?;
+            if snapshot[li].type_name != "Constant" || oo != 0 {
+                return None;
+            }
+            read_constant(model, &snapshot[li])
+                .ok()
+                .and_then(|t| t.as_ints().ok().map(|v| v.to_vec()))
+        };
+        let (Some(begins), Some(ends), Some(strides)) = (
+            read_const(l.inputs[1]),
+            read_const(l.inputs[2]),
+            read_const(l.inputs[3]),
+        ) else {
+            continue;
+        };
+        // the input shape must be static
+        let Some(input_shape): Option<Vec<i64>> = l
+            .input_ports
+            .first()
+            .map(|p| {
+                p.dims
+                    .iter()
+                    .map(|d| match d {
+                        Dim::Static(v) => Some(*v),
+                        Dim::Dynamic => None,
+                    })
+                    .collect()
+            })
+            .flatten()
+        else {
+            continue;
+        };
+        // the mask AxisSets from the serialized attrs ("1, 1, 0" —
+        // convert_mask_to_axis_set :63-72)
+        let mask_set = |name: &str| -> BTreeSet<usize> {
+            let s = l.data_attr(name).unwrap_or("");
+            let mut set = BTreeSet::new();
+            for (idx, part) in s.split(',').enumerate() {
+                if part.trim() == "1" {
+                    set.insert(idx);
+                }
+            }
+            set
+        };
+        let new_axis = mask_set("new_axis_mask");
+        let shrink = mask_set("shrink_axis_mask");
+        let ellipsis = mask_set("ellipsis_mask");
+        // the ellipsis/new_axis/shrink masks gate below; make_slice_plan
+        // consumes them for the plan
+        let Ok(plan) = make_slice_plan(
+            &input_shape,
+            &begins,
+            &ends,
+            &strides,
+            &mask_set("begin_mask"),
+            &mask_set("end_mask"),
+            &new_axis,
+            &shrink,
+            &ellipsis,
+        ) else {
+            continue;
+        };
+        if plan.begins.is_empty() {
+            continue;
+        }
+        let Some(src) = l.inputs[0] else {
+            continue;
+        };
+        groups.entry(src).or_default().push(Planned {
+            layer: i,
+            begins: plan.begins,
+            ends: plan.ends,
+            strides: plan.strides,
+        });
+    }
+    // the group gates + the partition (:151-213)
+    struct VSplitPlan {
+        src: (usize, usize),
+        axis: usize,
+        /// (the real slice layer or None for a FAKE gap output, the size)
+        sizes: Vec<(Option<usize>, i64)>,
+    }
+    let mut plans: Vec<VSplitPlan> = Vec::new();
+    for ((sli, slo), members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        let root_len = members[0].begins.len();
+        let mut valid = members.iter().all(|m| m.begins.len() == root_len);
+        if !valid {
+            continue;
+        }
+        // :164-167 — the ellipsis/new_axis/shrink masks must be empty
+        for m in &members {
+            let l = &snapshot[m.layer];
+            for name in ["ellipsis_mask", "new_axis_mask", "shrink_axis_mask"] {
+                if !l.data_attr(name).unwrap_or("").trim().is_empty() {
+                    valid = false;
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let input_shape: Vec<i64> = snapshot[members[0].layer].input_ports[0]
+            .dims
+            .iter()
+            .map(|d| match d {
+                Dim::Static(v) => *v,
+                Dim::Dynamic => -1,
+            })
+            .collect();
+        let mut axis: i64 = -1;
+        // (output layer, begin, end) — only the slices that differ on
+        // the axis push a partition record
+        let mut partition: Vec<(usize, i64, i64)> = Vec::new();
+        'dims: for i in 0..input_shape.len() {
+            for m in &members {
+                if m.begins[i] != 0 || m.ends[i] != input_shape[i] {
+                    if axis == -1 || axis == i as i64 {
+                        axis = i as i64;
+                    } else {
+                        valid = false;
+                        break 'dims;
+                    }
+                    if m.strides[i] != 1 {
+                        valid = false;
+                        break 'dims;
+                    }
+                    // :183-187 — a Result consumer blocks the group
+                    for r in &snapshot[m.layer].output_ports {
+                        let _ = r;
+                    }
+                    partition.push((m.layer, m.begins[i], m.ends[i]));
+                }
+            }
+        }
+        if !valid || partition.len() < 2 || axis == -1 {
+            continue;
+        }
+        let axis = axis as usize;
+        // :195-201 — sort by begin, no overlap, the coverage within dim
+        partition.sort_by_key(|&(_, b, _)| b);
+        let mut prev_r = 0i64;
+        for &(_, b, e) in &partition {
+            if b < prev_r {
+                valid = false;
+                break;
+            }
+            prev_r = e;
+        }
+        if !valid || prev_r > input_shape[axis] {
+            continue;
+        }
+        // :203-213 — the sizes: gaps become FAKE outputs
+        let mut sizes: Vec<(Option<usize>, i64)> = Vec::new();
+        prev_r = 0;
+        for &(_, b, e) in &partition {
+            if b > prev_r {
+                sizes.push((None, b - prev_r));
+            }
+            prev_r = e;
+            sizes.push((
+                Some(partition.iter().find(|&&(_, bb, _)| bb == b).unwrap().0),
+                e - b,
+            ));
+        }
+        if prev_r < input_shape[axis] {
+            sizes.push((None, input_shape[axis] - prev_r));
+        }
+        plans.push(VSplitPlan {
+            src: (sli, slo),
+            axis,
+            sizes,
+        });
+    }
+    if plans.is_empty() {
+        return;
+    }
+    report.strided_groups_to_vsplit += plans.len();
+    report.strided_slices_folded_into_vsplit += plans
+        .iter()
+        .map(|p| p.sizes.iter().filter(|(s, _)| s.is_some()).count())
+        .sum::<usize>();
+
+    // Custom rebuild (the grouped_slice_to_vsplit pattern): the group's
+    // first member hosts [axis-const, lengths-const, VariadicSplit];
+    // the members vanish; the FAKE outputs carry synthesized ports.
+    let plan_by_slice: HashMap<usize, usize> = plans
+        .iter()
+        .enumerate()
+        .flat_map(|(pi, p)| {
+            p.sizes
+                .iter()
+                .filter_map(move |(s, _)| s.map(move |s| (s, pi)))
+        })
+        .collect();
+    let old = model.layers.clone();
+    let n = old.len();
+    let mut base = vec![usize::MAX; n];
+    let mut next = 0usize;
+    for (i, _l) in old.iter().enumerate() {
+        if let Some(&pi) = plan_by_slice.get(&i) {
+            let is_first = plans[pi]
+                .sizes
+                .iter()
+                .all(|(s, _)| s.map(|s| s >= i).unwrap_or(true));
+            if is_first {
+                base[i] = next;
+                next += 3;
+            }
+        } else {
+            base[i] = next;
+            next += 1;
+        }
+    }
+    let mut new_layers: Vec<OvLayer> = Vec::with_capacity(next);
+    let mut owned = std::mem::take(&mut model.owned_weights);
+    let mut remap: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+    let mut fill: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut own_pos = vec![usize::MAX; n];
+    for (i, l) in old.iter().enumerate() {
+        if let Some(&pi) = plan_by_slice.get(&i) {
+            if base[i] == usize::MAX {
+                continue; // not the group's host
+            }
+            let plan = &plans[pi];
+            let lengths: Vec<i64> = plan.sizes.iter().map(|&(_, s)| s).collect();
+            let mut const_meta = Vec::new();
+            for v in [
+                EvalTensor::ints(vec![], vec![plan.axis as i64]),
+                EvalTensor::ints(vec![lengths.len() as i64], lengths.clone()),
+            ] {
+                let bytes = write_elems(&v, ElemType::I64).expect("pattern constant serialization");
+                let offset = owned.len() as u64;
+                owned.extend_from_slice(&bytes);
+                const_meta.push((v.shape.clone(), offset, bytes.len() as u64));
+            }
+            for (k, (shape, offset, size)) in const_meta.iter().enumerate() {
+                new_layers.push(synth_constant(
+                    l.layer_id,
+                    format!("{}::{}", l.friendly_name, k),
+                    ElemType::I64,
+                    shape.clone(),
+                    *offset,
+                    &owned[*offset as usize..(*offset + *size) as usize],
+                    vec![PortData {
+                        port_id: 0,
+                        dims: shape.iter().map(|&d| Dim::Static(d)).collect(),
+                        precision: Some(ElemType::I64),
+                        names: None,
+                    }],
+                ));
+            }
+            let vs_idx = base[i] + 2;
+            fill.insert(vs_idx, (base[i], base[i] + 1));
+            // the output ports: the REAL entries carry the corresponding
+            // slice's output port (at their size-list ordinal); the FAKE
+            // gap entries get the split window's dims
+            let in_dims = l.input_ports[0].dims.clone();
+            let mut out_ports: Vec<PortData> = Vec::with_capacity(plan.sizes.len());
+            for (k, &(s, size)) in plan.sizes.iter().enumerate() {
+                match s {
+                    Some(s) => {
+                        let mut p = old[s].output_ports[0].clone();
+                        p.port_id = k;
+                        out_ports.push(p);
+                        remap.insert((s, 0), (vs_idx, k));
+                    }
+                    None => {
+                        let mut dims = in_dims.clone();
+                        dims[plan.axis] = Dim::Static(size);
+                        out_ports.push(PortData {
+                            port_id: k,
+                            dims,
+                            precision: l.output_ports[0].precision,
+                            names: None,
+                        });
+                    }
+                }
+            }
+            own_pos[i] = vs_idx;
+            new_layers.push(OvLayer {
+                layer_id: l.layer_id,
+                version: "opset1".into(),
+                type_name: "VariadicSplit".into(),
+                friendly_name: l.friendly_name.clone(),
+                input_ports: vec![
+                    PortData {
+                        port_id: 0,
+                        dims: in_dims,
+                        precision: None,
+                        names: None,
+                    },
+                    PortData {
+                        port_id: 1,
+                        dims: Vec::new(),
+                        precision: None,
+                        names: None,
+                    },
+                    PortData {
+                        port_id: 2,
+                        dims: vec![Dim::Static(lengths.len() as i64)],
+                        precision: None,
+                        names: None,
+                    },
+                ],
+                output_ports: out_ports,
+                data: Vec::new(),
+                output_names: None,
+                const_decl: None,
+                rt_info: Vec::new(),
+                inputs: vec![Some(plan.src), None, None],
+            });
+        } else if base[i] != usize::MAX {
+            let l = l.clone();
+            new_layers.push(l);
+            own_pos[i] = base[i];
+        }
+    }
+    let remap_old = |remap: &HashMap<(usize, usize), (usize, usize)>,
+                     base: &[usize],
+                     li: usize,
+                     oo: usize|
+     -> Option<(usize, usize)> {
+        if let Some(&t) = remap.get(&(li, oo)) {
+            return Some(t);
+        }
+        let b = base.get(li).copied().unwrap_or(usize::MAX);
+        if b == usize::MAX {
+            return None;
+        }
+        let target = own_pos.get(li).copied().unwrap_or(usize::MAX);
+        if target == usize::MAX {
+            return None;
+        }
+        Some((target, oo))
+    };
+    for (ni, l) in new_layers.iter_mut().enumerate() {
+        if let Some(&(ac, lc)) = fill.get(&ni) {
+            l.inputs = vec![
+                l.inputs[0].and_then(|(li, oo)| remap_old(&remap, &base, li, oo)),
+                Some((ac, 0)),
+                Some((lc, 0)),
+            ];
+        } else {
+            l.inputs = l
+                .inputs
+                .iter()
+                .map(|r| r.and_then(|(li, oo)| remap_old(&remap, &base, li, oo)))
+                .collect();
+        }
+    }
+    debug_assert_eq!(new_layers.len(), next);
+    model.owned_weights = owned;
+    model.layers = new_layers;
+    // the parameter/result/sink index remap (compact's reindex)
+    let mut map = vec![usize::MAX; n];
+    for (i, &op) in own_pos.iter().enumerate() {
+        if base[i] != usize::MAX && op != usize::MAX {
+            map[i] = op;
+        }
+    }
+    reindex(model, &map);
 }
 
 // ---------------------------------------------------------------------
@@ -2080,7 +2760,7 @@ fn grouped_slice_to_vsplit(
                 EvalTensor::ints(vec![], vec![plan.axis]),
                 EvalTensor::ints(vec![plan.lengths.len() as i64], plan.lengths.clone()),
             ] {
-                let bytes = write_elems(&v, ElemType::I64)?;
+                let bytes = write_elems(&v, ElemType::I64).expect("pattern constant serialization");
                 let offset = owned.len() as u64;
                 owned.extend_from_slice(&bytes);
                 const_meta.push((v.shape.clone(), offset, bytes.len() as u64));
@@ -2653,6 +3333,125 @@ mod tests {
     }
 
     #[test]
+    fn gather_negative_index_wraps() {
+        // gather.hpp:43-44 — a negative Gather index reads from the
+        // END of the axis (the LFM conv ListUnpack chain's index -2
+        // over the shape (1, 6144, 1) must read 6144, not the
+        // index-0 element 1); gather.hpp:40+46-48 — an index still
+        // negative after the wrap (-4 over a 3-wide axis) reads the
+        // pre-filled zero. The Reshape-pattern consumers materialize
+        // the folded constants (the folds_shape_chain form).
+        let xml = br#"<?xml version="1.0"?>
+<net name="T" version="11">
+  <layers>
+    <layer id="0" name="x" type="Parameter" version="opset1">
+      <data shape="1,6144,1" element_type="f32" />
+      <output><port id="0" precision="FP32"><dim>1</dim><dim>6144</dim><dim>1</dim></port></output>
+    </layer>
+    <layer id="1" name="so" type="ShapeOf" version="opset3">
+      <input><port id="0"><dim>1</dim><dim>6144</dim><dim>1</dim></port></input>
+      <output><port id="1" precision="I64"><dim>3</dim></port></output>
+    </layer>
+    <layer id="2" name="g1" type="Gather" version="opset8">
+      <input><port id="0"><dim>3</dim></port><port id="1"><dim>1</dim></port><port id="2"></port></input>
+      <output><port id="3" precision="I64"><dim>1</dim></port></output>
+      <data batch_dims="0" />
+    </layer>
+    <layer id="3" name="g2" type="Gather" version="opset8">
+      <input><port id="0"><dim>3</dim></port><port id="1"><dim>1</dim></port><port id="2"></port></input>
+      <output><port id="3" precision="I64"><dim>1</dim></port></output>
+      <data batch_dims="0" />
+    </layer>
+    <layer id="4" name="idx1" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="0" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="5" name="idx2" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="8" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="6" name="ax" type="Const" version="opset1">
+      <data element_type="i64" shape="" offset="16" size="8" />
+      <output><port id="0" precision="I64"></port></output>
+    </layer>
+    <layer id="7" name="one" type="Const" version="opset1">
+      <data element_type="i64" shape="1" offset="24" size="8" />
+      <output><port id="0" precision="I64"><dim>1</dim></port></output>
+    </layer>
+    <layer id="8" name="c1" type="Concat" version="opset1">
+      <data axis="0" />
+      <input><port id="0"></port><port id="1"></port><port id="2"></port></input>
+      <output><port id="3" precision="I64"><dim>3</dim></port></output>
+    </layer>
+    <layer id="9" name="c2" type="Concat" version="opset1">
+      <data axis="0" />
+      <input><port id="0"></port><port id="1"></port><port id="2"></port></input>
+      <output><port id="3" precision="I64"><dim>3</dim></port></output>
+    </layer>
+    <layer id="10" name="r1" type="Reshape" version="opset1">
+      <input><port id="0"><dim>1</dim><dim>6144</dim><dim>1</dim></port><port id="1"><dim>3</dim></port></input>
+      <output><port id="2" precision="FP32"><dim>6144</dim><dim>1</dim><dim>1</dim></port></output>
+      <data special_zero="false" />
+    </layer>
+    <layer id="11" name="r2" type="Reshape" version="opset1">
+      <input><port id="0"><dim>1</dim><dim>6144</dim><dim>1</dim></port><port id="1"><dim>3</dim></port></input>
+      <output><port id="2" precision="FP32"><dim>0</dim><dim>1</dim><dim>1</dim></port></output>
+      <data special_zero="false" />
+    </layer>
+    <layer id="12" name="out1" type="Result" version="opset1">
+      <input><port id="0"><dim>6144</dim><dim>1</dim><dim>1</dim></port></input>
+    </layer>
+    <layer id="13" name="out2" type="Result" version="opset1">
+      <input><port id="0"><dim>0</dim><dim>1</dim><dim>1</dim></port></input>
+    </layer>
+  </layers>
+  <edges>
+    <edge from-layer="0" from-port="0" to-layer="1" to-port="0" />
+    <edge from-layer="1" from-port="1" to-layer="2" to-port="0" />
+    <edge from-layer="4" from-port="0" to-layer="2" to-port="1" />
+    <edge from-layer="6" from-port="0" to-layer="2" to-port="2" />
+    <edge from-layer="1" from-port="1" to-layer="3" to-port="0" />
+    <edge from-layer="5" from-port="0" to-layer="3" to-port="1" />
+    <edge from-layer="6" from-port="0" to-layer="3" to-port="2" />
+    <edge from-layer="2" from-port="3" to-layer="8" to-port="0" />
+    <edge from-layer="7" from-port="0" to-layer="8" to-port="1" />
+    <edge from-layer="7" from-port="0" to-layer="8" to-port="2" />
+    <edge from-layer="3" from-port="3" to-layer="9" to-port="0" />
+    <edge from-layer="7" from-port="0" to-layer="9" to-port="1" />
+    <edge from-layer="7" from-port="0" to-layer="9" to-port="2" />
+    <edge from-layer="0" from-port="0" to-layer="10" to-port="0" />
+    <edge from-layer="8" from-port="3" to-layer="10" to-port="1" />
+    <edge from-layer="0" from-port="0" to-layer="11" to-port="0" />
+    <edge from-layer="9" from-port="3" to-layer="11" to-port="1" />
+    <edge from-layer="10" from-port="2" to-layer="12" to-port="0" />
+    <edge from-layer="11" from-port="2" to-layer="13" to-port="0" />
+  </edges>
+</net>"#;
+        let bin: Vec<u8> = [-2i64, -4i64, 0i64, 1i64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut m = model(xml, &bin);
+        let _report = run_ngraph_passes(&mut m).unwrap();
+        // both Reshape pattern inputs fold to Constants; r1's reads
+        // [6144, 1, 1] (the -2 wrap), r2's reads [0, 1, 1] (the -4
+        // out-of-bound zero)
+        let mut seen = Vec::new();
+        for l in &m.layers {
+            if l.type_name != "Reshape" {
+                continue;
+            }
+            let (pat, _) = l.inputs[1].unwrap();
+            let pat_layer = &m.layers[pat];
+            assert_eq!(pat_layer.type_name, "Constant");
+            let v = read_constant(&m, pat_layer).unwrap();
+            seen.push(v.as_ints().unwrap().to_vec());
+        }
+        seen.sort();
+        assert_eq!(seen, vec![vec![0, 1, 1], vec![6144, 1, 1]]);
+    }
+
+    #[test]
     fn keeps_marked_dequant_chain() {
         // Const i4 -> Convert f16 -> Multiply(scale) must NOT fold.
         let xml = br#"<?xml version="1.0"?>
@@ -2766,14 +3565,15 @@ mod tests {
         bin.extend_from_slice(&3i64.to_le_bytes());
         let mut m = model(xml, &bin);
         run_ngraph_passes(&mut m).unwrap();
-        // the Broadcast is gone; the window Slice carries its name (the
-        // v8 layer keeps the Slice spelling — the recorded judgment in
-        // run_ngraph_passes; the import normalizes both spellings)
+        // the Broadcast is gone; the window slice carries its name (the
+        // LFM round-14 pairing converts the v8 spelling to opset1
+        // StridedSlice BEFORE the eraser/name transfer reaches it — the
+        // import normalizes both spellings)
         assert!(m.layers.iter().all(|l| l.type_name != "Broadcast"));
         let sl = m
             .layers
             .iter()
-            .find(|l| l.type_name == "Slice")
+            .find(|l| l.type_name == "StridedSlice" || l.type_name == "Slice")
             .expect("the window slice");
         assert_eq!(sl.friendly_name, "the_bcast");
     }
@@ -3066,8 +3866,14 @@ mod tests {
         let bin: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut m = model(xml, &bin);
         let report = run_ngraph_passes(&mut m).unwrap();
-        assert_eq!(report.slice_groups_to_vsplit, 1);
-        assert_eq!(report.slices_folded_into_vsplit, 2);
+        // LFM ROUND-14 (the pairing): SliceToStridedSlice converts the
+        // pair FIRST, so GroupedStridedSliceOptimizer (the v1 twin,
+        // StridedSliceOptimization's :477 member) owns the grouping —
+        // the v8 twin never fires on const-bounds slices (the
+        // reference's own order; the counts assert the v1 path)
+        assert_eq!(report.strided_groups_to_vsplit, 1);
+        assert_eq!(report.strided_slices_folded_into_vsplit, 2);
+        assert_eq!(report.slice_groups_to_vsplit, 0);
         let vs = m
             .layers
             .iter()

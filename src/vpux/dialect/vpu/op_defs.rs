@@ -227,6 +227,11 @@ pub fn vpu_op_defs() -> Vec<VpuOpDef> {
             &[]),
         vpux_op_def!("VPU", "Split", "VPU/ops/data_movement.td:1049 def VPU_SplitOp", "dialect/VPU/IR/ops/split.cpp", "Split VPU layer",
             &["ViewLikeOpInterface"]),
+        // LFM ROUND-14 (the StridedSlice pairing, piece 3): the def was
+        // already registered — RewriteStridedSlice
+        // (convert_layers_to_VPU.td:1493-1507) now feeds it; the bufferize
+        // pattern (bufferize_vpu_ops_interface.cpp:192-212, piece 4)
+        // owns the product
         vpux_op_def!("VPU", "StridedSlice", "VPU/ops/data_movement.td:1076 def VPU_StridedSliceOp", "dialect/VPU/IR/ops/strided_slice.cpp", "StridedSlice VPU layer",
             &["AttrSizedOperandSegments", "BoundsRepresentationInterface", "TilingBuilderOpInterface"]),
         vpux_op_def!("VPU", "Tile", "VPU/ops/data_movement.td:1116 def VPU_TileOp", "dialect/VPU/IR/ops/tile.cpp", "Tile VPU layer",
@@ -535,6 +540,8 @@ mod tests {
     #[test]
     fn vpu_op_count_matches_census_supply() {
         // the committed supply census: 242 VPU op defs in ops/*.td
+        // (VPU_StridedSliceOp was already among them — the LFM round-14
+        // pairing's RewriteStridedSlice feeds the pre-existing def)
         assert_eq!(all().len(), 242);
     }
 

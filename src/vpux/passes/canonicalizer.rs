@@ -327,6 +327,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         Multiply,
         ConvertLike,
         Slice,
+        StridedSlice,
         ShapeCast,
         VpuShapeCast,
         QuantizeCast,
@@ -352,6 +353,12 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("IE", "Multiply") => FoldKind::Multiply,
             ("IE", "ConvertLike") => FoldKind::ConvertLike,
             ("IE", "Slice") => FoldKind::Slice,
+            // strided_slice.cpp:131-144 — StridedSliceOp::fold: the
+            // identity window (in type == out type) with no negative
+            // stride folds to the input; the strides ATTR must be
+            // present (the operand form declines — ConvertConstToAttr
+            // stamps it first)
+            ("IE", "StridedSlice") => FoldKind::StridedSlice,
             // VPU::SliceOp::fold (VPU/IR/ops/slice.cpp:149-161) — the
             // same two arms as the IE twin (identity + the
             // #const.SubView const half). MILE-24: the tiling band's
@@ -657,6 +664,27 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             // reorder rides the stamp)
             if let Some(folded) = fold_const_slice(ctx, op) {
                 ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // strided_slice.cpp:131-144 — StridedSliceOp::fold: the strides
+        // attr must exist and carry no negative stride (a reverse is not
+        // foldable); an in-type == out-type window folds to the input.
+        FoldKind::StridedSlice => {
+            let Some(strides) = ctx
+                .get_attr(op, "strides")
+                .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+            else {
+                return Ok(false);
+            };
+            if strides.iter().any(|&s| s < 0) {
+                return Ok(false);
+            }
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
                 ctx.erase_op(op);
                 return Ok(true);
             }
@@ -5058,8 +5086,391 @@ impl RewritePattern for PadConvertConstToAttr {
 // before/after; PropagateMemPermuteBeforeOp fires on the 2 qk chains).
 // ---------------------------------------------------------------------------
 
-/// permute_infer.hpp:19-61 `fusePermutations<PermOpPrev, MemPermuteOp>`
-/// — the outer MemPermute whose input is another permute op (a
+// ---------------------------------------------------------------------------
+// IE::StridedSliceOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/strided_slice.cpp:328-336) —
+// ConvertNegStrideStridedSlice2Reverse, ConvertConstToAttr,
+// ComposeStridedSlice (the reference's registration order) +
+// StridedSliceOp::fold (:131-144, the identity window — the FoldKind
+// arm below).
+//
+// LFM ROUND-14 (the 0-dim window-bounds root, the state-window half —
+// THE STRIDEDSLICE PAIRING, piece 2): the importer creates the
+// StridedSlice with begins/ends/strides as OPERANDS (parse_slice /
+// parse_strided_slice — IE.cpp:3103-3123); THIS canonicalizer arm
+// folds the const bounds into the begins/ends/strides attrs. THE
+// LOAD-BEARING consequence, dump-pinned (r14-cp32-bracket.ir — the
+// reference's own ConvertPrecisionToI32 boundary): the attr-form op
+// has NO i64 bound operands, so it is LEGAL at ConvertPrecisionToI32
+// (member 89) and resolves at the earlier ResolveStridedSlice sites
+// with its INT64_MAX end intact — the reference enters member 89
+// with the state window already `IE.Slice [0,0,1] [1,2048,3]`. OUR
+// walk kept the operand form (this pattern was the recorded gap), so
+// ConvertPrecisionToI32's type-conversion materialization truncated
+// the INT64_MAX end const to the i32 -1 (the low half), the [151]
+// resolve computed the window [2,3) → [1,2048,2] instead of
+// [1,2048,3], and the MaxPool over it fed the DHW-73
+// empty-input-window stop.
+//
+// THE PAIRING (docs/vpux-lfm-golden.md (c), the round-1 judgment):
+// this pattern surfaces attr-form StridedSlices the resolve sites
+// decline (the dynamic windows); those cross ConvertLayers2VPU as
+// VPU.StridedSlice (RewriteStridedSlice — piece 3) and bufferize
+// through the SubView+Copy pattern (bufferize_vpu_ops_interface.cpp:
+// 192-212 — piece 4). The four pieces land as one unit; the qwen
+// wall arbitrates byte-neutrality.
+// ---------------------------------------------------------------------------
+
+/// strided_slice.cpp:31-40 `extractValues` — the const operand wins,
+/// the attr is the fallback (a non-const operand with no attr extracts
+/// EMPTY and the operand stays).
+fn strided_slice_extract(
+    ctx: &IrContext,
+    op: OpId,
+    operand: ValueId,
+    key: &str,
+) -> Option<Vec<i64>> {
+    if let Some(def) = ctx.defining_op(operand) {
+        if ctx.op(def).name == OpName::new("const", "Declare") {
+            // constInputToData — cast_vector<int64_t> over the window
+            // (the round-1 widening arm's decode set)
+            if let Some((bytes, elem)) = const_value_window(ctx, def) {
+                let width = (elem.bit_width() / 8).max(1) as usize;
+                if !bytes.is_empty() && bytes.len() % width == 0 {
+                    let vals: Option<Vec<i64>> = match elem {
+                        crate::vpux::ir::types::ElemType::I64 => Some(
+                            bytes
+                                .chunks_exact(8)
+                                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I32 => Some(
+                            bytes
+                                .chunks_exact(4)
+                                .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I16 => Some(
+                            bytes
+                                .chunks_exact(2)
+                                .map(|c| i16::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I8 => {
+                            Some(bytes.iter().map(|&b| b as i8 as i64).collect())
+                        }
+                        crate::vpux::ir::types::ElemType::U8 => {
+                            Some(bytes.iter().map(|&b| b as i64).collect())
+                        }
+                        crate::vpux::ir::types::ElemType::U16 => Some(
+                            bytes
+                                .chunks_exact(2)
+                                .map(|c| u16::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::U32 => Some(
+                            bytes
+                                .chunks_exact(4)
+                                .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::U64 => Some(
+                            bytes
+                                .chunks_exact(8)
+                                .map(|c| u64::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I1 => {
+                            Some(bytes.iter().map(|&b| (b != 0) as i64).collect())
+                        }
+                        _ => None,
+                    };
+                    if vals.is_some() {
+                        return vals;
+                    }
+                }
+            }
+        }
+    }
+    // the fallback: the attr
+    ctx.get_attr(op, key)
+        .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+}
+
+/// strided_slice.cpp:218-250 `ConvertConstToAttr` — the const
+/// begins/ends/strides OPERANDS fold into the begins/ends/strides
+/// attrs; an operand whose extraction is EMPTY (non-const, no attr)
+/// stays an operand.
+struct StridedSliceConvertConstToAttr;
+
+impl RewritePattern for StridedSliceConvertConstToAttr {
+    fn name(&self) -> &'static str {
+        "StridedSliceConvertConstToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/strided_slice.cpp:218-250 (registered :328-336)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::STRIDED_SLICE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "StridedSlice") {
+            return Ok(false);
+        }
+        // :220-222 — all three bound operands must be present
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() < 4 {
+            return Ok(false);
+        }
+        // extractData (:43-48): operand-first, attr fallback
+        let begins = strided_slice_extract(rw.ctx, op, operands[1], "begins");
+        let ends = strided_slice_extract(rw.ctx, op, operands[2], "ends");
+        let strides = strided_slice_extract(rw.ctx, op, operands[3], "strides");
+        // :233-235 — an empty extraction keeps the operand (nullptr
+        // attr), a non-empty one drops it
+        if begins.is_none() && ends.is_none() && strides.is_none() {
+            return Ok(false);
+        }
+        // :237-250 — replaceOpWithNewOp: the input + the surviving
+        // operands, the stamped attrs, the masks carried verbatim
+        let mut new_operands = vec![operands[0]];
+        let mut take = |extracted: &Option<Vec<i64>>, operand: ValueId| match extracted {
+            Some(v) => Some(v.clone()),
+            None => {
+                new_operands.push(operand);
+                None
+            }
+        };
+        let begins_attr = take(&begins, operands[1]);
+        let ends_attr = take(&ends, operands[2]);
+        let strides_attr = take(&strides, operands[3]);
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_op = rw.create_before(op, ie::STRIDED_SLICE(), new_operands, vec![out_ty]);
+        rw.ctx.op_mut(new_op).loc = rw.ctx.op(op).loc.clone();
+        for (k, v) in [
+            ("begins", begins_attr),
+            ("ends", ends_attr),
+            ("strides", strides_attr),
+        ] {
+            if let Some(v) = v {
+                rw.ctx.set_attr(new_op, k, Attribute::IntArray(v));
+            }
+        }
+        for key in [
+            "begin_mask",
+            "end_mask",
+            "new_axis_mask",
+            "shrink_axis_mask",
+            "ellipsis_mask",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_op, key, a);
+            }
+        }
+        let out = rw.ctx.op(new_op).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+/// strided_slice.cpp:159-212 `ComposeStridedSlice` — the
+/// StridedSlice-of-StridedSlice fusion over two SIMPLIFIED
+/// (all-zero-mask, positive-bounds) slices: begin = first.begin +
+/// next.begin * first.stride, end = first.begin + next.end *
+/// first.stride, stride = the product; the >2-strides>1 decline rides.
+struct StridedSliceComposeStridedSlice;
+
+impl RewritePattern for StridedSliceComposeStridedSlice {
+    fn name(&self) -> &'static str {
+        "StridedSliceComposeStridedSlice"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/strided_slice.cpp:159-212 (registered :328-336)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::STRIDED_SLICE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "StridedSlice") {
+            return Ok(false);
+        }
+        // isSimplified (:107-124) — the attr form with all-zero masks
+        // and positive bounds (both slices)
+        let simplified = |op: OpId| -> bool {
+            let masks_all_zero = |key: &str| -> bool {
+                rw.ctx
+                    .get_attr(op, key)
+                    .and_then(|a| a.as_int_array())
+                    .map(|v| v.iter().all(|&x| x == 0))
+                    .unwrap_or(true)
+            };
+            let attr_all_positive = |key: &str| -> bool {
+                rw.ctx
+                    .get_attr(op, key)
+                    .and_then(|a| a.as_int_array())
+                    .map(|v| v.iter().all(|&x| x >= 0))
+                    .unwrap_or(false)
+            };
+            masks_all_zero("new_axis_mask")
+                && masks_all_zero("shrink_axis_mask")
+                && masks_all_zero("ellipsis_mask")
+                && masks_all_zero("begin_mask")
+                && masks_all_zero("end_mask")
+                && attr_all_positive("begins")
+                && attr_all_positive("ends")
+        };
+        if !simplified(op) {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prod) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prod).name != OpName::new("IE", "StridedSlice") || !simplified(prod) {
+            return Ok(false);
+        }
+        let arr = |o: OpId, key: &str| -> Option<Vec<i64>> {
+            rw.ctx
+                .get_attr(o, key)
+                .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+        };
+        let (Some(first_begin), Some(_first_end), Some(first_stride)) =
+            (arr(prod, "begins"), arr(prod, "ends"), arr(prod, "strides"))
+        else {
+            return Ok(false);
+        };
+        let (Some(next_begin), Some(next_end), Some(next_stride)) =
+            (arr(op, "begins"), arr(op, "ends"), arr(op, "strides"))
+        else {
+            return Ok(false);
+        };
+        if first_begin.len() != next_begin.len() {
+            return Ok(false);
+        }
+        let mut result_begin = next_begin.clone();
+        let mut result_end = next_end.clone();
+        let mut result_stride = next_stride.clone();
+        for i in 0..first_begin.len() {
+            result_begin[i] = first_begin[i] + next_begin[i] * first_stride[i];
+            result_end[i] = first_begin[i] + next_end[i] * first_stride[i];
+            result_stride[i] = first_stride[i] * next_stride[i];
+        }
+        // :197-201 — strides > 1 on more than 2 axes decline
+        if result_stride.iter().filter(|&&s| s > 1).count() > 2 {
+            return Ok(false);
+        }
+        // :204-212 — the fused op over the PRODUCER's input, the
+        // composed bounds as attrs; the outer op's bound operands and
+        // masks carried verbatim (the substrate's model: the composed
+        // attrs + the masks; the bound operands drop with the attrs
+        // stamped)
+        let prod_input = rw.ctx.op(prod).operands[0];
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_op = rw.create_before(op, ie::STRIDED_SLICE(), vec![prod_input], vec![out_ty]);
+        let loc = ie::take_op_loc(rw.ctx, op, "composed");
+        rw.ctx.op_mut(new_op).loc = Some(loc);
+        for (k, v) in [
+            ("begins", result_begin),
+            ("ends", result_end),
+            ("strides", result_stride),
+        ] {
+            rw.ctx.set_attr(new_op, k, Attribute::IntArray(v));
+        }
+        for key in [
+            "begin_mask",
+            "end_mask",
+            "new_axis_mask",
+            "shrink_axis_mask",
+            "ellipsis_mask",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_op, key, a);
+            }
+        }
+        let out = rw.ctx.op(new_op).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+/// strided_slice.cpp:263-310 `ConvertNegStrideStridedSlice2Reverse` —
+/// a single negative stride (the others positive) with |end| >= dim
+/// and begin == -1 becomes an IE.ReverseSequence. The campaign graphs
+/// carry no negative-stride slices; the gates translate 1:1 so a
+/// future graph fails loudly at the un-translated ReverseSequence
+/// creation rather than silently diverging.
+struct StridedSliceConvertNegStride2Reverse;
+
+impl RewritePattern for StridedSliceConvertNegStride2Reverse {
+    fn name(&self) -> &'static str {
+        "StridedSliceConvertNegStride2Reverse"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/strided_slice.cpp:263-310 (registered :328-336)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::STRIDED_SLICE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "StridedSlice") {
+            return Ok(false);
+        }
+        // :266-268 — the bound OPERANDS must be present (the attr form
+        // declines — the reference's nullptr guard)
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() < 4 {
+            return Ok(false);
+        }
+        let Some(strides) = strided_slice_extract(rw.ctx, op, operands[3], "strides") else {
+            return Ok(false);
+        };
+        // :275-280 — exactly one negative stride
+        let negatives = strides.iter().filter(|&&s| s < 0).count();
+        if negatives != 1 {
+            return Ok(false);
+        }
+        let Some(begins) = strided_slice_extract(rw.ctx, op, operands[1], "begins") else {
+            return Ok(false);
+        };
+        let Some(ends) = strided_slice_extract(rw.ctx, op, operands[2], "ends") else {
+            return Ok(false);
+        };
+        let in_shape = rw.ctx.value(operands[0]).ty.shape.raw().to_vec();
+        let mut seq_len = Vec::new();
+        let mut seq_axis = 0usize;
+        for (i, &s) in strides.iter().enumerate() {
+            if s < 0 {
+                // :285-287 — |end| >= dim and begin == -1 (the full-axis
+                // reverse)
+                if ends[i].abs() < in_shape[i] || begins[i] != -1 {
+                    return Ok(false);
+                }
+                seq_axis = i;
+                seq_len.push(in_shape[i]);
+            }
+        }
+        // :289-296 — the seq axis must not be the first non-1 axis
+        let first_non_one = in_shape
+            .iter()
+            .position(|&d| d > 1)
+            .unwrap_or(in_shape.len());
+        if seq_axis == first_non_one {
+            return Ok(false);
+        }
+        // :298-310 — replaceOpWithNewOp<IE::ReverseSequenceOp> — the
+        // substrate has no IE.ReverseSequence; the firing class (a
+        // graph carrying a full-axis negative-stride slice) is the
+        // recorded gap, loud.
+        Err(format!(
+            "ConvertNegStrideStridedSlice2Reverse: the IE.ReverseSequence product at {:?} \
+             is not translated (strided_slice.cpp:298-310) — the campaign graphs carry \
+             no negative-stride slices",
+            rw.ctx.op(op).loc
+        ))
+    }
+}
+
+// IE.MemPermuteOp::getCanonicalizationPatterns
 /// MemPermute, a PermuteCast, or a PermuteQuantize) is replaced by ONE
 /// permute over the inner op's input with the COMPOSED mem_perm
 /// (f_total(i) = f_prev(f_cur(i)) in memory positions) and the outer
@@ -7699,12 +8110,20 @@ impl Pass for CanonicalizerPass {
             // (quantize_cast.cpp:99-103) — FuseQuantizeCasts
             set.add(Box::new(FuseQuantizeCasts));
             set.add(Box::new(ScatterUpdateConvertConstToAttr));
-            // NB: IE.StridedSliceOp::getCanonicalizationPatterns
-            // (strided_slice.cpp:328-336) is a RECORDED GAP — folding
-            // the const operands into the begins/ends/strides attrs
-            // changes which downstream folds fire (the qwen identity
-            // windows); the pairing with the bufferize pattern is the
-            // next round's surface.
+            // IE.StridedSliceOp::getCanonicalizationPatterns
+            // (strided_slice.cpp:328-336) — the registration order:
+            // ConvertNegStrideStridedSlice2Reverse, ConvertConstToAttr,
+            // ComposeStridedSlice. LFM ROUND-14 (the StridedSlice
+            // pairing, piece 2 — the 0-dim window-bounds root's
+            // state-window half): the const bounds fold into the
+            // begins/ends/strides attrs, making the op LEGAL at
+            // ConvertPrecisionToI32 (no i64 operands to truncate) and
+            // resolvable at the earlier sites with the INT64_MAX end
+            // intact — see the pattern block above for the
+            // r14-cp32-bracket dump pin.
+            set.add(Box::new(StridedSliceConvertNegStride2Reverse));
+            set.add(Box::new(StridedSliceConvertConstToAttr));
+            set.add(Box::new(StridedSliceComposeStridedSlice));
             // IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
             // (scatter_elements_update.cpp:117-121) — ConvertConstToAttr
             // (with the negative-axis normalization) then the splat fold

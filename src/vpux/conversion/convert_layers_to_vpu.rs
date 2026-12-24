@@ -49,6 +49,7 @@ const IE_GATHER: fn() -> OpName = || OpName::new("IE", "Gather");
 const IE_ROPE: fn() -> OpName = || OpName::new("IE", "RoPE");
 const EXPAND: fn() -> OpName = || OpName::new("IE", "Expand");
 const SLICE: fn() -> OpName = || OpName::new("IE", "Slice");
+const IE_STRIDED_SLICE: fn() -> OpName = || OpName::new("IE", "StridedSlice");
 
 /// replaceOpWithNewOp<VPU::XOp> — the shared DRR-rename core: same
 /// operands (through the driver mapping), the IE op's result types
@@ -319,11 +320,21 @@ drr_rename!(
     SLICE,
     vpu::SLICE
 );
-// NB: :1490-1507 — IE.StridedSlice -> VPU.StridedSlice
-// (RewriteStridedSlice) is a RECORDED GAP — enabling it surfaces the
-// surviving StridedSlice population at bufferize (the untranslated
-// bufferize_vpu_ops_interface.cpp:905-931 pattern); the pairing is the
-// next round's surface.
+// :1493-1507 — IE.StridedSlice -> VPU.StridedSlice
+// (RewriteStridedSlice: createStridedSliceOp carries all twelve args
+// verbatim — the 1:1 rename). LFM ROUND-14 (the StridedSlice pairing,
+// the third piece): the ConvertConstToAttr canonicalizer (piece 2)
+// surfaces the attr-form StridedSlices the resolve sites decline (the
+// dynamic windows); the survivors cross here and the bufferize
+// pattern (bufferize_vpu_ops_interface.cpp:192-212, piece 4) owns
+// them — the four pieces land as one unit, the qwen wall arbitrates.
+drr_rename!(
+    RewriteStridedSlice,
+    "RewriteStridedSlice",
+    "conversion/rewriters/convert_layers_to_VPU.td:1493-1507",
+    IE_STRIDED_SLICE,
+    vpu::STRIDED_SLICE
+);
 // :354-373 — IE.MaxPool -> VPU.MaxPool (createMaxPoolOp carries input,
 // kernel_size, strides, pads_begin, pads_end, rounding_type, post_op,
 // clamp — the substrate's attrs ride the rename; the DRR's
@@ -917,6 +928,7 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteRoPE),
                 Box::new(RewriteExpand),
                 Box::new(RewriteSlice),
+                Box::new(RewriteStridedSlice),
                 Box::new(RewriteMaxPool),
                 Box::new(RewriteShapeCast),
                 Box::new(RewriteScaleShift),

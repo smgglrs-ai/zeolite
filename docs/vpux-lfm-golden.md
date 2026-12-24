@@ -601,3 +601,156 @@ sha `795525b2…c96` EXACT); the ds_shave_exit_gate **IDENTICAL**
 walk's member-38 crossing byte-exact); the qwen full-blob gate
 recorded in the round-13 commit; the mm_3d_ta_true unit test green;
 `cargo fmt --all --check` clean.
+
+## (k) Round 14 — THE 0-DIM WINDOW-BOUNDS ROOT CLOSED (BOTH HALVES) + THE STRIDEDSLICE PAIRING LANDED (FIVE PIECES) + THE WALK THROUGH THE DHW EXIT, BUFFERIZE, AND INTO THE BACKEND TAIL
+
+The round's two named surfaces both landed, each root-caused
+dump-first; the walk crossed member 73 (the round-13 stop), completed
+the whole 81-member DefaultHW pipeline for the first time, CROSSED
+bufferize, and now stands at BT 14 (OptimizeCopies) in the backend
+tail.
+
+1. **THE 0-DIM WINDOW-BOUNDS ROOT — TWO INDEPENDENT HALVES**:
+
+   (a) **THE NGRAPH GATHER FOLD'S NEGATIVE-INDEX CLAMP** (the [1,0,1]
+   empty mask-window producer, the round-12 item-3 class): the conv
+   ListUnpack chains compute their split lengths as
+   `Gather(ShapeOf(x), -2, axis=0) → Divide → Mod → Greater → Convert
+   → Add → Broadcast → Concat` — the reference's nGraph
+   ConstantFolding folds this to **(2048, 2048, -1)** (the canonical's
+   layer-91 const, i32 — the -1 is aten::split's "infer the rest").
+   OUR fold read **[1, 1, -1]**: the probe chain
+   (tests/r14_listunpack_probe.rs — the nGraph-exit const read)
+   pinned it, and the [7] convert-variadic-split-to-strided-slice
+   windows ([0,1)/[1,2)/[2,1) over the [1,6144,1] gate branches — the
+   size-2 third window with end < begin) decompose exactly from it.
+   THE ROOT: both Gather evaluators (`ngraph_passes.rs::gather` and
+   `shape_eval.rs::eval_gather` — the ConstantFolding reprise) clamped
+   negative indices with `i.max(0)`; the reference's kernel
+   (gather.hpp:42-48) WRAPS them by the axis size (the python-style
+   "from the end" — index -2 over the shape (1, 6144, 1) reads 6144,
+   our clamp read the index-0 element 1, and 1/3-folded chains
+   produced [1,1,-1]). FIXED 1:1 (the wrap + the
+   pre-filled-zero out-of-bound read gather.hpp:40,46-48) in BOTH
+   evaluators; the `gather_negative_index_wraps` unit test pins the
+   wrap and the zero-fill. POST-FIX: the split_lengths const folds
+   (2048, 2048, -1) exactly, the [7] windows are
+   [0,2048)/[2048,4096)/[4096,6143], and the gate multiplies' operands
+   keep their real extents.
+
+   (b) **THE STATE-WINDOW HALF — THE ConvertPrecisionToI32 TRUNCATION**
+   (the [1,2048,2]-for-[1,2048,3] class behind the member-73 stop):
+   the conv state window (the 10 `aten::copy_/Broadcast` slices over
+   the Concat [1,2048,4]) carries begin −3 / end **INT64_MAX**. OUR
+   walk kept the bounds as i64 OPERANDS into member 68
+   (ConvertPrecisionToI32), whose type-conversion materialization
+   TRUNCATED the end const to the i32 **-1** (the probe's member
+   bisect: the const content flips from 24 B [0,0,INT64_MAX] to 12 B
+   [0,0,-1] at [68]) — the [151] resolve then computed the window
+   [2,3) → [1,2048,2] where the reference reads [1,4) → [1,2048,3].
+   THE REFERENCE'S OWN PATH (r14-cp32-bracket.ir — the
+   ConvertPrecisionToI32 boundary dump): its state windows are ALREADY
+   resolved `IE.Slice [0,0,1] [1,2048,3]` at that boundary — the
+   StridedSlice ConvertConstToAttr canonicalizer (strided_slice.cpp:
+   218-250) folds the bounds into ATTRS early, the attr-form op is
+   LEGAL at ConvertPrecisionToI32 (no i64 operands to truncate), and
+   the resolve sites consume it with INT64_MAX intact. The pairing
+   (below) is the 1:1 fix.
+
+2. **THE STRIDEDSLICE PAIRING — LANDED AS FIVE PIECES** (the four
+   recorded ones plus a fifth the dump-first walk discovered):
+
+   - **Piece 1 — the nGraph `SliceToStridedSlice`**
+     (convert_slice_to_strided_slice.cpp:56-159, registered IE.cpp:
+     6158-6159 use_shapes=true, immediately before MOCTransformations):
+     the v8::Slice → opset1::StridedSlice layer conversion in
+     `ngraph_passes.rs` (the axes-to-mask derivation, the ScatterUpdate
+     alignment fold, the name transfer, the reference's own declines —
+     the non-const axes and the dynamic-rank negative-axes forms).
+   - **Piece 2 — the `StridedSlice` canonicalizer set**
+     (strided_slice.cpp:328-336): ConvertNegStrideStridedSlice2Reverse
+     (the gates 1:1, the ReverseSequence product the loud recorded
+     gap), **ConvertConstToAttr** (THE LOAD-BEARING PIECE — the bounds
+     operands fold into the begins/ends/strides attrs at the [8]
+     canonicalizer, making the op immune to ConvertPrecisionToI32 and
+     resolvable at the early sites), ComposeStridedSlice, plus the
+     identity `fold` (:131-144, the FoldKind arm).
+   - **Piece 3 — `RewriteStridedSlice`** (convert_layers_to_VPU.td:
+     1493-1507): the 1:1 drr_rename IE.StridedSlice → VPU.StridedSlice
+     (the op def was already registered — the supply census's row 533).
+   - **Piece 4 — the VPU.StridedSlice bufferize pattern**
+     (bufferize_vpu_ops_interface.cpp:192-212): the SubView(begins,
+     outShape, strides) + one output buffer + Copy form.
+   - **Piece 5 — `GroupedStridedSliceOptimizer`**
+     (optimize_strided_slice.cpp:128-251, StridedSliceOptimization's
+     :477 member — the round's DISCOVERY): the v1::StridedSlice
+     grouping twin the v8 pass never covers. With piece 1 converting
+     the v8 windows, THIS pass owns the grouping — the LFM rope
+     half-split pairs group into the canonical's 12 extra
+     VariadicSplit_2289x rows (our round-1-era −12-VariadicSplit
+     residue, never before decomposed). Translated 1:1 (the
+     make_slice_plan windows — the same ov machinery the IE resolve
+     carries, now pub(crate) — the single-axis/stride-1/no-Result
+     gates, the gap-coverage split lengths with FAKE unused outputs,
+     the custom layer rebuild after the v8 twin's pattern).
+
+   **THE NGRAPH GATE IS EXACT**: ours 1,949 == the reference canonical
+   1,949, ZERO census diffs, the fold-soundness PASS — the 21-row
+   round-1 spelling residue is CLOSED (StridedSlice 21 == 21,
+   VariadicSplit 22 == 22).
+
+3. **THE per_axis Concat BUFFERIZE ARM** (bufferize_vpu_ops_interface.
+   cpp:298-350 `rewriteWithAxis`): the FFN-gating ScaleShift Concat
+   class (`.as_scaleshift.expand_act_channels`,
+   [8192,1,1,1]+[8192,15,1,1] → [8192,16,1,1] on axis 1) crossed the
+   bufferize boundary — one output buffer, per input a SubView at the
+   walking offsets + a Copy, then the ConcatView (the substrate's
+   per_axis Int is the IE_ConcatAttr axis with offset/stride at their
+   null defaults — the offset/stride-bearing arms stay the recorded
+   loud gap).
+
+4. **THE WALK (r14-ours-c)**: IE import (1,901 ops) → the IE pipeline
+   → NCE → SHAVE → **the DHW walk COMPLETE — all 81 members, the
+   member-73 stop GONE** (the state window resolves [1,2048,3] and its
+   `.to_maxpool` pool computes a real receptive field) → **BUFFERIZE
+   CROSSED** (24,552 → 56,707 ops) → BT 11 PropagateSparsityCompression
+   → BT 12 UngroupBufferSection → BT 13 OptimizeDMACopies → **STOP at
+   BT 14 VPUIP.OptimizeCopies**: the CMXToCMXCopy's SubView-input
+   CMX-OOM check (optimize_copies.cpp:1033-1051 — getRequiredCMXSize
+   over the users' non-view-like CMX operands vs the effective
+   1,471,472 B) is not translated; the firing op is the
+   `conv/aten::mul/Convert.converted_to_f16.input-0-CMX` copy.
+
+5. **THE IE-EXIT RESIDUE (the honest remainder, ours vs the
+   reference's own ie-exit dump)**: conv/slice/avgpool EXACT
+   (1806/1895/128); the remaining deltas — GroupConvolution −10,
+   MaxPool −10, Multiply +10, PermuteCast −35, AffineReshape −17,
+   ShapeCast −7, Reshape +10, LayoutCast +59, Convert +1. The
+   state-window chain is the visible owner: the reference marshals
+   `IE.Slice [1,2048,3,1] NHWC → IE.MaxPool → IE.PermuteCast →
+   IE.AffineReshape [1,1,2048,3] f16 → Convert f32 → AffineReshape
+   [1,2048,3]`, ours reads `IE.Slice [1,1,2048,3] plain → Convert f32
+   → AffineReshape [1,2048,3]` (no pool/cast pair — the mem-permute
+   processing band's window marshalling); the FFN-gating ScaleShift
+   half-converted class carries the GroupConv/Multiply ±10 pair.
+
+## (l) Reproduce (round 14)
+
+```
+scripts/lfm-run.sh r14-ours-c              # the walk (DHW complete, BT-14 stop)
+cargo test --test r14_listunpack_probe --release -- --ignored --nocapture
+                                           # the split_lengths/state-window probes
+zeolite vpux-ngraph <genai>/openvino_model.{xml,bin} \
+    ~/.cache/zeolite/refdump/lfm/Model0_canonical.xml   # the EXACT nGraph gate
+LFM_BRACKET_FILTER='ConvertPrecisionToI32' scripts/lfm-bracket.sh r14-cp32-bracket
+                                           # the reference's member-89 boundary
+```
+
+Gates round 14 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**
+(877 s); the ds_shave_exit_gate **IDENTICAL** (905 s) — the five-piece
+pairing + both Gather evaluators + the eraser extension are
+byte-neutral on both frozen campaigns; the full default suite green
+(1,345 passed — the gqa compile-perf flake is the documented
+contention class, green solo); the gather_negative_index_wraps +
+pairing unit tests green; `cargo fmt --all --check` clean.

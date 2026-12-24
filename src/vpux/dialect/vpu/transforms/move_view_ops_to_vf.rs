@@ -611,6 +611,13 @@ mod tests {
                 body,
             );
         }
-        assert!(parent_is_vf_supported(&ctx, op).is_err());
+        // slice.cpp:344-358 — the fixture's user is a func.return: the
+        // single-use gates pass, the block-arg parent check is skipped
+        // (the C++ nullptr), and the USER check takes sw_utils.cpp's
+        // TypeSwitch default arm → SUPPORTED (the r13 test asserted a
+        // loud error that neither the reference nor the translation
+        // produces — the round-13 gate set never ran the full suite;
+        // corrected against slice.cpp:353-355 + sw_utils.cpp:2296-2321)
+        assert_eq!(parent_is_vf_supported(&ctx, op).ok(), Some(true));
     }
 }
