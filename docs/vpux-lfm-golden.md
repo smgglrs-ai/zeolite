@@ -283,7 +283,197 @@ in the reference canonical — a 0-dim EMERGES in our [94]-[106] band).
 **Envelope**: the walk's early members peak at 2,067 MB RSS (the
 1.5B-model envelope is ~5.7 GB) — the 1.2B model sits well under it.
 
-## (e) THE FIRST LEDGER — PENDING (the walk's stops stand in: the DHW-38 tiling-strategy pin set — the next round's first job — and the bufferize MatMul-transpose stop behind it)
+## (e) THE FIRST LEDGER — PENDING (the walk's stops stand in: the round-15 BT-42 stop — the mask-window marshalling residue's own dominance symptom, the next round's named surface — with the whole backend optimize-copies sub-pipeline + the async family crossed behind it)
+
+## (m) Round 15 — THE BT-14 CROSSING: THE OptimizeCopies CMX-OOM ARM LANDED (isInputCompatible 1:1 — getRequiredCMXSize + returnNonViewLikeType + getTotalCMXSize) + THE VIEW-SOURCE TABLE RESOLVED (the LayerOp getViewSource = getLayerViewSource discovery) + THE STRIDE-SPAN ALLOC FORM + THE WALK FROM BT 14 TO BT 41 (28 MEMBERS) + THE BT-42 STOP ROOTED TO THE MASK-WINDOW MARSHALLING RESIDUE (bracket-first)
+
+The round's named surface #1 landed in full; the walk crossed the
+round-14 stop and ran through the whole optimize-copies sub-pipeline,
+ConvertToDMA/FuseConstants/Swizzling/ConvertTransferOpsToDMAs, and
+the async-scheduling family (BT 14-41), and stopped at BT 42
+FeasibleAllocation on a dominance-violating form the reference's graph
+never carries — the IE-exit residue's own mask-window class, now
+bracket-pinned.
+
+1. **THE OptimizeCopies isInputCompatible ARM**
+   (optimize_copies.cpp:1028-1066, the round-14 stop's owner):
+   the non-distributed arm, translated 1:1 in
+   `cmx_to_cmx_copy` —
+   - the SubView-input CMX-OOM check (:1028-1051): per user of the
+     copy's output, `VPUIP::getRequiredCMXSize(user)` (utils.cpp:
+     2359-2385) minus the copy input's total-alloc size plus the
+     SubView SOURCE's size vs `VPU::getTotalCMXSize` (attributes.cpp:
+     147-160 — the trace-pinned 1,471,472 B, the same constant the
+     tiling thresholds and CMXConcat resolve against);
+   - the dynamic_tile SW-kernel-user gate (:1053-1064,
+     getSwKernelEntryName, sw_utils.cpp:457-461) — iterated over the
+     copy OP's users (all results), the copy kept when an entry
+     matches;
+   - both feeding the no-SubView arm's gate (:1163-1165 —
+     `inputType == outputType && isInputCompatible`).
+   THE FIRING FORM'S ARITHMETIC (the walk's own chain at the
+   round-14 stop: ConcatView [1,1,1,1152] I32 CMX → SubView@1151 →
+   Copy → SW.Kernel): demand 8 B − 4 B + 4,608 B = 4,612 B ≪
+   1,471,472 → compatible; the copy then declines at the EQUAL-TYPE
+   gate — the SubView result carries the source's strides
+   (Some([36864,…])) against the fresh alloc's compact form (None),
+   and mlir memref-type equality (layout included) declines the fold
+   — the reference's own semantics on this form, 1:1.
+   THE REFERENCE'S OWN TRACE (scripts/lfm-oc-probe.sh —
+   IE_NPU_LOG_FILTER=optimize-copies, LOG_TRACE): 28,151 CMX2CMX
+   match attempts, 2,193 matches ALL isInputCompatible=true, ZERO
+   "CMX Demand" lines — the reference NEVER sees a SubView-input
+   CMX2CMX copy on this graph (its mask-window chains read the RAW
+   parameter; the residue below), so the check's LFM firing instance
+   is ours alone and its translation follows the C++ source 1:1.
+
+2. **THE VIEW-SOURCE TABLE — RESOLVED** (the load-bearing
+   discovery): `returnNonViewLikeType` (utils.cpp:2344-2352) walks
+   `value.getDefiningOp<mlir::ViewLikeOpInterface>()` chains calling
+   `getViewSource()`. The vendored mlir's interface (ViewLikeInterface
+   .td:27-29) has NO default implementation — every member provides
+   it, and the VPUIP membership splits TWO WAYS:
+   - **operand-0** (the .cpp impls returning getSource()): SubView
+     (subview.cpp:66), View (view.cpp:16), PermuteCast
+     (permute_cast.cpp:39), QuantizeCast (quantize_cast.cpp:15),
+     GenericReshape (generic_reshape.cpp:67), ShapeCast
+     (shape_cast.cpp:65), DistributedCast (distributed_cast.cpp:18),
+     NonDistributedCast (non_distributed_cast.cpp:16),
+     ExtractFlatSlice (extract_flat_view.cpp:22), Stub (stub.cpp:10);
+   - **the OUTPUT-SIDE operand** (getLayerViewSource =
+     operands[inNum − outNum + resultInd], ops_interfaces.td:85-90 +
+     ops_interfaces.cpp:266-274): Copy, Timestamp, Expand, Upsampling
+     (the DeclareOpInterfaceMembers<VPUIP_LayerOpInterface> ops),
+     ConcatView (its own inline getOutputBuff() form, ops.td:
+     1684-1687), and the whole VPUIP_TaskOp DMA family (NNDMA,
+     PermuteDMA, GatherDMA, ConvertDMA, DecompressDMA, CompressDMA,
+     SyncDMA, ReadOnlyDMA, SpaceToDepthDMA, PerAxisTileDMA,
+     DepthToSpaceDMA, ExpandDMA, UpsamplingDMA, BarProgDMA,
+     FetchDMA, EnqueueDMA, SkipDMA — the base class attaches the
+     LayerOp interface). CopyOp/Timestamp/Expand carry NO local
+     getViewSource anywhere in the vpux tree — the LayerOp TRAIT is
+     their only provider (the ops.td def + trait resolution pinned
+     against the vendored mlir's OpInterfacesGen emitModelMethodsDef:
+     a bodyless method forwards to the concrete op's method).
+   NCEClusterTask/SW.Kernel/GroupSparseBuffer implement vpux's OWN
+   MultiView/GroupedView interfaces — NOT mlir's — the walk stops on
+   them. TRANSLATED as the shared `view_like_view_source` +
+   `return_non_view_like_type` + `get_required_cmx_size` in
+   `backend/vpux_ip/ops.rs`, and CONSOLIDATED: optimize_subview_copies
+   .rs's module-local copies (the wave-6-era operand-0 shortcut —
+   wrong for ConcatView and blind to Copy/DMA) now delegate to the
+   shared dispatch (Hard rule 1; the three walls verify the
+   consolidation byte-neutral — the frozen graphs never
+   discriminated the old form).
+
+3. **THE STRIDE-SPAN ALLOC FORM**
+   (type_interfaces.cpp:588-655, MemRefNDTypeInterface::
+   getTotalAllocSize): the SPAN reach `elem + Σ(dim[i]−1)·
+   memStride[i]` byte-aligned — NOT the compact shape product our
+   `total_alloc_size` implements (equal on compact types; the whole
+   tree's byte-exactness to date rode that equivalence). New
+   `NdType::total_alloc_size_span` (the rank-0 arm, the 0-dim → 0,
+   the 0-major-stride broadcast → 0; the MemRefAttr allocSize /
+   dynamic-bounds / swizzle / compression arms recorded as
+   unexercised on this substrate). The check and the consolidated
+   getRequiredCMXSize use the span; the existing compact
+   `total_alloc_size` stays for its established callers (the
+   compact-vs-span question over the wider tree is a recorded
+   follow-up — any future near-threshold OOM decision discriminates
+   it). optimize_subview_copies' ArrayRef-form gate (:101,
+   VPU::getRequiredCMXSize({subviewInput}) — tile_utils.cpp:
+   1213-1221) switched to the span 1:1; its getTotalSize sites
+   (:182-183, :315-316) keep the compact form (a DIFFERENT reference
+   function).
+
+4. **THE WALK (r15-ours-c)**: IE import → the IE pipeline → NCE →
+   SHAVE → the DHW walk (81) → bufferize (56,707) → BT 11-13 → **BT
+   14 OptimizeCopies CROSSED** (the check fires on the walk's own
+   SubView-input forms; no loud stop) → BT 15-19 the rest of the
+   optimize-copies sub-pipeline (FuseDDRCopiesIntoConcats,
+   OptimizeParallelCopies −935 Copy/alloc, **OptimizeSubviewCopies
+   −1,450 Copy** — the consolidated walk firing on a real graph for
+   the first time, FuseLastCopy) → BT 23-35
+   OptimizeConvertDMAOp/ConvertToDMA/AddCopyBetweenSWKernelsAndNetwork
+   IO/FuseConstants (+6,010 View+SubView, −3,011 Copy)/Swizzling/
+   ConvertTransferOpsToDMAs (+5,530 NNDMA) → BT 37-41
+   MoveDeclarationsToTop/**the async family** (WrapIntoAsyncRegions
+   +9,064 execute, MoveViewOpsIntoAsyncRegions, MoveWaitResultToAsyn-
+   cBlockArgs, CalculateAsyncRegionCycleCost) → **STOP at BT 42
+   FeasibleAllocation**: the aliases analysis panics — an
+   async.execute's ENTRY OPERAND is a result of a LATER-defined
+   async.execute (an SSA-dominance violation our walk's graph
+   carries and the reference's never does).
+
+5. **THE BT-42 STOP ROOTED — THE MASK-WINDOW MARSHALLING RESIDUE**
+   (the IE-exit residue's own class, bracket-pinned): the uncovered
+   value is `async.execute@converted_to_i32`'s result ([1,1,1,576]
+   I32 CMX, the 2-run SW-convert split whose ConcatView [1,1,1,1152]
+   feeds the conv-block window chain), forwarded as an entry operand
+   by the `conv/aten::mul/Convert.converted_to_f16.input-0-CMX` exec
+   (DMA_NN — the same op class as the round-14 BT-14 firing copy)
+   that sits 24k ops EARLIER in the block. The producer chain
+   (`model.model/aten::to/Convert_1` — the mask i64→i32 conversion)
+   is at the model-model position; the consumer (the layers.0 conv
+   mask-multiply) is at the layers.0 position — the ORDER entered
+   upstream of the backend tail (the IE-band producer-consumer
+   adjacency at member 110/149 holds; the flip is later), and the
+   bufferize/async family merely exposed it. **THE BRACKET PROOF
+   (scripts/lfm-bracket.sh r15-eio-bracket — the reference's own
+   EfficientIROrder boundary, the DHW-40/45 member)**: the
+   reference's conv-mul chain is `VPU.Slice %attention_mask [0,1151]
+   → VPU.AffineReshape → VPU.Convert {f16}` — INLINE at the layers.0
+   position, reading the RAW mask parameter, no converted_i32
+   dependency anywhere in the chain; the AFTER section carries the
+   same inline chain unmoved (the reorder does not touch it). Our walk instead routes the
+   window through the far-away converted_i32 SW-concat — THE
+   MASK-WINDOW MARSHALLING (the state-window class's twin: the
+   reference reroutes window reads to the raw parameter, ours keeps
+   the processed chain). THE NEXT ROUND'S SURFACE: root the
+   marshalling in the IE band (bracket-first at the mem-permute /
+   convert-composition members — where the reference composes the
+   raw-parameter window with the f16 convert and drops the i32
+   intermediate on this chain), then the walk crosses BT 42 toward
+   the blob and THE FIRST LEDGER lands.
+
+**THE IE-EXIT RESIDUE (the honest remainder, unchanged)**:
+conv/slice/avgpool EXACT (1806/1895/128); GroupConv −10 / MaxPool −10
+/ Multiply +10 / PermuteCast −35 / AffineReshape −17 / ShapeCast −7 /
+Reshape +10 / LayoutCast +59 / Convert +1 — now with BOTH window
+classes bracket-pinned (the state window's NHWC→MaxPool→PermuteCast
+marshalling; the mask window's raw-parameter inline chain), the
+round-14/15 walk stops both downstream symptoms of the same root.
+The mask-window class ALSO owns the GroupConv −10 / Multiply +10
+pair: the reference's raw-mask mul chains are shape-matching
+(ConvertMultiplyToScaleShift converts them — the round-13 analysis),
+ours keep the converted-chain form and decline.
+
+**Envelope**: the walk peaks 3,605 MB RSS at the async family (well
+under the 1.5B campaign's ~5.5-GB envelope); 27 s to the BT-42 stop.
+
+## (n) Reproduce (round 15)
+
+```
+scripts/lfm-oc-probe.sh r15-oc-probe     # the reference's OptimizeCopies trace + BEFORE/AFTER
+                                         # (2,193 matches all-compatible, ZERO SubView-input forms)
+LFM_BRACKET_FILTER=EfficientIROrder scripts/lfm-bracket.sh r15-eio-bracket
+                                         # the reference's conv-mul RAW-mask inline chain
+                                         # (the BT-42 root's bracket proof)
+scripts/lfm-run.sh r15-ours-c            # the walk (BT 14-41 crossed; the BT-42 stop)
+cargo test --release --lib vpux::backend::vpux_ip::optimize_copies
+                                         # the 5 new unit tests (the span form, the view-source
+                                         # dispatch, the fold/exceeds/dynamic_tile arms)
+```
+
+Gates round 15 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**
+(1 passed, 864 s); the ds_shave_exit_gate **IDENTICAL** (the round-15
+commit records the run) — the consolidated view-source walk + the
+span form byte-neutral on both frozen campaigns (their graphs never
+discriminated the old operand-0 shortcut, exactly the wave-6-era
+prediction); the 5 new unit tests green (the span form, the
+view-source dispatch, the fold/exceeds/dynamic_tile arms);
+`cargo fmt --all --check` clean.
 
 ## (f) Reproduce (round 1)
 

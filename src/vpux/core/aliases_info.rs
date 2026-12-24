@@ -283,7 +283,34 @@ impl AliasesInfo {
         let roots: Vec<ValueId> = if source == alias {
             vec![alias]
         } else {
-            self.get_roots(source).to_vec()
+            match self.roots.get(&source) {
+                Some(roots) => roots.clone(),
+                None => {
+                    // the probe-loud form: the reference's own
+                    // VPUX_THROW (aliases_info.cpp:83-84) carries the
+                    // value; the defining op + type + loc make the
+                    // uncovered form root-causeable from the walk log
+                    let def = match ctx.defining_op(source) {
+                        Some(d) => format!(
+                            "{}.{}@{:?}",
+                            ctx.op(d).name.dialect,
+                            ctx.op(d).name.op,
+                            ctx.op(d).loc
+                        ),
+                        None => "<block-arg>".to_string(),
+                    };
+                    panic!(
+                        "value {:?} is not covered by aliases analysis \
+                         (source def: {}, source type: {:?}, alias def op: {})",
+                        source,
+                        def,
+                        ctx.value_type(source),
+                        ctx.defining_op(alias)
+                            .map(|d| format!("{}.{}", ctx.op(d).name.dialect, ctx.op(d).name.op))
+                            .unwrap_or_else(|| "<block-arg>".into()),
+                    )
+                }
+            }
         };
 
         if roots.contains(&alias) {

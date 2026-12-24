@@ -31,7 +31,21 @@
 //! the LLM dumps carry zero DistributedCast/AllocDistributed) — the
 //! `hasDistributedConsumers`/`hasNonDistributedConsumers` pair
 //! resolves to (false, true) whenever the subview has users.
+//!
+//! LFM ROUND-15 CONSOLIDATION: the module-local
+//! `returnNonViewLikeType`/`getRequiredCMXSize` (the wave-6-era
+//! operand-0 shortcut over PURE_VIEW_OPS) now delegate to the shared
+//! ops.rs dispatch — the pinned ViewLikeOpInterface semantics
+//! (Copy/Timestamp/Expand/Upsampling/ConcatView/the DMA TaskOps read
+//! their OUTPUT-SIDE operand via the LayerOp trait's
+//! getLayerViewSource, ops_interfaces.td:85-90; the plain views read
+//! operand 0) and the STRIDE-SPAN total-alloc form
+//! (type_interfaces.cpp:588-655 — VPU::getRequiredCMXSize's ArrayRef
+//! sum uses it). The three walls verify the consolidation
+//! byte-neutral; the LFM graph is the first to exercise the
+//! consolidated walk on real SubView chains (BT 18: −1,450 Copy).
 
+use crate::vpux::backend::vpux_ip::ops::get_required_cmx_size;
 use crate::vpux::ir::types::{MemoryKind, NdType};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -168,9 +182,11 @@ fn is_optimizable_subview(ctx: &IrContext, sv: OpId, cmx_size: i64) -> bool {
         return false;
     }
     // :101-104 — VPU::getRequiredCMXSize({subviewInput}) — the
-    // ArrayRef form (tile_utils.cpp:1213-1219): the sum of the
-    // operand's total alloc size
-    if in_ty.total_alloc_size() as i64 > cmx_size {
+    // ArrayRef form (tile_utils.cpp:1213-1221): the sum of the
+    // operand's total alloc size (the STRIDE-SPAN form,
+    // type_interfaces.cpp:588-655 — a strided window counts its full
+    // reach, not the compact product)
+    if in_ty.total_alloc_size_span() as i64 > cmx_size {
         return false;
     }
     // :106-121 — the RMS-clustering exclusion (E#-142502): a parent
@@ -272,44 +288,6 @@ fn are_subview_consumers_compatible(ctx: &IrContext, sv: OpId, cmx_size: i64) ->
         return None;
     }
     Some(max_required_cmx)
-}
-
-/// `VPUIP::getRequiredCMXSize(Operation*)` (utils/utils.cpp:2359-2385)
-/// — the NCEClusterTask arm: the CMX operands, deduplicated, each
-/// mapped through `returnNonViewLikeType` (the ViewLikeOpInterface
-/// source chain), summed as total alloc sizes.
-fn get_required_cmx_size(ctx: &IrContext, op: OpId) -> i64 {
-    let mut counted: Vec<ValueId> = Vec::new();
-    let mut total: i64 = 0;
-    for &operand in &ctx.op(op).operands.clone() {
-        if ctx.value_type(operand).mem_kind != MemoryKind::CMX_NN {
-            continue;
-        }
-        if counted.contains(&operand) {
-            continue;
-        }
-        counted.push(operand);
-        total += non_view_like_type(ctx, operand).total_alloc_size() as i64;
-    }
-    total
-}
-
-/// `returnNonViewLikeType` (utils/utils.cpp:2345-2355) — walk the
-/// ViewLikeOpInterface defining chain to the source type.
-fn non_view_like_type(ctx: &IrContext, v: ValueId) -> NdType {
-    let mut ty = ctx.value_type(v).clone();
-    let mut cur = ctx.defining_op(v);
-    while let Some(op) = cur {
-        let n = ctx.op(op).name.clone();
-        let is_view = n.dialect == "VPUIP"
-            && crate::vpux::backend::vpux_ip::ops::PURE_VIEW_OPS.contains(&n.op.as_str());
-        if !is_view {
-            break;
-        }
-        ty = ctx.value_type(ctx.op(op).operands[0]).clone();
-        cur = ctx.defining_op(ctx.op(op).operands[0]);
-    }
-    ty
 }
 
 /// `isParentCopyOptimizable` (:281-328).

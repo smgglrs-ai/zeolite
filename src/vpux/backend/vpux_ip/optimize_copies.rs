@@ -34,12 +34,20 @@
 //! no corpus chain carries their root forms (the wave-6 corpus
 //! census; each cites its match root below).
 
-use crate::vpux::backend::vpux_ip::ops::is_pure_view_op;
+use crate::vpux::backend::vpux_ip::ops::{get_required_cmx_size, is_pure_view_op};
 use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.OptimizeCopies";
+
+/// `VPU::getTotalCMXSize` (dialect/VPU/IR/attributes.cpp:147-160) —
+/// the effective CMX on the golden NPU40XX config for this graph:
+/// availableMemory(CMX_NN) − reservedCMX. TRACE-PINNED at 1,471,472 B
+/// (the same value the tiling thresholds and CMXConcat resolve against
+/// — see tiling_strategy_assignment.rs; the reference's own LFM
+/// tiling trace confirms cmxThreshold = ceil(CMX × 0.25) = 367,868).
+const TOTAL_CMX_SIZE: i64 = 1_471_472;
 
 pub struct OptimizeCopiesPass;
 
@@ -48,7 +56,7 @@ impl Pass for OptimizeCopiesPass {
         PASS
     }
     fn reference(&self) -> &'static str {
-        "dialect/VPUIP/transforms/passes/optimize_copies.cpp:341-399 (RemoveUnusedCopyOp) + :401-726 (CopyOpSequence, the non-distributed reduce arm :532-538) + :970-1179 (CMXToCMXCopy, the simple no-SubView arm :1163-1175) + :1210-1786 (DDRToDDRCopy: isDDR2DDRCopyInput :1222-1263 / removeDDR2DDRCopyInput :1505-1519 + isDDR2DDRConcatInput :1427-1517 / removeDDR2DDRConcatInput :1704-1753)"
+        "dialect/VPUIP/transforms/passes/optimize_copies.cpp:341-399 (RemoveUnusedCopyOp) + :401-726 (CopyOpSequence, the non-distributed reduce arm :532-538) + :970-1179 (CMXToCMXCopy: isInputCompatible :1028-1066 over VPUIP::getRequiredCMXSize utils.cpp:2359-2385 + VPU::getTotalCMXSize attributes.cpp:147-160, the simple no-SubView arm :1163-1175) + :1210-1786 (DDRToDDRCopy: isDDR2DDRCopyInput :1222-1263 / removeDDR2DDRCopyInput :1505-1519 + isDDR2DDRConcatInput :1427-1517 / removeDDR2DDRConcatInput :1704-1753)"
     }
     fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         // the greedy fixpoint (applyPatternsAndFoldGreedily)
@@ -146,14 +154,19 @@ fn is_excluded_user(ctx: &IrContext, op: OpId) -> bool {
     false
 }
 
-/// `CMXToCMXCopy` (:970-1179), the SIMPLE no-SubView arm (:1163-1175):/// a CMX→CMX Copy with EQUAL input/output types and a compatible input
+/// `CMXToCMXCopy` (:970-1179), the isInputCompatible arm (:1028-1066)
+/// + the SIMPLE no-SubView arm (:1163-1175):/// a CMX→CMX Copy with EQUAL input/output types and a compatible input
 /// is removed — every user of the copy's output reads the input
 /// directly (`replaceAllUsesWith(copyOp.getOutput(), copyOp.getInput())`
-/// + erase). isInputCompatible (:1028-1067): the SubView-input CMX-OOM
-/// check and the dynamic_tile SW-kernel-user check — neither is the
-/// corpus form (the copy input is a view over a task output or the
-/// task output itself). The SubView-output concat arm (:1086-1161) and
-/// the distributed arms are LOUD (no corpus member carries them).
+/// + erase). isInputCompatible (:1028-1066, the LFM round-15
+/// translation): a SubView input runs the CMX-OOM check — the per-user
+/// `VPUIP::getRequiredCMXSize` (utils.cpp:2359-2385, the
+/// returnNonViewLikeType walk) minus the copy input's size plus the
+/// SubView SOURCE's size vs `VPU::getTotalCMXSize` (attributes.cpp:
+/// 147-160, the trace-pinned 1,471,472 B); a dynamic_tile SW-kernel
+/// user keeps the copy (the runtime-shaped-tile class,
+/// sw_utils.cpp:457-461). The SubView-output concat arm (:1086-1161)
+/// and the distributed arms are LOUD (no corpus member carries them).
 /// MNIST2 RECONCILE: this lands with the CopyOpSequence reduce — the
 /// inter-task CMX→DDR→CMX bounce folds to ONE CMX→CMX copy which this
 /// arm then eliminates (the reference's final direct task-to-task
@@ -168,7 +181,56 @@ fn cmx_to_cmx_copy(ctx: &mut IrContext, copy: OpId) -> Result<bool, PassError> {
     if !(in_ty.mem_kind == MemoryKind::CMX_NN && out_ty.mem_kind == MemoryKind::CMX_NN) {
         return Ok(false);
     }
-    // the copySubView arm (:1086-1161) — the CMX Concat case: the
+    // (no DistributedCast producer exists on this substrate — the
+    // :1017 distributedCast is null; the distributed
+    // isDistributedInOutCompatible arm :1067-1068 stays unreachable,
+    // hasDistributedOperand false throughout)
+    //
+    // isInputCompatible (:1028-1066) — the non-distributed arm: the
+    // SubView-input CMX-OOM check + the dynamic_tile SW-kernel-user
+    // gate. If the copy folds, every user of its output reads the
+    // SubView result instead — the SubView's SOURCE buffer stays
+    // resident in CMX, so each user's demand must still fit
+    let mut is_input_compatible = true;
+    if let Some(def) = ctx.defining_op(input) {
+        if ctx.op(def).name == OpName::new("VPUIP", "SubView") {
+            // :1036-1039 — newInputCmxSize = the SubView SOURCE type's
+            // total alloc size (the full backing buffer, NOT the window)
+            let new_input_cmx_size = ctx
+                .value(ctx.op(def).operands[0])
+                .ty
+                .total_alloc_size_span() as i64;
+            for u in ctx.users(ctx.op(copy).results[0]) {
+                let mut required_cmx = get_required_cmx_size(ctx, u);
+                required_cmx -= in_ty.total_alloc_size_span() as i64;
+                required_cmx += new_input_cmx_size;
+                if required_cmx > TOTAL_CMX_SIZE {
+                    is_input_compatible = false;
+                    break;
+                }
+            }
+        }
+    }
+    // :1053-1064 — TileOp's required CMX is always bigger than
+    // CopyOp's; a dynamic_tile SW-kernel user keeps the copy (the
+    // runtime-shaped-tile class — compile-time shapes coincide, the
+    // runtime ones do not)
+    'tile: for &r in &ctx.op(copy).results.clone() {
+        for u in ctx.users(r) {
+            if ctx.op(u).name == OpName::new("VPUIP", "SW.Kernel") {
+                // getSwKernelEntryName(swKernelOp) == "dynamic_tile"
+                // (sw_utils.cpp:457-461) — the substrate's
+                // kernel_function Str form is "@VPU.SW::@dynamic_tile"
+                if let Some(sym) = ctx.get_attr(u, "kernel_function").and_then(|a| a.as_str()) {
+                    if sym.contains("dynamic_tile") {
+                        is_input_compatible = false;
+                        break 'tile;
+                    }
+                }
+            }
+        }
+    }
+    // the copySubView arm (:1086-1186) — the CMX Concat case: the
     // copy's output_buff is a SubView of the concat master buffer;
     // the parent NCE writes the window directly and the Copy
     // disappears (the non-distributed form — the LLM graph's; the
@@ -178,33 +240,8 @@ fn cmx_to_cmx_copy(ctx: &mut IrContext, copy: OpId) -> Result<bool, PassError> {
             return cmx_to_cmx_copy_sub_view(ctx, copy, copy_sub_view);
         }
     }
-    // isInputCompatible (:1028-1067): a SubView input needs the CMX-OOM
-    // check (loud — not the corpus form); a dynamic_tile SW-kernel user
-    // blocks (none on the corpus)
-    if let Some(def) = ctx.defining_op(input) {
-        if ctx.op(def).name == OpName::new("VPUIP", "SubView") {
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "CMXToCMXCopy's SubView-input CMX-OOM check fires at '{:?}' \
-                     (optimize_copies.cpp:1033-1051) — not translated on this substrate",
-                    ctx.op(copy).loc
-                ),
-            });
-        }
-    }
-    for u in ctx.users(ctx.op(copy).results[0]) {
-        if ctx.op(u).name == OpName::new("VPUIP", "SW.Kernel") {
-            // the dynamic_tile gate (:1054-1064) — the kernel entry name
-            if let Some(sym) = ctx.get_attr(u, "kernel_function").and_then(|a| a.as_str()) {
-                if sym.contains("dynamic_tile") {
-                    return Ok(false);
-                }
-            }
-        }
-    }
-    // :1163-1165 — the equal-type gate
-    if in_ty != out_ty {
+    // :1163-1165 — the equal-type + compatible gate
+    if in_ty != out_ty || !is_input_compatible {
         return Ok(false);
     }
     // replaceAllUsesWith(output, input) + erase (:1166-1168)
@@ -1337,6 +1374,320 @@ mod tests {
     #[test]
     fn is_a_named_pass() {
         assert_eq!(OptimizeCopiesPass.name(), PASS);
+    }
+
+    /// MemRefNDTypeInterface::getTotalAllocSize (type_interfaces.cpp:
+    /// 588-655) — the STRIDE-SPAN reach: a strided window counts its
+    /// full span, not the compact product; a 0 major-most stride (a
+    /// broadcast view) is size 0.
+    #[test]
+    fn total_alloc_size_span_counts_the_stride_reach() {
+        use crate::vpux::ir::types::Strides;
+        let compact = NdType::new(
+            Shape(vec![2, 2]),
+            DimsOrder::from_num_dims(2),
+            ElemType::F16,
+            MemoryKind::CMX_NN,
+        );
+        // compact: 2x2 F16 = 8 B; span == compact on compact strides
+        assert_eq!(compact.total_alloc_size(), 8);
+        assert_eq!(compact.total_alloc_size_span(), 8);
+        // strided: the window [2,2] rides a [4,2] backing buffer
+        // (logical strides in bits: [4*16, 16]) — the reach is
+        // 16 + 1*64 + 1*16 = 96 bits = 12 B
+        let strided = NdType {
+            strides: Some(Strides::from(vec![4 * 16, 16])),
+            ..compact.clone()
+        };
+        assert_eq!(strided.total_alloc_size(), 8);
+        assert_eq!(strided.total_alloc_size_span(), 12);
+        // broadcast major dim: the major-most stride is 0 -> size 0
+        let broadcast = NdType {
+            strides: Some(Strides::from(vec![0, 16])),
+            ..compact.clone()
+        };
+        assert_eq!(broadcast.total_alloc_size_span(), 0);
+    }
+
+    /// The ViewLikeOpInterface view-source dispatch (ops.td + the
+    /// per-op getViewSource implementations): the plain views read
+    /// operand 0; Copy/ConcatView (the LayerOp members) read their
+    /// OUTPUT-SIDE operand; a non-member reads None.
+    #[test]
+    fn view_like_view_source_dispatches_per_class() {
+        use crate::vpux::backend::vpux_ip::ops::view_like_view_source;
+        let mut ctx = IrContext::default();
+        let block = ctx.module_block();
+        let ty = NdType::new(
+            Shape(vec![4, 4]),
+            DimsOrder::C,
+            ElemType::F16,
+            MemoryKind::CMX_NN,
+        );
+        let mk = |ctx: &mut IrContext, name: (&str, &str), ops: Vec<ValueId>| {
+            let op = create_op_at(
+                ctx,
+                OpName::new(name.0, name.1),
+                ops,
+                vec![ty.clone()],
+                None,
+                InsertPos::BlockEnd(block),
+            );
+            ctx.op(op).results[0]
+        };
+        let a = mk(&mut ctx, ("memref", "alloc"), vec![]);
+        let b = mk(&mut ctx, ("memref", "alloc"), vec![]);
+        // SubView: operand 0
+        let sv = mk(&mut ctx, ("VPUIP", "SubView"), vec![a]);
+        let sv_op = ctx.defining_op(sv).unwrap();
+        assert_eq!(view_like_view_source(&ctx, sv_op), Some(a));
+        // Copy: the OUTPUT-SIDE operand (getLayerViewSource,
+        // ops_interfaces.cpp:266-274) — operand 1, the output_buff
+        let copy = mk(&mut ctx, ("VPUIP", "Copy"), vec![sv, b]);
+        let copy_op = ctx.defining_op(copy).unwrap();
+        assert_eq!(view_like_view_source(&ctx, copy_op), Some(b));
+        // ConcatView: getOutputBuff() (ops.td:1684-1687) — the LAST
+        // operand
+        let cv = mk(&mut ctx, ("VPUIP", "ConcatView"), vec![copy, a]);
+        let cv_op = ctx.defining_op(cv).unwrap();
+        assert_eq!(view_like_view_source(&ctx, cv_op), Some(a));
+        // a non-member (the MultiView NCEClusterTask / a plain alloc):
+        // None — the walk stops
+        let nce = mk(&mut ctx, ("VPUIP", "NCEClusterTask"), vec![cv, b]);
+        let nce_op = ctx.defining_op(nce).unwrap();
+        assert_eq!(view_like_view_source(&ctx, nce_op), None);
+    }
+
+    /// The isInputCompatible SubView-input CMX-OOM check
+    /// (optimize_copies.cpp:1028-1051) over the walk's own firing
+    /// form: ConcatView(CMX) -> SubView([1] window) -> Copy(CMX2CMX,
+    /// the output buffer carrying the SAME strided window type) ->
+    /// SW.Kernel user. The demand (the kernel's CMX operands, the
+    /// Copy walked to its output buffer) minus the window's size plus
+    /// the SubView SOURCE's size fits the total CMX — the copy folds
+    /// and the kernel reads the SubView result.
+    #[test]
+    fn cmx_to_cmx_copy_subview_input_folds_when_demand_fits() {
+        let mut ctx = IrContext::default();
+        let block = ctx.module_block();
+        let mk4 = |n: i64, kind: MemoryKind| {
+            NdType::new(
+                Shape(vec![1, 1, 1, n]),
+                DimsOrder::NCHW,
+                ElemType::I32,
+                kind,
+            )
+        };
+        let cmx1152 = mk4(1152, MemoryKind::CMX_NN);
+        // the [1,1,1,1] window type RIDING the [1,1,1,1152] buffer —
+        // the strides the SubView keeps from its source (the equal-type
+        // gate compares the whole type; a compact output buffer would
+        // decline there, the copySubView arm's NCE gate never reaching
+        // this arm's fold)
+        let src_strides = cmx1152.get_strides();
+        let cmx1_strided = NdType {
+            strides: Some(src_strides.clone()),
+            ..mk4(1, MemoryKind::CMX_NN)
+        };
+        let f16cmx1 = NdType::new(
+            Shape(vec![1, 1, 1, 1]),
+            DimsOrder::NCHW,
+            ElemType::F16,
+            MemoryKind::CMX_NN,
+        );
+        let mk = |ctx: &mut IrContext, name: (&str, &str), ops: Vec<ValueId>, res: Vec<NdType>| {
+            create_op_at(
+                ctx,
+                OpName::new(name.0, name.1),
+                ops,
+                res,
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        // the source concat's output buffer + the window over it
+        let src_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx1152.clone()]);
+        let src_buff = ctx.op(src_alloc).results[0];
+        let cv = mk(
+            &mut ctx,
+            ("VPUIP", "ConcatView"),
+            vec![src_buff],
+            vec![cmx1152.clone()],
+        );
+        let cv_res = ctx.op(cv).results[0];
+        let sv = mk(
+            &mut ctx,
+            ("VPUIP", "SubView"),
+            vec![cv_res],
+            vec![cmx1_strided.clone()],
+        );
+        ctx.set_attr(
+            sv,
+            "static_offsets",
+            Attribute::IntArray(vec![0, 0, 0, 1151]),
+        );
+        ctx.set_attr(sv, "static_sizes", Attribute::IntArray(vec![1, 1, 1, 1]));
+        let sv_res = ctx.op(sv).results[0];
+        // the CMX2CMX copy: input = the SubView result, output_buff =
+        // a [1,1,1,1] CMX buffer of the SAME strided type
+        let out_alloc = mk(
+            &mut ctx,
+            ("memref", "alloc"),
+            vec![],
+            vec![cmx1_strided.clone()],
+        );
+        let out_buff = ctx.op(out_alloc).results[0];
+        let copy = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![sv_res, out_buff],
+            vec![cmx1_strided.clone()],
+        );
+        let copy_res = ctx.op(copy).results[0];
+        // the user: an SW.Kernel reading the copy result (both CMX)
+        let k_out_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![f16cmx1.clone()]);
+        let k_out = ctx.op(k_out_alloc).results[0];
+        let kernel = mk(
+            &mut ctx,
+            ("VPUIP", "SW.Kernel"),
+            vec![copy_res, k_out],
+            vec![f16cmx1.clone()],
+        );
+        let changed = cmx_to_cmx_copy(&mut ctx, copy).expect("the arm runs");
+        assert!(changed, "the demand fits — the copy folds");
+        // the kernel now reads the SubView result; the copy is gone
+        assert_eq!(ctx.op(kernel).operands[0], sv_res);
+        assert!(ctx.users(sv_res).contains(&kernel));
+        let ops = ctx.block(block).ops.clone();
+        assert!(!ops.contains(&copy));
+    }
+
+    /// The OOM side of the same check: a SubView source LARGER than
+    /// the total CMX makes the post-fold demand exceed
+    /// VPU::getTotalCMXSize — the copy is kept (isInputCompatible
+    /// false, :1043-1048).
+    #[test]
+    fn cmx_to_cmx_copy_subview_input_keeps_copy_when_demand_exceeds() {
+        let mut ctx = IrContext::default();
+        let block = ctx.module_block();
+        // [1,1,1,2,000,000] I32 = 8,000,000 B > the 1,471,472-B CMX
+        let mk4 = |n: i64, kind: MemoryKind| {
+            NdType::new(
+                Shape(vec![1, 1, 1, n]),
+                DimsOrder::NCHW,
+                ElemType::I32,
+                kind,
+            )
+        };
+        let cmx_big = mk4(2_000_000, MemoryKind::CMX_NN);
+        let cmx1 = mk4(1, MemoryKind::CMX_NN);
+        let f16cmx1 = NdType::new(
+            Shape(vec![1, 1, 1, 1]),
+            DimsOrder::NCHW,
+            ElemType::F16,
+            MemoryKind::CMX_NN,
+        );
+        let mk = |ctx: &mut IrContext, name: (&str, &str), ops: Vec<ValueId>, res: Vec<NdType>| {
+            create_op_at(
+                ctx,
+                OpName::new(name.0, name.1),
+                ops,
+                res,
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        let src_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx_big.clone()]);
+        let src_buff = ctx.op(src_alloc).results[0];
+        let sv = mk(
+            &mut ctx,
+            ("VPUIP", "SubView"),
+            vec![src_buff],
+            vec![cmx1.clone()],
+        );
+        let sv_res = ctx.op(sv).results[0];
+        let out_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx1.clone()]);
+        let out_buff = ctx.op(out_alloc).results[0];
+        let copy = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![sv_res, out_buff],
+            vec![cmx1.clone()],
+        );
+        let copy_res = ctx.op(copy).results[0];
+        let k_out_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![f16cmx1.clone()]);
+        let k_out = ctx.op(k_out_alloc).results[0];
+        let kernel = mk(
+            &mut ctx,
+            ("VPUIP", "SW.Kernel"),
+            vec![copy_res, k_out],
+            vec![f16cmx1.clone()],
+        );
+        let changed = cmx_to_cmx_copy(&mut ctx, copy).expect("the arm runs");
+        assert!(
+            !changed,
+            "the demand exceeds the total CMX — the copy stays"
+        );
+        // the kernel still reads the copy's result
+        assert_eq!(ctx.op(kernel).operands[0], copy_res);
+        let ops = ctx.block(block).ops.clone();
+        assert!(ops.contains(&copy));
+    }
+
+    /// The dynamic_tile gate (:1053-1064): an SW.Kernel user whose
+    /// entry is dynamic_tile keeps the copy even when the demand fits
+    /// (the runtime-shaped-tile class).
+    #[test]
+    fn cmx_to_cmx_copy_dynamic_tile_user_keeps_copy() {
+        let mut ctx = IrContext::default();
+        let block = ctx.module_block();
+        let cmx1 = NdType::new(
+            Shape(vec![1, 1, 1, 1]),
+            DimsOrder::NCHW,
+            ElemType::I32,
+            MemoryKind::CMX_NN,
+        );
+        let f16cmx1 = NdType::new(
+            Shape(vec![1, 1, 1, 1]),
+            DimsOrder::NCHW,
+            ElemType::F16,
+            MemoryKind::CMX_NN,
+        );
+        let mk = |ctx: &mut IrContext, name: (&str, &str), ops: Vec<ValueId>, res: Vec<NdType>| {
+            create_op_at(
+                ctx,
+                OpName::new(name.0, name.1),
+                ops,
+                res,
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        let a = mk(&mut ctx, ("memref", "alloc"), vec![], vec![cmx1.clone()]);
+        let a_res = ctx.op(a).results[0];
+        let copy = mk(
+            &mut ctx,
+            ("VPUIP", "Copy"),
+            vec![a_res, a_res],
+            vec![cmx1.clone()],
+        );
+        let copy_res = ctx.op(copy).results[0];
+        let k_out_alloc = mk(&mut ctx, ("memref", "alloc"), vec![], vec![f16cmx1.clone()]);
+        let k_out = ctx.op(k_out_alloc).results[0];
+        let kernel = mk(
+            &mut ctx,
+            ("VPUIP", "SW.Kernel"),
+            vec![copy_res, k_out],
+            vec![f16cmx1.clone()],
+        );
+        ctx.set_attr(
+            kernel,
+            "kernel_function",
+            crate::vpux::ir::Attribute::Str("@VPU.SW::@dynamic_tile".into()),
+        );
+        let changed = cmx_to_cmx_copy(&mut ctx, copy).expect("the arm runs");
+        assert!(!changed, "a dynamic_tile user keeps the copy");
+        assert_eq!(ctx.op(kernel).operands[0], copy_res);
     }
 
     /// The MILE-48 root form (the rotary pad_filter cluster's Expand
