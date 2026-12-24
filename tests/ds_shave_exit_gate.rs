@@ -548,17 +548,26 @@ fn shave_exit_census_gate() {
              the (j.36b) no-op must hold (PASS with zero census delta)"
         );
     }
-    // MILE-33: BT3's classification closure — WrapWithPermuteAsNNDMA
-    // is a member-probe no-op on the reference's own LLM graph ((j.38):
-    // the ds33-wwp-{before,after}.ir censuses byte-identical)
+    // LFM ROUND 21: BT3 TRANSLATED — WrapWithPermuteAsNNDMA now runs
+    // (the (j.38) correction: the DS-era member-probe no-op was
+    // DS-only — the naming-artifact trap, twice proven; the LFM graph
+    // FIRES the FP16 arm once). The (j.38) no-op is PROVEN ON OUR
+    // SIDE TOO: the member PASSES with ZERO census delta on the
+    // DeepSeek graph — its single rotary pad_filter Expand
+    // (pads_end=[15,0,0,0]) declines at hasPadAndPadAtChannel, every
+    // SwKernel declines the kind gates, and no PermuteDMA exists at
+    // BT3-entry.
     {
         let row = stdout2
             .lines()
             .find(|l| l.contains("[BT  3]"))
             .unwrap_or("");
         assert!(
-            row.contains("no-op-proven"),
-            "the BT3 classification closure regressed ({row:?})"
+            row.contains("[BT  3] PASS VPUIP.WrapWithPermuteAsNNDMA")
+                && !row.contains("[-")
+                && !row.contains("[+"),
+            "the BT3 member regressed on the DeepSeek graph ({row:?}) — the (j.38) \
+             no-op must hold (PASS with zero census delta)"
         );
     }
     assert!(

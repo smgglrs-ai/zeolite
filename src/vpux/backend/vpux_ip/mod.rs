@@ -66,6 +66,14 @@ pub mod optimize_parallel_copies;
 // the DS md5 no-op was DS-only; the LFM graph fires the
 // OptimizeDDR2DDRCopyInputsOfConcatView arm 16x)
 pub mod optimize_concat_view_copies;
+// LFM ROUND 21 (THE (j.38) CORRECTION): BT3 — the layer-0 conv-add
+// Expand -> ExpandDMA fusion (the LFM graph FIRES FuseExpandWithCopy's
+// FP16 arm; the DS-era member-probe no-op was DS-only — the naming-
+// artifact trap, twice proven)
+pub mod wrap_with_permute_as_nndma;
+// LFM ROUND 21: the ExpandDMA descriptor/port stamping (the
+// dma-unrolling member — the downstream of BT3's product)
+pub mod unroll_expand_dma;
 // MILE-31 (b): the DDR2DDR-copy-into-concat fusion (the (j.36)
 // family continuation — fuse_ddr_copies_into_concats.cpp, 176 l)
 pub mod fuse_ddr_copies_into_concats;

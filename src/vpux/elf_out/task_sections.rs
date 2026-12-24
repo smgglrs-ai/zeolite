@@ -752,6 +752,58 @@ fn dma_transaction_pattern(ctx: &IrContext, v: ValueId) -> (Vec<u64>, Vec<u64>) 
     reduce_dims_for_dma(mem_shape, mem_strides, elem_bits)
 }
 
+/// The ExpandDMA's OUTPUT-side transaction
+/// (getDMATransactionFromExpand, VPUIP/utils/dma_utils.cpp:75-114):
+/// the pads_begin all-zero gate (:80-84 — the reference THROWS on
+/// padding at begin), then the output type with the pad axis' extent
+/// reduced by the pad over the ORIGINAL strides
+/// (changeShapeAndKeepStrides :20-32 — `originalStrides =
+/// type.getStrides()` then changeShape + changeStrides), then the
+/// plain reduceDimsForDma. The SRC side is the input's own plain
+/// pattern (the generic arm above — :87-91).
+fn expand_dma_dst_transaction_pattern(
+    ctx: &IrContext,
+    inner: OpId,
+    dst: ValueId,
+) -> (Vec<u64>, Vec<u64>) {
+    let ty = ctx.value(dst).ty.clone();
+    let pads_begin: Vec<i64> = ctx
+        .get_attr(inner, "pads_begin")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    assert!(
+        pads_begin.iter().all(|&p| p == 0),
+        "ExpandDMA doesn't support padding at begin! (dma_utils.cpp:80-84)"
+    );
+    let pads_end: Vec<i64> = ctx
+        .get_attr(inner, "pads_end")
+        .and_then(|a| a.as_int_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let pad_axis = pads_end.iter().position(|&p| p > 0);
+    let (mem_shape, mem_strides) = match pad_axis {
+        Some(a) if a < ty.shape.raw().len() => {
+            let mut shape = ty.shape.raw().to_vec();
+            assert!(
+                shape[a] > pads_end[a],
+                "Can't subtract padding from shape! (dma_utils.cpp:102)"
+            );
+            shape[a] -= pads_end[a];
+            let mut reduced = ty.clone();
+            reduced.shape = crate::vpux::ir::types::Shape::new(shape);
+            reduced.strides = Some(ty.get_strides());
+            (reduced.mem_shape(), reduced.get_mem_strides())
+        }
+        _ => (ty.mem_shape(), ty.get_mem_strides()),
+    };
+    reduce_dims_for_dma(
+        mem_shape.iter().map(|&d| d.max(0) as u64).collect(),
+        mem_strides.iter().map(|&b| b as u64).collect(),
+        ty.elem_type.bit_width() as u64,
+    )
+}
+
 /// ZDEC8 RECONCILE: the reduce walk split out over explicit
 /// (mem_shape, mem_strides, elem_bits) — the PermuteDMA arm feeds the
 /// PERMUTED mem dims/strides (getDMATransactionFromPermutation,
@@ -1746,6 +1798,18 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                         .map(|a| a.to_vec())
                         .unwrap_or_default();
                     permute_dma_transaction_patterns(ctx, src, dst, &mem_perm).1
+                } else if inner_name == "ExpandDMA" {
+                    // ExpandDMATransactionAttr::getDMATransaction's
+                    // OUTPUT side (getDMATransactionFromExpand,
+                    // VPUIP/utils/dma_utils.cpp:75-114): the output
+                    // type with the pad axis' extent REDUCED by the
+                    // pad, the ORIGINAL strides KEPT
+                    // (changeShapeAndKeepStrides :20-32) — the
+                    // expanded tail stays UNWRITTEN (the hardware-
+                    // padded DMA's own semantics; the golden's
+                    // `_25693` task is the bare 2-B window). LFM
+                    // ROUND 21 — the BT3 product's emit arm.
+                    expand_dma_dst_transaction_pattern(ctx, inner, dst)
                 } else {
                     dma_transaction_pattern(ctx, dst)
                 };

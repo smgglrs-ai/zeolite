@@ -47,6 +47,7 @@
 //! Upsampling/Expand, :556-1000) never fire on the corpus — their
 //! forms error loudly by name.
 
+use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -316,6 +317,74 @@ fn satisfies_optimized_mem_permute(
     false
 }
 
+/// `isSplitNeededForPermuteDMA` (convert_to_dma_utils.cpp:516-524):
+/// the merged mem perm against the 8 split-needed DimsOrders. LFM
+/// ROUND 21: made pub(crate) — WrapWithPermuteAsNNDMA's MemPermute
+/// gate chains consume the same predicate (:148-151 of
+/// wrap_with_permute_as_nndma.cpp).
+// LFM ROUND 21 (BT3): the comparison form — the reference compares
+// `getPermuteDMAMergedMemPerm`'s AffineMap against
+// `DimsOrder::X.toAffineMap(ctx)`; both are
+// getPermutationMap(permutation-indices) maps (dims_order.cpp:282-288),
+// so the equality is the index-array equality below (our
+// merged_mem_perm returns exactly getPermutationMap(sortIndex(merged))
+// 's index array).
+pub(crate) fn is_split_needed_for_permute_dma(in_ty: &NdType, perm: &[i64]) -> bool {
+    use crate::vpux::ir::types::DimsOrder;
+    let in_shape = in_ty.shape.raw();
+    let order_perm: Vec<i64> = in_ty.order.to_permutation().iter().map(|d| d.0).collect();
+    let mem_shape: Vec<i64> = order_perm.iter().map(|&d| in_shape[d as usize]).collect();
+    let merged = merged_mem_perm(&mem_shape, perm);
+    // dims_order.cpp:30-70 — the 8 split-needed orders with their codes
+    const SPLIT_NEEDED: &[(u64, usize)] = &[
+        (0x321, 3),  // WHC
+        (0x1324, 4), // NHCW
+        (0x3214, 4), // HCNW
+        (0x1432, 4), // NWHC
+        (0x2413, 4), // CWNH
+        (0x3142, 4), // HNWC
+        (0x3241, 4), // HCWN
+        (0x2143, 4), // CNWH
+    ];
+    SPLIT_NEEDED.iter().any(|&(code, _ndims)| {
+        DimsOrder::from_code(code)
+            .map(|order| {
+                let order_indices: Vec<i64> = order.to_permutation().iter().map(|d| d.0).collect();
+                merged == order_indices
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// `getPermuteDMASubInputShapes(...).has_value()`
+/// (convert_to_dma_utils.cpp:401-421) — the sub-shape existence gate:
+/// getPermuteDMAInputShape + doesPermuteHaveSubByteStride +
+/// computeDMASubShape. LFM ROUND 21: made pub(crate) — BT3's
+/// isLegalConvertToDMA (the legality half of the ConvertToDMA gate
+/// pair; the SwKernel arm :790-812) consumes the same chain.
+pub(crate) fn permute_dma_sub_input_shapes_exist(
+    in_ty: &NdType,
+    out_ty: &NdType,
+    perm: &[i64],
+) -> bool {
+    let in_shape = in_ty.shape.raw();
+    let out_shape = out_ty.shape.raw();
+    if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
+        return false;
+    }
+    let order_perm: Vec<i64> = in_ty.order.to_permutation().iter().map(|d| d.0).collect();
+    let Some(new_input_shape) = permute_dma_input_shape(&in_shape, &order_perm, &out_shape, perm)
+    else {
+        return false;
+    };
+    if does_permute_have_sub_byte_stride(in_ty.elem_type.bit_width() as u32) {
+        return false;
+    }
+    let mem_shape: Vec<i64> = order_perm.iter().map(|&d| in_shape[d as usize]).collect();
+    let num_plane_dim = permute_dma_num_plane_dim(&mem_shape, perm);
+    !compute_dma_sub_shape(&new_input_shape, num_plane_dim, DMA_PORT_COUNT).is_empty()
+}
+
 /// `isBeneficialForUsingPermuteDMA` (:220-242).
 // ZDEC8 RECONCILE: made pub(crate) — TileActShaveKernelTask's reorder
 // arm consumes the same gate (tile_act_shave_kernel_task.cpp:845-846)
@@ -342,17 +411,7 @@ pub(crate) fn is_beneficial_for_using_permute_dma(
     // non-distributed on the corpus (no DistributedBufferType exists
     // on this substrate — the distributed arms are the recorded gap)
     // the sub-shape chain (:401-423)
-    let order_perm: Vec<i64> = in_ty.order.to_permutation().iter().map(|d| d.0).collect();
-    let Some(new_input_shape) = permute_dma_input_shape(&in_shape, &order_perm, &out_shape, perm)
-    else {
-        return false;
-    };
-    if does_permute_have_sub_byte_stride(in_ty.elem_type.bit_width() as u32) {
-        return false;
-    }
-    let mem_shape: Vec<i64> = order_perm.iter().map(|&d| in_shape[d as usize]).collect();
-    let num_plane_dim = permute_dma_num_plane_dim(&mem_shape, perm);
-    !compute_dma_sub_shape(&new_input_shape, num_plane_dim, DMA_PORT_COUNT).is_empty()
+    permute_dma_sub_input_shapes_exist(in_ty, out_ty, perm)
 }
 
 /// `isTileSwKernel` (convert_to_dma_utils.cpp:1132-1145): the kernel

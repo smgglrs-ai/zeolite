@@ -438,6 +438,11 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // config — auto_padding_utils.cpp:66-82), one cluster, offsets [0]
     let oc_count = num_entries / NUM_ELEM_PER_OC;
     let compression_was = compression.is_some();
+    // LFM ROUND 21 (the CSE identity): the transform's params are
+    // captured BEFORE the arm consumes the numElems vec — the chain
+    // key embeds them (the reference's ContentAttr carries the
+    // SparsityCompressionAttr, numElems + alignment together)
+    let compression_key: Option<Vec<i64>> = compression.clone();
     if let Some(num_elems) = compression {
         // the compression arm (:308-337): the per-OC align'd steps
         let mut ptr_offset: i64 = 0;
@@ -528,18 +533,38 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     if let Some(key) = ctx.get_attr(table_const, "swizzlingKey").cloned() {
         ctx.set_attr(new_const, "swizzlingKey", key);
     }
-    // THE CSE KEY (mile-34): the reference's patch product carries a
-    // real ContentAttr (the source chain + the RelocateWeightsTable
-    // transform) — two tasks patching the SAME shared source with the
-    // same relocate parameters produce IDENTICAL ContentAttrs, and the
-    // hardware-adaptation canonicalizer's OperationFolder MERGES them
-    // (pipelines.cpp:38-39/:46 — the [2,128]/[2,1152] MatMul tables:
-    // the reference's ONE shared patched const fetched by ~26 per-layer
-    // DMAs). This substrate's key is the structural fnv over the
-    // patched bytes (content_attr_of's DENSE-ATTR regime) — stamped
-    // as `content` so the folder sees it; `content_bytes` stays for
-    // the byte-window consumers.
+    // THE CSE IDENTITY (mile-34 → LFM ROUND 21): the reference's patch
+    // product carries the COMPOSED ContentAttr —
+    // `cstOp.getContentAttr().transform().relocateWeightsTablePointers(
+    // weightsPtrPerCluster, sparsityPtr, ShapeRef(offsets),
+    // weightTableSize, weightsElemBitSize, weightsCompression,
+    // channelOffset, originalOC)` (patch_weights_table.cpp:145-152) —
+    // and the OperationFolder merges on the FULL-CHAIN equality (the
+    // ContentAttr's base + every transform's params), NOT on the
+    // materialized bytes: two products over the same source with the
+    // same relocate params merge (the golden's shared tables), while
+    // two products whose CHAINS differ never merge even when their
+    // patched bytes coincide (the golden's SDPA class carries 8
+    // distinct tables over 6 byte-classes — byte-equal slots at
+    // distinct pool positions, the r20 pool decode's own evidence).
+    // The mile-34 byte-fnv key (the patched bytes as `content`)
+    // over-merged that class (ours 3 vs the golden's 8 on the LFM
+    // graph). The chain key = the source's own identity (its recorded
+    // fold chain, or — for a chainless source — its RESOURCE id) +
+    // the relocate params, exactly derived_content_attr's form;
+    // `content` stays as the payload bytes for the byte-window
+    // consumers (the same form the fold products carry).
+    let identity = crate::vpux::passes::canonicalizer::derived_content_attr(
+        ctx,
+        table_const,
+        format!(
+            "relocate_weights_table::ptr={weights_ptr_val},sparsity={sparsity_ptr},\
+             size={table_size},bits={weights_elem_bit_size},comp={compression_key:?},\
+             align={alignment},ch=0,oc=0"
+        ),
+    );
     ctx.set_attr(new_const, "content", Attribute::Bytes(shared));
+    ctx.set_attr(new_const, "content_attr", identity);
     let old_result = ctx.op(table_const).results[0];
     let new_result = ctx.op(new_const).results[0];
     // cstLoadOp->setOperand(0, newConstOp.getOutput())

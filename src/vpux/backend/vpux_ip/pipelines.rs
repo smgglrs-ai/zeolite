@@ -174,11 +174,12 @@ pub fn build_dma_unrolling_pipeline() -> Vec<BackendEntry> {
             "dialect/VPUIP/transforms/passes/unroll_upsampling_dma.cpp",
             6,
         ),
-        gap(
-            "VPUIP.UnrollExpandDMA",
-            "dialect/VPUIP/transforms/passes/unroll_expand_dma.cpp",
-            6,
-        ),
+        // LFM ROUND 21: UnrollExpandDMA TRANSLATED — the ExpandDMA
+        // descriptor/port stamping (BT3's product's downstream; the
+        // UnrollDMAAnalysis gate + the SingleCluster arm)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::unroll_expand_dma::UnrollExpandDMAPass,
+        )),
         gap(
             "VPUIP.UnrollPerAxisTileDMA",
             "dialect/VPUIP/transforms/passes/unroll_per_axis_tile_dma.cpp",

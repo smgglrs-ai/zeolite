@@ -188,12 +188,19 @@ pub fn build_vpuip_default_hw_pipeline_40xx(
     v.push(BackendEntry::Pass(Box::new(
         crate::vpux::backend::vpux_ip::move_pure_view_op_before_copy::MovePureViewOpBeforeCopyPass,
     )));
-    // :73-75 — WrapWithPermuteAsNNDMA (enableOpsAsDMA = true)
+    // :73-75 — WrapWithPermuteAsNNDMA (enableOpsAsDMA = true) —
+    // TRANSLATED (LFM ROUND 21, the (j.38) correction): the LFM graph
+    // FIRES FuseExpandWithCopy's FP16 arm — the layer-0 conv-add
+    // Expand -> ONE VPUIP.ExpandDMA (the reference's own r21-wwp-probe
+    // BEFORE/AFTER + LOG_TRACE census: 1 firing, [−1 Expand, −1 Copy,
+    // +1 ExpandDMA, −1 memref.alloc]); the DS-era member-probe no-op
+    // was DS-only (the naming-artifact trap, twice proven — the
+    // DeepSeek graph's single rotary Expand declines at
+    // hasPadAndPadAtChannel)
     if options.enable_ops_as_dma {
-        v.push(gap(
-            "VPUIP.WrapWithPermuteAsNNDMA",
-            "dialect/VPUIP/transforms/passes/wrap_with_permute_as_nn_dma.cpp",
-        ));
+        v.push(BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::wrap_with_permute_as_nndma::WrapWithPermuteAsNNDMAPass,
+        )));
     }
     v.push(gap(
         "VPUIP.OptimizeExpandSubview",
