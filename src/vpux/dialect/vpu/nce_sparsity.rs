@@ -874,16 +874,21 @@ pub fn align_depth_wise_weights_tensor(
             Some(loc.to_string()),
             pos,
         );
-        ctx.set_attr(
-            pad_const,
-            "content",
-            Attribute::Opaque(format!("Content(Content({} bytes @ 0))", pad_bytes.len())),
-        );
-        ctx.set_attr(
-            pad_const,
-            "content_bytes",
-            Attribute::Bytes(pad_bytes.into()),
-        );
+        // `Const::DeclareOp::create(builder, loc, padType,
+        // ContentAttr::get(padAttr))` (:371-372) — a DENSE content attr,
+        // not an opaque byte window. Load-bearing for the
+        // OperationFolder's constant CSE (GreedyPatternRewriteDriver
+        // :845-855 insertKnownConstant — const.Declare is ConstantLike):
+        // the folder keys every such const on its content identity, so
+        // the per-site [OC, padding, 1, 1] zero pads merge onto ONE per
+        // (shape, elem) class at the next canonicalizer — the
+        // LowerIE2VPU member-4 canonicalizer (conversion/pipelines.cpp
+        // :32) that turns the reference's 36 per-site pads into the
+        // shared pair its DHW-2 entry carries (r19-dhw2-bisect: cst_1688
+        // [8192x15x1x1] + cst_1720 [2048x15x1x1]). The Opaque print
+        // form kept the consts CSE-opaque — 36 surviving pads, the
+        // blob's +4.85 MB const-pool excess class.
+        ctx.set_attr(pad_const, "content", Attribute::Bytes(pad_bytes.into()));
         let pad_val = ctx.op(pad_const).results[0];
         // Step 4 (:376-378): Concat on C
         let value_range = vec![flat_nchw, pad_val];
@@ -1080,6 +1085,99 @@ mod tests {
         assert!(broadcast(&mut x, 3).is_err());
         let mut y = vec![1i64, 2, 3];
         assert!(broadcast(&mut y, 2).is_err());
+    }
+
+    /// ROUND-19 (LFM const-pool): the non-const DW filter pad consts
+    /// CSE at the OperationFolder. `getAlignedNonConstWeights`
+    /// (const_utils.cpp:371-372) creates each site's [OC, 15, 1, 1]
+    /// zero pad as `ContentAttr::get(dense)` — a DENSE content
+    /// identity, so the greedy driver's worklist-population CSE
+    /// (GreedyPatternRewriteDriver.cpp:845-855 insertKnownConstant —
+    /// const.Declare is ConstantLike) merges the per-site pads onto
+    /// ONE per (shape, elem) class. Two sites' pads over the same
+    /// filter shape must fold to a single const.
+    #[test]
+    fn dw_pad_consts_cse_at_the_folder() {
+        use crate::vpux::ir::{InsertPos, OpBuilder, OpName};
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let body = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            body
+        };
+        // two non-const DW filters [2048, 1, 1, 1] (NCHW, f16) — e.g.
+        // the LFM gating scales unpacked from a network parameter
+        let f1 = ctx.add_block_arg(body, f16_nchw(vec![2048, 1, 1, 1]));
+        let f2 = ctx.add_block_arg(body, f16_nchw(vec![2048, 1, 1, 1]));
+        // the anchors the chain inserts before
+        let mut b = OpBuilder::new(&mut ctx);
+        let a1 = b.create(
+            OpName::new("IE", "GroupConvolution"),
+            vec![f1],
+            vec![],
+            body,
+        );
+        let a2 = b.create(
+            OpName::new("IE", "GroupConvolution"),
+            vec![f2],
+            vec![],
+            body,
+        );
+        let _ = b.create(OpName::new("func", "return"), vec![], vec![], body);
+        align_depth_wise_weights_tensor(&mut ctx, "site_a", f1, InsertPos::Before(a1)).unwrap();
+        align_depth_wise_weights_tensor(&mut ctx, "site_b", f2, InsertPos::Before(a2)).unwrap();
+
+        // the two per-site pad consts, both byte-backed and identical
+        let pads_before: Vec<OpId> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| {
+                ctx.op(o).name == OpName::new("const", "Declare")
+                    && ctx.value(ctx.op(o).results[0]).ty.shape.raw() == &[2048, 15, 1, 1]
+            })
+            .collect();
+        assert_eq!(
+            pads_before.len(),
+            2,
+            "one pad const per site before the CSE"
+        );
+        for p in &pads_before {
+            assert!(
+                ctx.op(*p)
+                    .attrs
+                    .get("content")
+                    .and_then(|a| a.as_byte_slice())
+                    .is_some(),
+                "the pad const's content attr is the byte-backed DENSE form (ContentAttr::get)"
+            );
+        }
+
+        // the OperationFolder's constant CSE (the canonicalizer's
+        // worklist-population walk) merges the pair
+        crate::vpux::passes::canonicalizer::folder_insert_known_constants(&mut ctx, body).unwrap();
+        let pads_after: Vec<OpId> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| {
+                ctx.op(o).name == OpName::new("const", "Declare")
+                    && ctx.value(ctx.op(o).results[0]).ty.shape.raw() == &[2048, 15, 1, 1]
+            })
+            .collect();
+        assert_eq!(
+            pads_after.len(),
+            1,
+            "the per-site pads fold onto ONE shared const"
+        );
+    }
+
+    fn f16_nchw(shape: Vec<i64>) -> NdType {
+        NdType::new(
+            Shape(shape),
+            DimsOrder::NCHW,
+            ElemType::F16,
+            crate::vpux::ir::types::MemoryKind::DDR,
+        )
     }
 
     /// extractScalesOrDefault: per-axis scales extracted verbatim,

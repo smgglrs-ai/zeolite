@@ -838,6 +838,187 @@ the ds_shave_exit_gate **IDENTICAL** (1 passed, 837 s); the LFM walk
 determinism triple-run byte-equal (1,064,191,960 B, one sha
 `4c9a8718…` across three walks); `cargo fmt --all --check` clean.
 
+## (u) Round 19 — THE CONST-POOL CLASS ROOTED AND HALF-LANDED: the OperationFolder's constant-CSE gate (the DW-filter pad consts' DENSE ContentAttr identity — the per-site [OC,15,1,1] zero pads of the gating chains, +4.85 MB of the +4.15-MB pool excess, now MERGED to the golden's shared pair) + THE POOL/RELA DECODE TOOLING + THE REMAINING CLASSES NAMED (the 2→5 windowing, the ×2 table duplication, the 3 missing tables, the position-1 extra). The blob 1,064,191,960 → 1,059,338,200 B (+717,296 vs golden, was +4,136,056); buffer.Constant FLIPPED to ours-smaller (−700,032 B).
+
+The round-18 named surface, taken in order (the dump-first method; four new
+reference brackets, all committed under refdump/lfm/):
+
+1. **THE POOL DECODE (both sides, from the blobs themselves)** —
+   `scripts/lfm-pool-slots.py` (the r19 pool-decode tool, the
+   ds53-rela-perm slot-table extension) + `scripts/lfm-const-pop.py`
+   (the final-state const-population histogram): the rela.task.dma.* addends for sym[2] (buffer.Constant) give the
+   per-const slot starts; the bytes between them give the content. OURS
+   3,142 slots (== our 3,142 const.Declare at the final state) vs GOLD
+   3,113 — every const is DMA-read. The class histogram (our final-state
+   dump vs the reference's r17-ref-final.ir, type-normalized):
+   **+16 × (8192,15,1,1) F16** (3,932,160 B) **+15 × (2048,15,1,1) F16**
+   (+921,600 B) — the gating chains' channel-pad consts — plus the small
+   classes (+2 (1,1,1,3072) u8, +1 (1,15,1,1) f16, +2 (8,64,1,1,4) i32)
+   and the MISSING golden classes (−4 (4,1152,1,1,4) i32, −3 (2048,1,1,4)
+   i32). The pad classes alone carry **+4,853,760 B** — more than the whole
+   +4,153,728-B pool delta (the missing classes pull it back). The golden's
+   5 × (2048,15,1,1) = **4 SubView windows of ONE [8192,15,1,1] base**
+   (`dense<0> : tensor<8192x15x1x1xf16>, [#const.SubView<[0/2048/4096/
+   6144,0,0,0],[2048,15,1,1]>]` — the FFN gating's 4 loop tiles, shared
+   across all 16 layers: cst_2940-2943, 16 DMAs each) **+ 1 plain
+   [2048,15,1,1]** (cst_2945, 20 DMAs — the conv sites' shared pad):
+   **84 pad DMAs over 5 consts** vs OURS 36 pad DMAs over 36 per-site
+   consts. Both sides' pad staging buffers are WRITE-ONLY (the vestigial
+   marshalling class — the [2048,16,1,1] weights buffers are never
+   written by the pad half on either side); ours simply carries 36
+   unshared copies.
+
+2. **THE FIRST-MISPLACED-CONST (the mission's (b))**: pool position 1 —
+   OURS inserts an extra all-zero [1,15,1,1] F16 (30 B, loc
+   `.expand_input.constant_permute_1_15.reorder` — our ConvertExpand
+   bucket-chain product) where the golden starts its [4,1152,1,1,4]
+   weights tables. The rela first-div at entry 21 (ours' extra task at
+   task.dma.0.0 offset 0x9c8, addends 0x200/0x2) is the same class read
+   through the task lens. Position 0 matches exactly (the rotary
+   [15,16,1,1] pad-filter const, sha-equal).
+
+3. **THE ROOT (the mission's (c)), FOUR BRACKETS DEEP**:
+   - **r19-nce-bracket** (the reference's ConvertIEToVPUNCE
+     BEFORE/AFTER): the gating GroupConvs enter NCE-legalization with
+     NON-CONST filters (the VariadicSplit parameter chain), so
+     `alignDepthWiseWeightsTensor` (const_utils.cpp:396-420) takes
+     `getAlignedNonConstWeights` (:345-391): ShapeCast → PermuteCast(NCHW)
+     → **`Const::DeclareOp::create(builder, loc, padType,
+     ContentAttr::get(padAttr))` (:371-372 — the [OC,15,1,1] zero pad)** →
+     IE.Concat(per_axis) → PermuteCast(NHWC). THE REFERENCE CREATES
+     PER-SITE PAD CONSTS TOO — 36 at its own NCE-exit (20 loc-stamped
+     [2048x15x1x1] + 16 [8192x15x1x1], verified in the AFTER section).
+   - **r19-shave-bracket** (ConvertLayers2VPU): still 36.
+   - **r19-dhw2-bisect** (ConcatRepeatingBlocksOutlining-entry, DHW 2):
+     **2** — `cst_1688` [8192x15x1x1] + `cst_1720` [2048x15x1x1],
+     loc-less. The merge happens in the ONLY member between:
+     **the LowerIE2VPU pipeline's TRAILING mlir.canonicalizer**
+     (conversion/pipelines.cpp:32 — the member our walk runs as
+     "[SHAVE] mlir.canonicalizer", the post-canonicalizer census).
+   - **THE MECHANISM (GreedyPatternRewriteDriver.cpp:845-855)**: the
+     greedy driver's worklist-population walk constructs an
+     OperationFolder and runs `insertKnownConstant` on EVERY
+     ConstantLike op — const.Declare is ConstantLike (const/ops.td:36) —
+     and the folder REPLACES duplicates by (constant value, type)
+     equality. The reference's pad consts carry a DENSE ContentAttr
+     (`ContentAttr::get(padAttr)`), so all 20 [2048,15,1,1] zero pads
+     collide on the folder's key and merge onto ONE (and the 16
+     [8192,15,1,1] onto ONE).
+   - **OUR BUG**: our translation (nce_sparsity.rs
+     `align_depth_wise_weights_tensor`'s non-const arm) stored the pad
+     bytes under `content_bytes` with a DESCRIPTIVE STRING under
+     `content` (`Opaque("Content(N bytes @ 0)")`) — the form
+     `content_attr_of` (canonicalizer.rs:1186) reads as a RESOURCE-based
+     import window (None-keyed, "never merged", the documented
+     unmergeable class). The sibling dense-const creators
+     (nce_sparsity.rs:569/:717/:1004) all use the byte-backed
+     `content = Attribute::Bytes(...)` form. **FIXED 1:1**: the pad const
+     now carries `content = Attribute::Bytes(pad_bytes)` — the DENSE
+     ContentAttr identity — and our member-4 canonicalizer merges the 36
+     pads to the shared pair exactly like the reference
+     (post-canonicalizer census −122 consts, was −88; the blob
+     **−4,853,760 B EXACTLY** the pad-class mass). The
+     `dw_pad_consts_cse_at_the_folder` unit test pins the two-site merge.
+
+4. **THE 2→5 WINDOWING (the remaining pool form, bracketed)**:
+   **r19-oc-bisect** (the reference's OptimizeConcat ×3 +
+   OptimizeConcatViewCopies boundaries): the shared pair survives the
+   whole DHW band and bufferize (2 at every OptimizeConcat section),
+   then the reference's **OptimizeConcatViewCopies** turns 2 → 5 — the
+   FFN gating's [8192,16,1,1] weights marshalling is tiled into 4 loop
+   tiles and each tile's pad window SubViews the shared base
+   (`#const.SubView<[t*2048,0,0,0],[2048,15,1,1]>`). Our stack records
+   this member as "md5-proven no-op on the reference's own LLM graph
+   (j.36b)" — **THE DS-CAMPAIGN JUDGMENT** (ds31-fdc-sections.ir): the
+   DeepSeek graph's OptimizeConcatViewCopies changes nothing; the LFM
+   graph FIRES it (the naming-artifact trap, the same class as
+   member-209's "no Concat in the corpus"). The 6,752-line pass
+   (optimize_concat_view_copies.cpp) + the tiling interaction is the
+   next round's translation surface — with it, our [8192,15,1,1] base
+   becomes the 4 windows and the pool class closes
+   (1+1 → 4+1, the mass identical at 307,200 B on both sides).
+
+5. **THE REMAINING NAMED CLASSES** (the post-fix pool, ours −700,032 B):
+   - **(2048,15,1,1): ours 1, gold 5** and **(8192,15,1,1): ours 1, gold
+     0** — the windowing class above (net mass 0 once landed).
+   - **(4,1152,1,1,4) i32: ours 4, gold 8** — the golden DUPLICATES each
+     SDPA weights table ×2 (the r19-nce-bracket AFTER shows 4 distinct
+     [4,1152,1,1,4] consts at the NCE exit; the final pool carries 8 —
+     the duplication lands in the backend, the PatchWeightsTable/
+     OptimizeConcatViewCopies band).
+   - **(2048,1,1,4) i32: ours 37, gold 40** — 3 missing weights tables
+     (the same band).
+   - **(1,15,1,1) f16: ours 2, gold 1** — the position-1 extra (our
+     ConvertExpand bucket-chain materializes a standalone const where
+     the golden folds the window).
+   - **(8,64,1,1,4) i32 +2 / (1,1,1,3072) u8 +2 / the (1024,) vs
+     (1024,1,1,1) + (512,) vs (32,16,1,1) shape-spelling pairs** — small
+     classes, the windowing round's co-instruments.
+   - **THE DMA/BARRIER BAND: UNCHANGED** (task.dma.0.0 −8,288 B, dma.0.1
+     −5,152, managedBarrier −696, workItem −1,920; the rela multiset
+     8,224 vs 8,241, first div at entry 21) — the pad-DMAs still run
+     per-site on ours (36 vs the golden's 84: the 4-tile marshalling is
+     downstream of the windowing). The task-population sections stay
+     SIZE-EQUAL (dpu.invariant 1,233,408 ==, dpu.variant 1,483,776 ==,
+     MetadataSection 459,344 ==, perf.metrics 320 ==, mapped_inference
+     2,432 ==).
+
+## (v) Reproduce (round 19)
+
+```
+bash scripts/mem-gate.sh python3 scripts/lfm-pool-slots.py \
+    ~/.cache/zeolite/refdump/lfm/r19b-ours.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                          # THE POOL SLOT TABLES: ours
+                                          # 3,108 slots vs gold 3,113; the
+                                          # multiplicity table (the 61,440-B
+                                          # class ours 1x gold 5x = the
+                                          # windowing; 32,768-B ×2 = the
+                                          # missing tables)
+LFM_BRACKET_FILTER='ConvertExpand' LFM_BRACKET_ORDER=BEFORE_AFTER \
+    scripts/lfm-bracket.sh r19-ce-bracket
+                                          # the shared-pair state at the
+                                          # reference's ConvertExpand entry
+                                          # (cst_4722/cst_4704, post-merge)
+LFM_BRACKET_FILTER='ConvertIEToVPUNCE' LFM_BRACKET_ORDER=BEFORE_AFTER \
+    scripts/lfm-bracket.sh r19-nce-bracket
+                                          # THE ROOT BRACKET: the per-site
+                                          # pad consts created by
+                                          # getAlignedNonConstWeights (36,
+                                          # loc-stamped) — both stacks agree
+                                          # here
+LFM_BRACKET_FILTER='ConvertLayers2VPU' LFM_BRACKET_ORDER=BEFORE_AFTER \
+    scripts/lfm-bracket.sh r19-shave-bracket   # still 36 (the merge is later)
+LFM_BRACKET_FILTER='TilingStrategyAssignment|SplitNCEOpsOntoWorkloads' \
+    LFM_BRACKET_ORDER=BEFORE_AFTER scripts/lfm-bracket.sh r19-dhw-bisect
+                                          # 2 by the DHW-38 entry — the merge
+                                          # is the LowerIE2VPU trailing
+                                          # canonicalizer
+LFM_BRACKET_FILTER='OptimizeConcat' LFM_BRACKET_ORDER=BEFORE_AFTER \
+    scripts/lfm-bracket.sh r19-oc-bisect
+                                          # THE 2→5 WINDOWING: the golden's
+                                          # OptimizeConcatViewCopies — the
+                                          # next round's translation target
+bash scripts/lfm-ours-bracket.sh r19b-ours # the fixed walk (the blob
+                                          # 1,059,338,200 B, the manifest +
+                                          # const-slot sidecar under
+                                          # ZEOLITE_DEBUG_CMX=1)
+cargo test --release --lib vpux::dialect::vpu::nce_sparsity
+                                          # the dw_pad_consts_cse_at_the_folder
+                                          # unit test
+```
+
+Gates round 19 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — the pad class never fires on the corpus:
+every corpus DW filter is const, the `getAlignedConstWeights` path); the
+qwen full-blob gate **IDENTICAL** (1 passed, 785 s); the
+ds_shave_exit_gate **IDENTICAL** (1 passed, 823 s — both frozen
+campaigns byte-neutral, the pad class is LFM-only: their DW filters are
+const); the lib suite 1,315 passed 0 failed (the new
+`dw_pad_consts_cse_at_the_folder` unit test); the LFM walk determinism
+double-run byte-equal (1,059,338,200 B, one sha `9a2cf702…b253` across
+two walks); `cargo fmt --all --check` clean.
+
 ## (r) Reproduce (round 17)
 
 ```
