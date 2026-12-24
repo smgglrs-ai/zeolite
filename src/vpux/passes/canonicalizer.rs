@@ -4135,9 +4135,19 @@ fn transpose_content_bytes(
 /// — transcribed as the named constant with the citation.
 const VPU_MATMUL_IS_SUPPORTED: bool = false;
 
-/// matmul.cpp:237-243 `isMatmulWithRHSTransposition` — transposeB.
+/// matmul.cpp:237-243 `isMatmulWithRHSTransposition` — the CANONICAL
+/// MatMul form (IE/utils/matmul.cpp:218-220: `!transposeA && transposeB`
+/// — the FullyConnected-ready shape). LFM r13: the guard was
+/// transcribed as bare `transposeB`, which wrongly declined the
+/// ta=true/tb=true form (the 10 conv.out_proj MatMuls — the first
+/// ta-true class any campaign graph has carried); the canonicalizer's
+/// TransposeInputs then never materialized the input transpose, the
+/// MatMul survived unnormalized into the shrink/4D members, and
+/// convert-matmul-to-conv ([84]: input2 must be rank 2) declined it —
+/// the -160-conv/-160-slice DHW-38 census residue vs the reference's
+/// own BEFORE dump (the out_proj K-split class).
 fn is_matmul_with_rhs_transposition(ctx: &IrContext, op: OpId) -> bool {
-    ie::matmul_transpose_b(ctx, op)
+    !ie::matmul_transpose_a(ctx, op) && ie::matmul_transpose_b(ctx, op)
 }
 
 /// matmul.cpp:206-281 `TransposeInputs` — normalize a 2D MatMul into the
@@ -4191,7 +4201,17 @@ impl RewritePattern for TransposeInputs {
             let Some(perm) = swapped_order(rank) else {
                 return Ok(false);
             };
-            ie::create_transpose(rw, op, input1, perm)
+            let v = ie::create_transpose(rw, op, input1, perm);
+            // :270-277 — appendLoc(matmulOp->getLoc(), "input_1") — the
+            // same suffix discipline as the input_2 arm below (the
+            // ta-true class this round unlocked)
+            rw.ctx
+                .op_mut(rw.ctx.defining_op(v).expect("transpose just created"))
+                .loc = Some(format!(
+                "{}.input_1",
+                rw.ctx.op(op).loc.clone().unwrap_or_default()
+            ));
+            v
         } else {
             input1
         };
@@ -7921,6 +7941,72 @@ mod tests {
             names.contains_key("IE.FullyConnected"),
             "expected FC, got {names:?}"
         );
+    }
+
+    /// LFM r13: the ta=true/tb=true 3D MatMul (the conv.out_proj class —
+    /// matmul.cpp:218-220's isMatmulWithRHSTransposition is !ta && tb,
+    /// so the NON-canonical ta-true form FIRES TransposeInputs):
+    /// materializes the input_1 transpose, ConvertTrivialTransposeToReshape
+    /// folds it to a Reshape, ConvertToAffineReshape makes the
+    /// [[0,1],[2],[2]] AffineReshape, and the cloned MatMul carries
+    /// ta=false/tb=true (UseFullyConnected declines on the 3D input)
+    #[test]
+    fn mm_3d_ta_true_tb_true_normalizes() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+        use crate::vpux::ir::{OpBuilder, OpName};
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        fn f32t(s: Vec<i64>) -> NdType {
+            let rank = s.len();
+            NdType::new(
+                Shape(s),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F32,
+                MemoryKind::DDR,
+            )
+        }
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        // the out_proj form: [1, 2048, 1] x [2048, 2048], ta/tb both true
+        let arg = ctx.add_block_arg(body, f32t(vec![1, 2048, 1]));
+        let w = ctx.add_block_arg(body, f32t(vec![2048, 2048]));
+        let mut b = OpBuilder::new(&mut ctx);
+        let mm = b.create(
+            OpName::new("IE", "MatMul"),
+            vec![arg, w],
+            vec![f32t(vec![1, 1, 2048])],
+            body,
+        );
+        b.ctx().set_attr(mm, "transpose_a", Attribute::Bool(true));
+        b.ctx().set_attr(mm, "transpose_b", Attribute::Bool(true));
+        let mmv = b.ctx().op(mm).results[0];
+        let _ret = b.create(OpName::new("func", "return"), vec![mmv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let mut names = std::collections::BTreeMap::new();
+        let mut mm_ta: Option<bool> = None;
+        for op in ctx.walk_block(body) {
+            *names.entry(ctx.op(op).name.to_string()).or_insert(0) += 1;
+            if ctx.op(op).name == OpName::new("IE", "MatMul") {
+                mm_ta = match ctx.get_attr(op, "transpose_a") {
+                    Some(crate::vpux::ir::Attribute::Bool(true)) => Some(true),
+                    Some(crate::vpux::ir::Attribute::Bool(false)) => Some(false),
+                    _ => None,
+                };
+            }
+        }
+        println!("{names:?}");
+        // the transposing AffineReshape [1,2048,1] -> [1,1,2048]
+        assert!(
+            names.contains_key("IE.AffineReshape"),
+            "expected the AffineReshape, got {names:?}"
+        );
+        assert!(
+            names.contains_key("IE.MatMul"),
+            "the 3D clone stays a MatMul, got {names:?}"
+        );
+        assert_eq!(mm_ta, Some(false), "the clone is ta=false");
     }
     use super::*;
     use crate::vpux::ir::types::{ElemType, MemoryKind, NdType, Shape};

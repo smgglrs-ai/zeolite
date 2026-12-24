@@ -432,3 +432,172 @@ Gates round 12 (the final tree): the three walls'
 results recorded in the round-12 commit; the GroupsToAttr +
 PadConvertConstToAttr unit tests green (the LFM forms + the
 declines); `cargo fmt --all --check` clean.
+
+## (i) Round 13 — THE TILING-STRATEGY PIN SET LANDED + THE out_proj GUARD ROOT: THE WALK FROM DHW-38 TO DHW-73
+
+Three LLM-fresh roots this round, each dump-first against the
+reference's own boundary probes; the walk crossed the whole tiling
+family (38→54), AdjustMemorySpace, the DS campaign's old
+OptimizeSharedInputCopyForConcat wall, and the workload-split band to
+**member 73**.
+
+1. **The out_proj ta-normalization root** (the -160-conv/-160-slice
+   TSA-entry residue): `isMatmulWithRHSTransposition`
+   (IE/utils/matmul.cpp:218-220) is `!transposeA && transposeB` — the
+   transcription was bare `transposeB`, wrongly declining the
+   ta=true/tb=true form (the 10 conv.out_proj MatMuls — the first
+   ta-true class any campaign graph has carried; qwen/DS are all
+   ta=false, which is why the wrong guard survived every wall). The
+   canonicalizer's TransposeInputs never materialized the input
+   transpose, the MatMul survived unnormalized into To4D ([11] —
+   input2 4-D-ified), and convert-matmul-to-conv ([84]: input2 must be
+   rank 2) declined it — the 160 missing conv K-split products (10
+   layers × 16) plus 160 input slices. THE BRACKET PROOF
+   (scripts/lfm-bracket.sh r13-rmm-bracket — the reference's THREE
+   ReshapeMatMulInputs invocations, the first living at the head of
+   the 37XX ILPT): the reference ENTERS RMM-1 with the out_proj
+   already normalized — `IE.AffineReshape {dim_mapping=[[0,1],[2],
+   [2]], shape_value=[1,1,2048]}` (the transposing reshape,
+   tensor<1x2048x1> → tensor<1x1x2048>) feeding `IE.MatMul
+   {transpose_b}`; our create_reassociation_map derives exactly
+   [[0,1],[2],[2]]. FIXED 1:1: the guard (canonicalizer.rs) + the RMMI
+   walker's twin guard + the `input_1` loc stamp. POST-FIX: the IE-exit
+   conv/slice/avgpool censuses EXACT (1806/1895/128 == the reference's
+   own ie-exit dump), and the round-12 bufferize stop ("MatMul sw
+   kernel does not support transpose" at conv.out_proj) DISSOLVED —
+   the MatMuls became NCE tasks.
+
+2. **THE LFM TILING-STRATEGY PIN SET** (the round's first job — the
+   DHW-38 pinned-signature boundary), the ds25 method over the LFM
+   graph's own probes: the bracket
+   (`IE_NPU_IR_PRINTING_FILTER='TilingStrategyAssignment'`,
+   ORDER=BEFORE_AFTER — 732 strategy-carrying ops across 8 signature
+   classes), the LOG_TRACE oracle (`scripts/lfm-tiling-probe.sh`
+   r13-tiling-trace — 732 "Assign:" lines; the cmxThreshold 367,868 =
+   the SAME effective CMX 1,471,472 as the DS graph; 672 × "Found
+   pipelining tiling strategy [1,2,1,1]"; 30 VPUNN queries; 24 × "Sw
+   ISOLATED tiling strategy: [1,1,3,1]"), and the OPT probe
+   (r13-opt-trace — 1,404 "already pipelining" skips, ZERO
+   adjustments: every strategy stands as TSA assigned).
+
+   | class | op / signature | the entry arm | strategy | n |
+   |---|---|---|---|---|
+   | FFN w1/w3 K-splits | NCE.Convolution [8192,128,1,1] ui4, in [1,128,1,1] | large-filter PIPELINING (int4 → isCostInaccurate → the interface search, never VPUNN) | [1,2,1,1] | 512 |
+   | conv.in_proj K-splits | NCE.Convolution [6144,128,1,1] ui4 | large-filter | [1,2,1,1] | 160 |
+   | lm_head OC-tiles | NCE.Convolution [8192,2048,1,1] i8, in [1,2048,1,1] | large-filter → the VPUNN cost search | [1,32,1,1] | 8 |
+   | FFN gating DW convs | NCE.DepthConvolution in/out [1,8192,1,1], padded weights [8192,16,1,1] | **THE WORKLOAD-CHANNEL REJECT** | [1,4,1,1] | 16 |
+   | SDPA attention matmuls | NCE.MatMul [8,1,1152,1,4] × [8,1152,64,1,1] | the PREFETCHING path | [2,1,1,1,1] | 6 |
+   | SDPA mask pools | NCE.MaxPool in/out [1,64,8,1152] | the CMX misfit (2×1,179,648 B) | [1,1,1,3] | 6 |
+   | past-KV converts | Convert [1,8,1151,64] f32→f16 | the SW misfit (3,531,200 B) | [1,1,3,1] | 12 |
+   | present-KV converts | Convert [1,8,1152,64] f16→f32 | the SW misfit | [1,1,3,1] | 12 |
+
+   **THE NEW ENTRY DERIVATION — the workload-channel constraint**
+   (`doesNCEOpChannelSatisfyWorkload`, generate_tiling.cpp:668-796)
+   for the AlignedWorkloadChannels trio the 40XX registration covers
+   (NCE.DepthConvolution / NCE.MaxPool / NCE.AveragePool): the
+   supportedChannelsDW table `{64, 32, 16}` (the 40XX
+   getSupportedChannelsDW returns arch37xx::supportedChannelsForNPU37XX,
+   strategies_initializer.cpp:104-106), `splitWorkloadChannel`
+   (dpu_tiler.cpp — greedy largest-first),
+   `maxNumberOfDpuVariantsPerInvariant = 64`
+   (dpu_variant_invariant_constraint.hpp:13), and the non-tiled rule
+   `wlMaxNumPerCluster <= variants/2`. TRACE-PINNED: the 16 FFN-gating
+   DW convs ([1,8192,1,1] → 128 workloads > 32) REJECT the fit HERE —
+   not on CMX — which is what enters them into the search (the
+   "[Rejected] Workload channels are not valid" lines: 48× on the
+   [1,8192,1,1] full tiles; 32× on the [1,2,1,1] candidates'
+   [1,4096,1,1] tiles — the [1,4,1,1] tiles land at exactly 32).
+   The AvgPools ([1,2048,1,1] → 32 ≤ 32) pass and stay untiled ✓.
+
+   **THE PREFETCHING PATH**: the 6 SDPA NCE.MatMuls FIT CMX
+   (1,327,488 B) and NCE.MatMul is not a large-filter candidate
+   (generate_tiling.cpp:466-468) → getTilingMode returns
+   (PREFETCHING, true) → prefetchTilingConditionSatisfied fires → the
+   PREFETCHING search lands [2,1,1,1,1] (the G-dim 2-way split). The
+   condition derivation (:339-388) stays the recorded boundary; the
+   VALUE is signature-guarded (the AFTER dump), and every other
+   prefetch candidate declines — dump-proven (no other op carries a
+   tilingStrategy).
+
+   **THE APPLY ARMS** (ApplyTiling, member 54): the eltwise H-arm
+   (the LFM KV converts — dim 2 × 3 tiles), the conv C-arm (the
+   int4/lm_head classes), and THREE NEW: the DEPTHWISE C-arm (the
+   input C-slices too — the depthwise binding in.C == out.C), the
+   POOL W-arm (kernel 1×1: the input tile IS the output tile), and
+   the NCE.MatMul G-arm (the [G,M,K,1,1] weights + the [G,M,1,1,4]
+   weights table G-sliced; the rawFilterShape G patch on the clones)
+   — all through the shared apply_tiling (fillDividedTiles + the
+   clones + the Concat, the strategy attr removed from the clones).
+   The OPT skip set extended to the LFM classes (the DS [7936]
+   [1,10,1,1]→[1,31,1,1] adjustment untouched).
+
+3. **The MoveViewOps isViewOpSupportedForVF arm** (the member-43
+   stop): slice.cpp:344-358's `SliceOp::isVFSupported` (the oneUse
+   gates + the parent/user checks) + sw_utils.cpp:2296-2321's
+   TypeSwitch (Interpolate/Multiply → false — E#154343;
+   DynamicDequantize → the operand-0 rule — E#227196; default →
+   true) — translated; the ApplyTiling products' input Slices are the
+   first graph class to cross it.
+
+**THE WALK (r13e)**: IE import → the IE pipeline → NCE → SHAVE → the
+DHW leg: **38 TSA (the pin set fires, 1.5 ms)** → 39 CSoIC → the VF
+family (40-50) → **52 OPT** → **54 ApplyTiling (+14,235 products:
+9,785 → 24,020 ops)** → 63 AdjustMemorySpace → **64
+OptimizeSharedInputCopyForConcat (the DS campaign's old member-63
+wall — CROSSED)** → the CMX/concat band → 71-72 the workload splits
+→ **STOP at member 73 VPU.ComputeNCEInputWorkloads**: the NCE.MaxPool
+at ".to_maxpool" with input [1,2048,0,1] — THE 0-DIM ROOT'S
+DOWNSTREAM SYMPTOM (the conv state mask pool; the reference's own
+[1,2048,3,1] class — 10 of them at its DHW-38 entry).
+
+**The 0-dim [1,0,1] producer (round 11's item 3), ROOTED TO THE
+CLASS**: our walk's fold of the conv-block's computed window bounds
+produces EMPTY windows where the reference keeps the full forms —
+ZERO zero-extent tensors exist anywhere in the reference's ie-exit
+dump. The two families: (a) the conv STATE window — Slice_7 over the
+Concat [1,2048,4] (state [1,2048,3] + the masked token) with
+NEGATIVE bounds (neg(Gather(ShapeOf(state)))): the reference reads
+[1,2048,3] (the last 3 positions), ours folds [1,2048,0] (empty);
+(b) the MASK windows — the right-aligned [mask_len−cur, mask_len)
+slices: ours produce [1,0,1] (empty) alongside the correct [1,1,1].
+The IE-exit residue IS this root's symptom: the reference's 20 extra
+GroupConvs ([1,2048,1,1] — the `conv/aten::mul/Multiply_2` and
+`Multiply_3` classes, 2 per conv layer) are the mask multiplies
+converted to ScaleShift→DW convs, which OUR walk declines
+(ConvertMultiplyToScaleShift: neither operand matches the output
+shape once the rhs is the empty window) — the -20-GroupConv /
++20-Multiply / -35-PermuteCast / -17-AffineReshape / -17-ShapeCast
+census band. The nGraph canonical gate is EXACT — the divergence
+enters in the IE folds ([7]-[25]: the variadic-split conversion, the
+canonicalizer, RMM, the strided-slice resolution). The member-73
+stop (the [1,2048,0,1] MaxPool) is the same root's DHW-stage
+symptom; the walk cannot proceed past it.
+
+**The StridedSlice pairing (round 12's carried item) NOT landed** —
+the pin set + the two walk-blocking roots consumed the budget; the
+four pieces stay recorded (the nGraph-level SliceToStridedSlice, the
+strided_slice.cpp:331-336 canonicalizer set, RewriteStridedSlice,
+the VPU.StridedSlice bufferize pattern) and the 21-row nGraph census
+residue stands.
+
+**Envelope**: 2,198 MB RSS at the DHW stage (well under the 1.5B
+campaign's ~5.5-GB envelope); the walk 20 s to the stop.
+
+## (j) Reproduce (round 13)
+
+```
+scripts/lfm-bracket.sh r13-tiling-bracket   # the reference's TSA BEFORE/AFTER (the pin source)
+scripts/lfm-tiling-probe.sh r13-tiling-trace    # the TSA LOG_TRACE (the arm classification)
+LOG_FILTER='output-pipeline-tiling' IR_FILTER='OutputPipelineTiling' ORDER=BEFORE_AFTER \
+    scripts/lfm-tiling-probe.sh r13-opt-trace   # the OPT trace (1,404 skips, zero adjustments)
+scripts/lfm-tiling-extract.py ~/.cache/zeolite/refdump/lfm/r13-tiling-bracket.ir 9847
+                                            # the 8-class signature table
+scripts/lfm-run.sh lfm-ours-r13e            # the walk (DHW-73 stop)
+```
+
+Gates round 13 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the ds_shave_exit_gate **IDENTICAL**
+(849 s — the pin set + the channel constraint keep the DeepSeek
+walk's member-38 crossing byte-exact); the qwen full-blob gate
+recorded in the round-13 commit; the mm_3d_ta_true unit test green;
+`cargo fmt --all --check` clean.

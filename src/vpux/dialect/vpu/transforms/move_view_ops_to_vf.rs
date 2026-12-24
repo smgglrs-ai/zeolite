@@ -427,6 +427,25 @@ fn shape_cast_is_supported_tiling_dim(ctx: &IrContext, parent: OpId, tiling_dim:
     dim_pos(tiling_dim) <= *positions.first().unwrap()
 }
 
+/// `isViewOpSupportedForVF` (sw_utils.cpp:2296-2321) — the TypeSwitch
+/// over the op (a VerticalFusion wrapper's first inner compute op on
+/// the VF-region arm — unreachable on these graphs: the wrap family
+/// declines before any region survives). LFM r13: the ApplyTiling
+/// products (the tiled convs' input Slices) reach the Slice override's
+/// parent/user checks, landing here.
+fn is_view_op_supported_for_vf(ctx: &IrContext, op: OpId, operand_number: Option<usize>) -> bool {
+    match ctx.op(op).name.op.as_str() {
+        // E#154343: Inaccurate VPUNN cost for those ops when the size
+        // is small.
+        "Interpolate" | "Multiply" => false,
+        // E#227196 Lacking VF loop scheduling support for the
+        // double-DynamicDequantize pattern
+        "DynamicDequantize" => operand_number.is_none() || operand_number == Some(0),
+        // the Default arm
+        _ => true,
+    }
+}
+
 /// The view-op isVFSupported overrides (move_view_ops_rewriter.cpp:33).
 fn parent_is_vf_supported(ctx: &IrContext, parent: OpId) -> Result<bool, PassError> {
     match ctx.op(parent).name.op.as_str() {
@@ -445,17 +464,22 @@ fn parent_is_vf_supported(ctx: &IrContext, parent: OpId) -> Result<bool, PassErr
             if !(in_single && out_single) {
                 return Ok(false);
             }
-            // the parent/user isViewOpSupportedForVF checks
-            // (slice.cpp:349-358) — outside the dump-proven corpus
-            // surface (no Slice on any corpus entry has a wrappable
-            // consumer); fail loudly rather than guess.
-            Err(PassError {
-                pass: "VPU.MoveViewOpsToVerticalFusion",
-                message: "a VPU.Slice reached isVFSupported — the \
-                    isViewOpSupportedForVF arm (slice.cpp:349-358) is \
-                    outside the translated surface"
-                    .to_string(),
-            })
+            // :350-352 — the input's defining op (a block arg has none:
+            // the C++ nullptr skips the check) under
+            // isViewOpSupportedForVF(op, nullopt)
+            if let Some(grandparent) = ctx.defining_op(d.operands[0]) {
+                if !is_view_op_supported_for_vf(ctx, grandparent, None) {
+                    return Ok(false);
+                }
+            }
+            // :353-355 — the single user's check with its operand number
+            let out = d.results[0];
+            let first_use = ctx.value(out).uses[0];
+            Ok(is_view_op_supported_for_vf(
+                ctx,
+                first_use.op,
+                Some(first_use.operand),
+            ))
         }
         // QuantizeCast/LayoutCast — not on the corpus; the interface
         // default is the honest reading for the (absent) overrides

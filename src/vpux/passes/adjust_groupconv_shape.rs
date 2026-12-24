@@ -798,8 +798,7 @@ mod tests {
         let mut ctx = IrContext::default();
         let mb = ctx.module_block();
         let mut b = OpBuilder::new(&mut ctx);
-        let (_f, body) =
-            b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
         let input = ctx.add_block_arg(body, nhwc_f16(vec![1, 1, 289, 289]));
         let mut b = OpBuilder::new(&mut ctx);
         let gc = b.create(
@@ -834,8 +833,7 @@ mod tests {
         let mut ctx = IrContext::default();
         let mb = ctx.module_block();
         let mut b = OpBuilder::new(&mut ctx);
-        let (_f, body) =
-            b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
         let input = ctx.add_block_arg(body, nhwc_f16(vec![1, 3, 512, 512]));
         let mut b = OpBuilder::new(&mut ctx);
         let gc = b.create(

@@ -289,8 +289,12 @@ fn softmax_to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
 /// matmuls to tb=true by materializing an explicit Transpose on the
 /// non-transposed side, clearing both flags on the clone.
 fn rmmi_transpose_inputs(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
-    // :111-113 — only the tb=false form (isMatmulWithRHSTransposition)
-    if ie::matmul_transpose_a(rw.ctx, op) || ie::matmul_transpose_b(rw.ctx, op) {
+    // :111-113 — decline the canonical form only
+    // (isMatmulWithRHSTransposition, IE/utils/matmul.cpp:218-220:
+    // !transposeA && transposeB — LFM r13: previously transcribed as
+    // `ta || tb` decline, wrongly skipping the ta-true forms the
+    // canonicalizer may leave when its own sweep is bypassed)
+    if !ie::matmul_transpose_a(rw.ctx, op) && ie::matmul_transpose_b(rw.ctx, op) {
         return Ok(false);
     }
     // :115-126 — the swap-last-two order per input rank (rank < 2 has
@@ -319,14 +323,19 @@ fn rmmi_transpose_inputs(rw: &mut PatternRewriter, op: OpId) -> Result<bool, Str
     } else {
         input1
     };
-    // :141-144 getInput(transposeB, input2, "input_2"): tb=false (the
-    // only form reaching here) → transpose
-    let rank = rw.ctx.value(input2).ty.shape.rank();
-    let Some(perm) = swapped_order(rank) else {
-        return Ok(false);
+    // :141-144 getInput(transposeB, input2, "input_2"): tb=true → keep
+    // (the isTranspose arg); tb=false → transpose
+    let input2 = if ie::matmul_transpose_b(rw.ctx, op) {
+        input2
+    } else {
+        let rank = rw.ctx.value(input2).ty.shape.rank();
+        let Some(perm) = swapped_order(rank) else {
+            return Ok(false);
+        };
+        let v = ie::create_transpose(rw, op, input2, perm);
+        set_created_loc(rw, v, op, "input_2");
+        v
     };
-    let input2 = ie::create_transpose(rw, op, input2, perm);
-    set_created_loc(rw, input2, op, "input_2");
     // :146-148 — cloneMatMulOp(ta=false, tb=true) replaces the op
     let new_mm = ie::clone_matmul(rw, op, input1, input2, Some(false), Some(true));
     let out = rw.ctx.op(new_mm).results[0];
