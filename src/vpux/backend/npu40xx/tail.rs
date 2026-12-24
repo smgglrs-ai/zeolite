@@ -96,11 +96,6 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
         "insert_copy_for_eltwise_in_place_input.cpp — roots on eltwise ops",
     ),
     (
-        "VPUIP.OptimizeConcatViewCopies",
-        &[("VPUIP", "ConcatView")],
-        "optimize_concatview_copies.cpp — roots on VPUIP.ConcatViewOp",
-    ),
-    (
         "VPUIP.OptimizeTileOpAsNNDMA",
         &[("VPUIP", "PerAxisTileDMA"), ("VPU", "Tile")],
         "optimize_tile_op_as_nn_dma.cpp — roots on Tile ops",
@@ -406,21 +401,14 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
              no matching Expand fuse pattern at BT3-entry \
              (wrap_with_permute_as_nndma.cpp)",
         ),
-        // OptimizeConcatViewCopies (BT15): the (j.36b) MD5 NO-OP
-        // PROOF — the reference's own member-boundary section bodies
-        // at BT14-exit / BT15 / BT16 on the LLM graph are
-        // md5-IDENTICAL (30c3c2b1..., the two-section probe
-        // ds31-fdc-sections.ir): the reference's OptimizeConcatViewCopies
-        // changes NOTHING on its own LLM graph. Unconditional on this
-        // substrate: the corpus byte gates arbitrate the no-op there
-        // (the one-dma sha256 is unchanged), and the LLM blob is the
-        // only other walk input.
-        "VPUIP.OptimizeConcatViewCopies" => Some(
-            "md5-proven no-op on the reference's own LLM graph (j.36b: the member's \
-             BEFORE/AFTER section bodies are byte-identical, 30c3c2b1) — the \
-             reference itself changes nothing at this boundary; the corpus byte \
-             gates arbitrate the no-op there",
-        ),
+        // WrapWithPermuteAsNNDMA (BT3): the (j.38) member probe — the
+        // reference's own BEFORE/AFTER dumps (ds33-wwp-{before,after}.
+        // ir) have BYTE-IDENTICAL censuses (TOTAL 86565): the member
+        // is a no-op on the reference's own LLM graph. Supporting
+        // per-graph facts: the pattern set roots on MemPermute/
+        // PerAxisTile/SpaceToDepth/DepthToSpace SW kernels and Expand
+        // ops — the BT3-entry population carries NONE of those kernels
+        // and a single Expand that matches no fuse pattern.
         // ConvertVPUIPCopyToSWCopy: the dynamically-legal gate returns
         // true (legal = keep as Copy) unless the element type is i4/u4
         // (convert_VPUIP_copy_to_SW_copy.cpp:272-278)
@@ -653,7 +641,6 @@ mod tests {
             "VPUIP.ComputeSESizes",
             "VPUIP.ConvertVPUIPCopyToSWCopy",
             "VPUIP.ConvertToDMA",
-            "VPUIP.OptimizeConcatViewCopies",
             "VPUIP.WrapWithPermuteAsNNDMA",
             "VPUIP.MovePureViewOpBeforeCopy",
         ]

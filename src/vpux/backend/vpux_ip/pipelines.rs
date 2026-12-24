@@ -210,11 +210,16 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
         BackendEntry::Pass(Box::new(
             crate::vpux::backend::vpux_ip::optimize_copies::OptimizeCopiesPass,
         )),
-        gap(
-            "VPUIP.OptimizeConcatViewCopies",
-            "dialect/VPUIP/transforms/passes/optimize_concat_view_copies.cpp",
-            6,
-        ),
+        // :75 — OptimizeConcatViewCopies (TRANSLATED, LFM round 20 — THE
+        // 2→5 WINDOWING: the (j.36b) md5 no-op was the DS graph only;
+        // the LFM graph's own LOG_TRACE shows 16 firings, all the
+        // OptimizeDDR2DDRCopyInputsOfConcatView SubView-and-Copy-Users
+        // arm at the FFN-gating `.as_scaleshift` concats — the
+        // [8192,16,1,1] DDR staging rebuilt as the per-tile
+        // [2048,16,1,1] CMX concats with the windowed pad consts)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::optimize_concat_view_copies::OptimizeConcatViewCopiesPass,
+        )),
         // pipelines.cpp:77 — FuseDDRCopiesIntoConcats (TRANSLATED, the
         // mile-31 (b) round: the DDR2DDR-copy pair into a concat fuses
         // to one copy reading the inner copy's input; corpus no-op —

@@ -135,9 +135,21 @@ pub fn run_local_dce(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) {
             "GroupBoundedBuffer",
             "UngroupBoundedBuffer",
         ];
+        // LFM ROUND 20: memref::AllocOp joins the trivially-dead set —
+        // mlir's wouldOpBeTriviallyDeadImpl (SideEffectInterfaces.cpp:
+        // 43-95) drops an op's own-result Allocate effects (and Reads):
+        // a dead memref.alloc IS trivially dead. The reference's BT15
+        // OptimizeConcatViewCopies rewrite orphans the 16 [8192,16,1,1]
+        // DDR staging allocs (the concat + both window copies the
+        // pattern erased were their only users) and the DRIVER's
+        // trivially-dead sweep removes them — the pass's AFTER dump
+        // carries none; keeping them would push dead buffers through
+        // StaticAllocation into DeclareBuffers (a blob population
+        // divergence).
         let dce_able = matches!(od.name.dialect.as_str(), "IE" | "VPU" | "const")
             || (od.name.dialect.as_str() == "VPUIP"
-                && VPUIP_PURE_OPS.contains(&od.name.op.as_str()));
+                && VPUIP_PURE_OPS.contains(&od.name.op.as_str()))
+            || (od.name.dialect.as_str() == "memref" && od.name.op.as_str() == "alloc");
         if !dce_able {
             return false;
         }
