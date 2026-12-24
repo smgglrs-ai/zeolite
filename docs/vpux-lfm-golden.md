@@ -1019,6 +1019,179 @@ const); the lib suite 1,315 passed 0 failed (the new
 double-run byte-equal (1,059,338,200 B, one sha `9a2cf702…b253` across
 two walks); `cargo fmt --all --check` clean.
 
+## (w) Round 20 — THE 2→5 WINDOWING LANDED: `IE.OptimizeConcatViewCopies` (the 6,752-line `optimize_concat_view_copies.cpp`, BT15) translated on its FIRING SURFACE — the (j.36b) DS md5-no-op CORRECTED (the DeepSeek graph no-ops the member, the LFM graph FIRES it: the naming-artifact trap, member-209's class) + THE WINDOWED-CONST PAYLOAD FIX (fold_const_subview's content-only-base arm) + THE memref.alloc DCE EXTENSION + THE REMAINING CLASSES ROOTED (the SDPA-table ×2 CSE identity, the position-1 extra = BT3's FuseExpandWithCopy gap). The blob 1,059,338,200 → 1,059,375,208 B (−680,696 vs golden, 0.064%; the windowing itself POOL-NET-0 — the 61,440-B multiplicity class ours 5x == gold 5x, CLOSED).
+
+1. **THE FIRING CENSUS** (r20-ocvc-probe — the reference's own
+   LOG_TRACE on the LFM graph, `IE_NPU_LOG_FILTER=
+   optimize-concat-view-copies`, 24 MB committed under refdump/lfm/):
+   654 ConcatView probes, exactly **16 firings — ALL
+   `OptimizeDDR2DDRCopyInputsOfConcatView` with the SubView and Copy
+   Users arm** (`processConcatOutputsOfSubViewCopyUsers` :2490-2654,
+   the dispatch's third arm; the pattern's own doc comment :2442-2489
+   carries THIS graph's exact form — `Copy(3584x1x1x1) +
+   Copy(3584x15x1x1) → ConcatView(3584x16x1,1) → PermuteCast → tile
+   SubViews → Copies`), one per FFN layer, all at the
+   `.as_scaleshift` gating concats. ZERO firings from the other 13
+   patterns (AvoidConcatExtraChannel 654 attempts — declines at
+   checkConcatUsers' `concatOutChannelSize <= sizes[targetSubViewDim]`
+   :159-163, the tile users slice dim 0 keeping all 16 channels;
+   FuseConcatView 654; RemoveDDRToDDRCopyAfterConcatView 654; the
+   Split family 638 each — the 16-erasure deficit; ReuseConcatView-
+   AsInput 638; OptimizeConcatSubviewPattern 638 — the distributed
+   gate; the two CopyOp-rooted patterns 22,350 Copy checks each).
+
+2. **THE REWRITE** (the reference's own BEFORE/AFTER, r19-oc-bisect):
+   the per-layer [8192,16,1,1] DDR staging form (scale copy + pad copy
+   → the staging concat → the NHWC PermuteCast → 4 per-tile SubViews →
+   DDR→CMX Copies) is REBUILT as the per-tile form: each tile Copy's
+   output buffer becomes the tile's own ConcatView buffer (RE-TYPED
+   from the copy's NHWC window type to the concat's plain output type
+   at the tile shape), per concat input a tiled src SubView of the
+   input copy's source + a dst SubView of the tile buffer + a
+   `copy_to_cmx` Copy, the per-tile ConcatView + the re-created
+   PermuteCast (the orig's mem_perm), the tile Copy replaced by the
+   chain. The pad copy's src SubView (over the shared [8192,15,1,1]
+   base const) FOLDS at the driver into the WINDOWED const
+   (`#const.SubView<[t*2048,0,0,0],[2048,15,1,1]>` — subview.cpp:
+   447-461) — the golden's 4 tile windows; the 64 fold products CSE
+   onto the 4 tiles across the 16 layers and HOIST to the entry-block
+   front exactly like the reference's AFTER dump (cst/cst_22/cst_23/
+   cst_24 at the func head). The staging allocs, the staging concat,
+   the full-scale/full-pad copies, and the [8192,15,1,1] base const
+   all die at the driver's trivially-dead sweep.
+
+3. **THE TRANSLATION** (src/vpux/backend/vpux_ip/
+   optimize_concat_view_copies.rs): the FULL
+   `OptimizeDDR2DDRCopyInputsOfConcatView` — the matchAndRewrite
+   dispatch (:2848-2905: master-buffer gate → getValidConcatInputs →
+   Duplicated → Segmented → SubViewCopyUsers → Unbalanced),
+   `getValidConcatInputs`' three classification lambdas (:1614-1691),
+   `searchCopyOpThroughViewLikeOps` (:1693-1727),
+   `searchSubViewCopyUsersThroughPermuteCast` (:2275-2332),
+   `getValidConcatOutputsOfSubViewCopyUsers` (:2350-2487), and the
+   REWRITE BODY (:2490-2654). The Duplicated/Segmented/Unbalanced
+   process bodies are loud declines (distributed-buffer machinery —
+   none exists on this single-cluster substrate; their GATES decline
+   structurally first). `RemoveDDRToDDRCopyAfterConcatView` also FULL
+   (:1334-1451 — in the dispatch path). The other 12 patterns are
+   loud-gap declines with cited roots + the declining gate + the
+   evidence triple (the r20 trace census / the (j.36b) DS md5 / the
+   corpus+qwen byte gates) — the optimize_copies.rs precedent. The
+   driver: `apply_patterns_greedily_const_folder` (the vpux
+   `getDefaultGreedyRewriteConfig` — utils/rewriter.cpp:428-434:
+   top-down, maxIterations=10; the mlir `cseConstants=true` default —
+   the OperationFolder population at every iteration). 4 unit tests
+   (the one-tile fire with the windowed-const product + the re-typed
+   buffer + the sink rewiring; the 4-tile offsets [0/2048/4096/6144]
+   + the 4 Window starts; the DS-form decline; the RemoveDDR walk +
+   its SubView decline). OUR BT15 census delta: **[−2,164 memref.alloc,
+   +96 VPUIP.SubView, +48 VPUIP.PermuteCast]**; BT16
+   (FuseDDRCopiesIntoConcats) no-ops on the product ✓ (0 delta).
+
+4. **THE WINDOWED-CONST PAYLOAD FIX** (the first walk's four-fold
+   pool excess): `fold_const_subview` read the base's payload from
+   `content_bytes` ONLY — the r19 DENSE-identity pad consts carry
+   their payload under `content` ALONE, so the windowed consts
+   inherited the FULL base bytes (a [2048,15,1,1] const emitting its
+   [8192,15,1,1] base's 245,760 B — 4 × 245,760 ours-only slots,
+   buffer.Constant +46,464). FIXED: the fold windows the base's
+   payload attr under the emitter's own precedence (`content_bytes`
+   OR `content` — const_bytes_at_type/const_payload_bytes' order).
+
+5. **THE memref.alloc DCE EXTENSION** (drivers.rs): the reference's
+   driver erases dead memref.allocs (SideEffectInterfaces.cpp:43-95 —
+   an op whose only effects are Allocate-on-own-results is trivially
+   dead); the 16 staging allocs the rewrite orphans die there. Our
+   DCE whitelist gains memref.alloc (else the dead allocs would reach
+   StaticAllocation as DeclareBuffers — a buffer-population
+   divergence). Corpus/qwen-neutral (wall-verified: no dead allocs
+   existed on those graphs).
+
+6. **THE CONVERGENCE, MEASURED** (r20-ours-b, 199.6 s, rss 4,112 MB):
+   the ledger 17 → 18 DIFF sections, total **−680,696 B** (ours
+   smaller, 0.064%; the r19b state was −717,704 — the windowing moved
+   +37 KB toward the golden through the DMA/barrier bands). The pool:
+   ours 3,112 slots vs gold 3,113; **the 61,440-B multiplicity class
+   CLOSED (ours 5x == gold 5x — the 4 windows + the conv-site pad)**;
+   the task-population sections stay SIZE-EQUAL (dpu.invariant
+   1,233,408 ==, dpu.variant 1,483,776 ==, MetadataSection 459,344 ==,
+   perf.metrics 320 ==, mapped_inference 2,432 ==). The size band:
+   buffer.Constant −690,816 (the missing classes), task.dma.0.0
+   +2,912 (4,383 vs 4,369), task.dma.0.1 −3,136 (1,598 vs 1,612 — the
+   DMA TOTAL equal, the queue split differs), program.managedBarrier
+   +6,024 (4,292 vs 4,041), program.workItem +3,328 (1,633 vs 1,581).
+
+7. **THE REMAINING CLASSES, ROOTED**:
+   - **THE SDPA-TABLE ×2 DUPLICATION** (ours 4, gold 8 × 73,728 B):
+     the golden's 8 = 12 PatchWeightsTable products (6 layers × 2
+     G-halves) attr-CSE'd ACROSS LAYERS — its r17-ref-final carries
+     `cst_2997..3004`, each `#const.SubView<[0|4,…]> +
+     #const.RelocateWeightsTable<weightsPtr=[X]…>`, layers 10/12/14
+     SHARING the same weightsPtr → the same ContentAttr → merged. OUR
+     patch product's CSE key is the patched BYTES (the mile-34
+     byte-fnv) — over-merging the attr classes. The fix: the patch
+     product's CSE identity must carry the relocate params (the
+     reference's ContentAttr identity); the class COUNT only fully
+     converges once the CMX addresses do (the barrier band).
+   - **THE 3 MISSING (2048,1,1,4) TABLES** (ours 37, gold 40 — the
+     32,768-B multiplicity ours 1x/gold 2x): the same band.
+   - **THE POSITION-1 EXTRA** (our [1,15,1,1] F16 at pool position 1,
+     loc `.expand_input.constant_permute_1_15.reorder`; the 64-B
+     multiplicity ours 4x/gold 2x): THE BT3 TRAP — the reference's
+     `WrapWithPermuteAsNNDMA` **`FuseExpandWithCopy`** (wrap_with_
+     permute_as_nndma.cpp:930-975, the f16 arm `checkExpandFP16-
+     Pattern`) fuses the layer-0 conv-add Expand→Copy chain into ONE
+     `VPUIP.ExpandDMA` (the hardware-padded DMA — the golden's final
+     state carries it at `_25693`, pads_end=[0,15,0,0]); our BT3 is
+     the (j.38) DS-only no-op gap — the naming-artifact trap AGAIN —
+     so the Expand survives to ConvertExpand (BT~64) which decomposes
+     it into the ConcatView bucket chain with the [1,15,1,1] const.
+     THE FIX: translate FuseExpandWithCopy + its gates (BT3 — the
+     next round).
+   - **THE BARRIER BAND** (managedBarrier +6,024 / workItem +3,328,
+     ours-bigger): the pad-DMA marshalling's downstream class
+     (the 36→84 shift landed; the barrier count 4,292 vs 4,041) —
+     the async-deps wiring behind the new per-tile copy chains.
+   - The 528,384-B pointer-bearing classes (ours-only/gold-only mass
+     ≈768 MB each side): the per-task fused DPU constants whose
+     baked POINTER bytes depend on the marshalled-weights addresses —
+     the address-convergence cascade behind the barrier band.
+
+## (x) Reproduce (round 20)
+
+```
+IR_FILTER='OptimizeConcatViewCopies' LOG_FILTER='optimize-concat-view-copies' \
+    scripts/lfm-oc-probe.sh r20-ocvc-probe
+                                         # THE FIRING CENSUS: the reference's own
+                                         # LOG_TRACE (24 MB) — 16 firings, all the
+                                         # OptimizeDDR2DDRCopyInputsOfConcatView
+                                         # SubView-and-Copy-Users arm; 0 from the
+                                         # other 13 patterns
+bash scripts/lfm-run.sh r20-ours-b       # THE WALK: BT15 fires ([BT 15] PASS,
+                                         # -2,164 allocs / +96 SubViews / +48
+                                         # PermuteCasts), the blob 1,059,375,208 B
+                                         # (199.6 s, rss 4,112 MB)
+zeolite vpux-diff r20-ours-b.blob ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                         # THE LEDGER: 18 DIFF sections,
+                                         # -680,696 B total
+bash scripts/mem-gate.sh python3 scripts/lfm-pool-slots.py \
+    ~/.cache/zeolite/refdump/lfm/r20-ours-b.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                         # THE POOL: the 61,440-B class 5x == 5x
+                                         # (CLOSED); the residue: the 32,768-B
+                                         # (1x/2x) + 64-B (4x/2x) classes
+cargo test --release --lib vpux::backend::vpux_ip::optimize_concat_view_copies
+                                         # the 4 unit tests
+```
+
+Gates round 20 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — the pass + the DCE extension + the fold fix
+are corpus-neutral, first try); the qwen full-blob gate **IDENTICAL**
+(1 passed, 863 s); the ds_shave_exit_gate **IDENTICAL** (the round-20
+commit records the run — the DS no-op holds: the (j.36b) md5 class);
+the lib suite 1,319 passed 0 failed (4 new unit tests); the LFM walk
+determinism double-run byte-equal; `cargo fmt --all --check` clean.
+
 ## (r) Reproduce (round 17)
 
 ```
