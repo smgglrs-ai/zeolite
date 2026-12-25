@@ -2587,3 +2587,225 @@ python3 scripts/r25-trace-diff.py <our-trace> transcript-trace.txt
                                           # eviction-9 divergence in (ag)
 ```
 
+## (ai) Round 26 — THE STALL-FIFO BRACKET CLOSED (the round-25 "2-cycle offset at the LAST stall-reduce" was TWO TRANSCRIPT WALK-ORDER BUGS, not a Rust divergence: the missing generateSchedule sort + the linearize's spill-entry handling — our FeasibleMemoryScheduler + PrefetchDataOps now proven faithful END-TO-END: 504,291 trace lines IDENTICAL through both runs + the 9,064-op IR reorder IDENTICAL) + THE −26 ASYNC DELTA DECOMPOSED BY SHAPE (three marshalling classes: the QK-layernorm cluster-split windowing +24, the KV SDPA [1,32,4,288] vs [1,32,1,1152] shape-form ±0, the scaleshift [2048,16,1,1] double-emit −10). THE LEDGER UNCHANGED: 18 DIFF, −427,840 B (the blob 1,059,628,064 B, sha `40bbc80c…` — no Rust change this round; the corpus 10/10, the qwen wall IDENTICAL re-verified).
+
+1. **THE STALL-FIFO BRACKET — THE ROOT, CITED**: the
+   round-25 residual entered at the first VISIBLE
+   stall-reduce line (filtered 186923,
+   `updatePrefetchPipeline from '265'` ours vs `'267'`
+   the transcript) with ours UNIFORMLY 2 cycles lower at
+   every stall. The pdma debug streams (the `pdma:`
+   lines our walk drops from the compared trace; the
+   transcript's stderr) locate the FIRST divergence at
+   pass-1's op '3' `scheduleDMA` (`earliest 71` ours vs
+   `79` the transcript — the compute-DMA FIFO's
+   next-free) — i.e. THE PASS-1 WALK ORDER differed from
+   the start, and the stall FIFO inherited the offset.
+   Two transcript bugs, both ours-faithful in the C++:
+   **(a) THE GENERATESCHEDULE SORT** —
+   feasible_memory_scheduler.cpp:2563-2582 sorts
+   `_scheduledOps` by (cycleBegin, cycleEnd, opIdx)
+   before returning; the SCHEDULING order and the SORTED
+   order are different lists, and the linearize +
+   PrefetchDataOps' pass-1 walk consume the SORTED one.
+   The transcript walked the scheduling order (op '2' at
+   position 71 instead of 3). Our Rust sorts exactly
+   (feasible_memory_scheduler.rs:1963-1968; the
+   stable-vs-unstable question is moot — the key is a
+   strict total order over the list). **(b) THE
+   LINEARIZE'S SPILL-ENTRY SKIP** —
+   linearizeScheduledComputeOps
+   (feasible_allocation.cpp:618-633) reads
+   `schedOp.queueType.execKind`, and
+   populateScheduledOps (:2322-2327) sets the spill
+   entries' queueType to DMA_NN even when the op's own
+   kind is compute — isComputeExecutorKind therefore
+   SKIPS them. The transcript used the op's dump kind and
+   processed the spill-write/spill-read entries of the
+   double-scheduled ops 1134/1196/1197 as compute,
+   fabricating serial deps (1196→1063, 1063→1063) the
+   C++ never adds (its DenseSet insert dedupes; ours has
+   no guard because our substrate's add_dependency_idx
+   mirrors the DenseSet — feasible_allocation.rs:556-568
+   reads the entry's queue_type, faithful). The C++ never
+   removes `_scheduledOps` entries on unschedule
+   (unscheduleAllCompletingOps erases only the cycle-end
+   heap, :599-617; evictActiveOp frees memory, :1938-1952),
+   so a rescheduled op carries TWO ORIGINAL entries into
+   the sorted walk and is walked TWICE in pass-1 —
+   both faithful sides visit 1134/1196/1197 twice
+   (pass-1 visits 5,128 == 5,128). THE GQA SHAKEDOWN
+   never caught the sort bug because gqa's scheduling
+   order EQUALS its sorted order (no evictions, no
+   rescheduled duplicates); the LFM graph's 85 evictions
+   + the 3 double-ORIGINAL ops are what exposed it.
+
+2. **THE END-TO-END VERDICT** (both fixed in the
+   transcript; NO Rust change): the LFM transcript now
+   reproduces our Rust scheduler EXACTLY — **504,291
+   trace lines IDENTICAL** (run-1's 9,092-op schedule,
+   pass-1's two-FIFO reschedule with the FULL
+   stall-reduce cascade, createDataOpPipeline's reverse
+   merge, pass-2, run-2's 9,206-op schedule) — and the
+   **BANNER REORDER VERDICT: MATCH** (the 9,064-op
+   getNewOrder product identical to our walk's own ZDEC13
+   banner; the new `--ours-trace` flag compares without
+   loc mapping). The gqa shakedown re-verifies (2,048
+   lines + banner MATCH). The old PREFETCH-REORDER
+   verdict was LOSSY (its run2→run1 loc mapping collides
+   on LFM: 1,046 duplicate-loc classes, 4,334 extra
+   execs — the .conv_in/.concat_out chains — and once
+   misreported DIVERGENT on an identical pair); it is now
+   OCCURRENCE-INDEXED with an APPROXIMATE marker + the
+   collision count. **THE ANSWER TO THE ROUND-25
+   QUESTION**: the C++ decision logic over OUR OWN
+   BT42-entry input produces OUR order, OUR cycles, OUR
+   reorder — the FeasibleMemoryScheduler +
+   PrefetchDataOps translation is FAITHFUL, and the
+   blob's head-order difference vs the reference is the
+   INPUT WIRING's fingerprint, now with no scheduler
+   caveat attached to it.
+
+3. **THE −26 ASYNC DELTA — DECOMPOSED BY SHAPE** (the
+   new scripts/lfm-r26-hist-diff.py +
+   scripts/lfm-r26-nndma-shape-diff.py +
+   -shape-locs.py, over the round-24 captures: the ref's
+   r24-ref-band.ir 'Before WrapIntoAsyncRegions' vs our
+   r24-ours-band-bt37.ir). The BT38-entry per-name
+   deltas: NNDMA +26, memref.alloc −45, VPURT.Alloc +71
+   (ref-only — the swizzle-replacement form class:
+   swizzling.cpp:415-433 creates a NEW VPURT::Alloc at
+   the old op's position with appendLoc(origLoc,
+   "alloc_swizzling") and erases the old; our
+   stamp_alloc_swizzle keeps memref.alloc in place —
+   FORM-ONLY: static_allocation handles both kinds
+   symmetrically (static_allocation.cpp:261-272), the
+   spill path reads the swizzle KEY attr not the kind
+   (function_outlining_splitter.cpp:168-173 — ours
+   carries it, feasible_memory_scheduler_spilling.rs:1271-1290),
+   and the total alloc delta is +26 = the DMA delta: each
+   extra ref DMA carries its own buffer), const.Declare
+   −11 (ours-extra — the r20 windowing/patch residue),
+   PermuteCast +10 / GenericReshape +6 (the marshalling
+   tails), ViewOp +6016 / View −6010 (a print-form
+   alias). THE NNDMA −26 BY DST-SHAPE, EXACT:
+
+   | shape | ref | ours | delta |
+   |---|---|---|---|
+   | 1,1,4,64 | 24 | 0 | +24 |
+   | 1,1,16,64 | 24 | 0 | +24 |
+   | 1,1,8,64 | 0 | 6 | −6 |
+   | 1,1,32,64 | 0 | 6 | −6 |
+   | 1,32,4,288 | 6 | 0 | +6 |
+   | 1,32,1,1152 | 0 | 6 | −6 |
+   | 2048,16,1,1 | 10 | 20 | −10 |
+
+   **(i) THE QK-LAYERNORM CLUSTER-SPLIT WINDOWING (+24
+   net ref)**: 6 layers (2,5,8,10,12,14 — the
+   attention-full layers). The ref reads the
+   q_layernorm/k_layernorm Power tensors as SPLIT
+   halves — a SplitOp product with #0/#1, each half
+   [1,1,16,64] (q: 32 heads / 2 clusters) or
+   [1,1,4,64] (k: 8 kv-heads / 2), each half
+   DDR-read + CMX-copied = 8 DMAs/layer (4+4); ours
+   reads the whole [1,1,32,64] + [1,1,8,64] once each =
+   2 DMAs/layer, and OUR PRODUCTS ARE LOC-LESS (the
+   bare `input-0-CMX` — the round-23 net_input_locs
+   class again, this time on the QK-norm marshalling).
+   **(ii) THE KV SDPA SHAPE-FORM (±0)**: the
+   attention_full scale_multiply staging tensor is
+   [1,32,4,288] on the ref vs [1,32,1,1152] on ours —
+   the same 1152 elements, the ref preserving the
+   4×288 window decomposition, ours flattened (the r23
+   class (c), now precisely a SHAPE-FORM, not a
+   count). **(iii) THE SCALESHIFT DOUBLE-EMIT (−10
+   ours)**: the [2048,16,1,1] gating-chain staging DMA —
+   the ref emits ONE per layer at the bare
+   `Multiply_3` loc (10 layers: 0,1,3,4,6,7,9,11,13,15
+   — the non-windowed ones), ours TWO per layer
+   (`Multiply_2` AND `Multiply_3`, both with the
+   `.as_scaleshift.expand_act_channels.input-1-CMX`
+   suffix — the r23 "scaleshift DDR/CMX split 10/74 vs
+   20/64" class, now precisely: OUR DOUBLE-EMIT is the
+   delta). All three classes are born in the BT20-37
+   marshalling tail (at the bufferize-exit there are
+   ZERO NNDMAs on either side — the DMA forms appear
+   with ConvertToDMA/OptimizeConvertDMA), and they are
+   the exec-graph content the (now proven faithful)
+   scheduler consumes differently — the head-order
+   owner, with the BT38-exit exec heads themselves
+   matching position-for-position (the round-24
+   finding).
+
+4. **THE BLOB**: unchanged by construction — the round
+   touched the transcript instrument and the analysis
+   scripts only. The corpus gate 10/10 re-verified on
+   the tree; the qwen full-blob gate IDENTICAL
+   (875.00 s, re-run this round); the ds_shave_exit
+   gate re-run on the final tree.
+
+## (aj) Reproduce (round 26)
+
+```
+# THE TRANSCRIPT FIXES + THE END-TO-END VERDICT (the r25 walk + the
+# round-26 tree's scripts/r25-sched-transcript.py)
+python3 scripts/r25-sched-transcript.py \
+    ~/.cache/zeolite/refdump/lfm/r25-lfm-sched-input.txt \
+    --ours-trace ~/.cache/zeolite/refdump/lfm/r25-lfm-sched-trace.txt \
+    > /tmp/opencode/lfm-transcript-r26.txt 2>/tmp/opencode/lfm-transcript-r26.err
+                                          # the BANNER REORDER VERDICT: MATCH
+                                          # (9,064 ops); the PREFETCH-REORDER
+                                          # line now APPROXIMATE (1,046 loc
+                                          # collisions) — superseded by the
+                                          # banner check
+python3 scripts/r25-trace-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r25-lfm-sched-trace.txt \
+    /tmp/opencode/lfm-transcript-r26.txt
+                                          # MATCH — 504,291 trace lines
+                                          # identical (the WHOLE two-run
+                                          # sequence, both passes, all
+                                          # stall-reduces)
+# the gqa shakedown (the fix must not break it)
+python3 scripts/r25-sched-transcript.py \
+    ~/.cache/zeolite/refdump/lfm/r25/gqa-sched-input.txt \
+    --ours-trace ~/.cache/zeolite/refdump/lfm/r25/gqa-sched-trace.txt
+                                          # MATCH — 2,048 lines + banner MATCH
+# THE −26 DECOMPOSITION (the r24 captures)
+bash scripts/mem-gate.sh python3 scripts/lfm-r26-hist-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-band.ir "Before WrapIntoAsyncRegions" \
+    ~/.cache/zeolite/refdump/lfm/r24-ours-band-bt37.ir
+                                          # the per-name deltas: NNDMA +26,
+                                          # alloc-classes +26 net, VPURT.Alloc
+                                          # +71 (the form class)
+bash scripts/mem-gate.sh python3 scripts/lfm-r26-nndma-shape-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-band.ir "Before WrapIntoAsyncRegions" \
+    ~/.cache/zeolite/refdump/lfm/r24-ours-band-bt37.ir
+                                          # the seven-row shape table — the
+                                          # three classes, sum +26 EXACT
+bash scripts/mem-gate.sh python3 scripts/lfm-r26-nndma-shape-locs.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-band.ir "Before WrapIntoAsyncRegions" \
+    ~/.cache/zeolite/refdump/lfm/r24-ours-band-bt37.ir
+                                          # the locs: q/k_layernorm Power
+                                          # (6 layers) vs our bare input-0-CMX;
+                                          # SDPA attention_full; Multiply_3 vs
+                                          # Multiply_2+Multiply_3
+```
+
+Gates round 26 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**
+(1 passed, 875.00 s); the ds_shave_exit_gate re-run on the final tree;
+`cargo fmt --all --check` clean.
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+MARSHALLING-CLASS ROOTS — the BT20-37 band translation surface behind
+the three named classes: the QK-layernorm cluster-split windowing
+(ours reads whole, the ref marshalls the 2-cluster SplitOp halves —
+and our products are LOC-LESS: the bare input-0-CMX), the SDPA
+[1,32,4,288] shape-form, and the scaleshift double-emit (the per-layer
+Multiply_2/Multiply_3 staging); the entry boundary needs the ref's own
+BT23/24 captures (the ~380-s compile each) to bracket the exact member;
+(2) THE PIN FIRES once the BT86-entry state matches
+4,028/4,047/1,612/3,504/274 (the SIM_COST_PINS vector, armed); (3) THE
+MARSHALLING TAILS' LOC PAIRING (the PermuteCast +10 / GenericReshape
++6 rows under the base-loc rule).
+
