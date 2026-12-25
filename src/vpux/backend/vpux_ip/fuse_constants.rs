@@ -39,6 +39,14 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.FuseConstants";
 
+// LFM ROUND 29: the payload-length probe's cell (set once from the env
+// at pass-run time; the std::cell route avoids re-reading the env per
+// piece).
+thread_local! {
+    static ZDEC29_FUSE_PAYLOAD: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// NCETaskType (VPUIP/attributes.td:62-79): CONV = 0, ELTWISE = 4,
 /// AVEPOOL = 3 — the fused- ineligible task types (:186-188).
 const TASK_ELTWISE: i64 = 4;
@@ -119,6 +127,8 @@ impl Pass for FuseConstantsPass {
         "dialect/VPUIP/transforms/passes/fuse_constants.cpp:175-246 (matchAndRewrite + getInputsInFusingOrder :125-173 + getFusedConstantType :177-206 + replaceConstantsWithFusedConstant :56-79)"
     }
     fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
+        // LFM ROUND 29: the payload probe's env read (once per run)
+        ZDEC29_FUSE_PAYLOAD.with(|f| f.set(std::env::var("ZEOLITE_DEBUG_FUSE_PAYLOAD").is_ok()));
         // collectOpsAndApplyPatterns — the walk over NCEClusterTask ops
         // (collected first: the rewrite erases the per-piece Copies)
         let tasks: Vec<OpId> = ctx
@@ -278,7 +288,23 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
             .or_else(|| ctx.get_attr(p.declare, "content"))
         {
             Some(a) => match a.as_byte_slice() {
-                Some(b) => content.extend_from_slice(b),
+                Some(b) => {
+                    // LFM ROUND 29: the per-piece PAYLOAD length against
+                    // the type-derived `bytes` — the temporal-conv class
+                    // (the [1,1,1,49152] f16 fused blobs materializing
+                    // 65,536 B) needs the piece whose window under-runs
+                    ZDEC29_FUSE_PAYLOAD.with(|f| {
+                        if f.get() {
+                            eprintln!(
+                                "fuse-payload: piece={:?} type_bytes={} payload_bytes={}",
+                                ctx.op(p.declare).loc,
+                                p.bytes,
+                                b.len()
+                            );
+                        }
+                    });
+                    content.extend_from_slice(b)
+                }
                 None => return no_materialized_content(ctx, p.declare),
             },
             None => return no_materialized_content(ctx, p.declare),

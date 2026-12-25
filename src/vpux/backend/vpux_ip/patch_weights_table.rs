@@ -558,8 +558,23 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // fetched by ~26 per-layer DMAs, the mile-34 pin) + the relocate
     // params; `content` stays as the payload bytes for the
     // byte-window consumers (the same form the fold products carry).
+    //
+    // LFM ROUND 29 (the temporal-conv kernel class): the byte base
+    // covers the source's FULL payload, never the patch window alone.
+    // The r21 windowed form (`num_entries * 4`) equals the full
+    // payload for every STANDALONE-table source (the DS SDPA tables,
+    // the [8192,1,1,4] windows — their extent IS the patch window),
+    // so this is the same key there; but for a FUSED [table][data]
+    // source it must cover the data section too — the reference's
+    // identity is the whole fuse composition (`ContentAttr::fuse`
+    // composes the weights' ContentAttr inside), and the windowed key
+    // merged the LFM layers 6/9 temporal blobs onto 13/15's: the
+    // shared placeholder-table bytes + the schedule's equal CMX
+    // addresses made the identities equal while the KERNEL sections
+    // differed (the golden's 10 distinct kernel hashes vs ours 8, the
+    // two blobs' readers re-pointed at the surviving product).
     let base_key =
-        crate::vpux::passes::canonicalizer::content_identity_of(ctx, table_const, num_entries * 4)
+        crate::vpux::passes::canonicalizer::content_identity_of(ctx, table_const, usize::MAX)
             .unwrap_or_else(|| Attribute::Opaque(format!("op{}", table_const.0)));
     // THE SIZE TERM: the reference's `weightsTableSize` param is the
     // STANDALONE table's own extent (getWeightTableSize's unfused arm
@@ -888,6 +903,60 @@ mod tests {
     #[test]
     fn is_a_named_pass() {
         assert_eq!(PatchWeightsTablePass.name(), PASS);
+    }
+
+    /// LFM ROUND 29 (the temporal-conv kernel class): the patch
+    /// product's byte base covers the source's FULL payload. Two
+    /// fused [table][kernel] sources sharing the placeholder-table
+    /// bytes (the first 32,768 B) but carrying DIFFERENT kernels must
+    /// key differently — the r21 windowed form (`num_entries * 4`)
+    /// made their identities equal and the OperationFolder merged the
+    /// LFM layers 6/9 temporal blobs onto 13/15's (the golden's 10
+    /// distinct kernel hashes vs ours 8). For a STANDALONE-table
+    /// source the full payload IS the patch window, so the key is
+    /// unchanged there (the DS SDPA class).
+    #[test]
+    fn the_patch_identity_covers_the_full_fused_source() {
+        let (mut ctx, body) = module_with_func();
+        let (a, b) = {
+            let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+            let ty = NdType::new(
+                Shape(vec![1, 1, 1, 128]),
+                DimsOrder::NCHW,
+                ElemType::F16,
+                MemoryKind::DDR,
+            );
+            let a = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![ty.clone()],
+                body,
+            );
+            let c2 = b.create(OpName::new("const", "Declare"), vec![], vec![ty], body);
+            // the shared 32-word table section, different kernel tails
+            let mut pa = vec![0x11u8; 32 * 4];
+            pa.extend(vec![0xAAu8; 64]);
+            let mut pb = vec![0x11u8; 32 * 4];
+            pb.extend(vec![0xBBu8; 64]);
+            b.ctx()
+                .set_attr(a, "content", crate::vpux::ir::Attribute::Bytes(pa.into()));
+            b.ctx()
+                .set_attr(c2, "content", crate::vpux::ir::Attribute::Bytes(pb.into()));
+            (a, c2)
+        };
+        let full_a =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, a, usize::MAX)
+                .unwrap();
+        let full_b =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, b, usize::MAX)
+                .unwrap();
+        assert_ne!(full_a, full_b, "different kernels must key differently");
+        // the windowed form (the r21 key) — what over-merged the class
+        let win_a =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, a, 32 * 4).unwrap();
+        let win_b =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, b, 32 * 4).unwrap();
+        assert_eq!(win_a, win_b, "the windowed key cannot see the kernel tail");
     }
 
     #[test]
