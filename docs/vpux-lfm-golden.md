@@ -3549,3 +3549,143 @@ TABLE MERGE SETS close (+661,504 -> ?); (3) the residual view-loc
 classes (the ~468 empty-loc views vs the ref's bare-loc forms — a
 form/loc class, the populations match within ±10 PermuteCast /
 ±6 GenericReshape at the BT38 entry).
+
+
+## (as) Round 31 — THE TRANSPOSITION ROOT: A DOUBLED USE ENTRY (the substrate's RAUW helpers double-registered every moved use; the corrupted hasOneUse count declined MoveThroughAdd, so the scale conv's OUTPUT AR never folded through the mask Add, so EfficientIROrder's moveBefore(first user) never pulled the conv past the broadcast chain) + THE COST VECTOR APPLIES + THE CASCADE COLLAPSES (the blob +676,368 -> −126,800, 17 -> 16 DIFF sections, the barrier band +226 -> +6, the table classes flipped to ours-fewer). THE LEDGER: 16 DIFF sections, **−126,800 B** (the blob 1,059,929,104 B; the pool delta −124,928).
+
+1. **THE 2-MISMATCH ANATOMY (dump-first, both sides)**: at the
+   FA-entry ours carries [DPU(scale_multiply conv)@1198,
+   DMA_NN(mask_add.broadcast_rhs)@1199] where the reference carries
+   [DMA_NN@1198, DPU@1199] — the broadcast chain sits BEFORE the
+   scale conv's staging in the reference, AFTER the conv in ours
+   (the other five attention layers match positionally because they
+   SHARE layer 2's broadcast product — the ref's layer-5 DPU deps
+   literally reference the layer-2 execs `_11120`/`_11124`). The
+   ref's IE-exit order is `[.., AR(balance), GroupConvolution, Tile,
+   PC, SC, Add, ..]` — OURS TOO (both create [conv, tile] at the IE
+   band). The ref's VPU stage carries `[.., balance AR, mask copy,
+   Tile, tile copy, PC, SC, in0/in1/in2 staging, conv, ..]` — the
+   conv MOVED AFTER the broadcast cluster somewhere in the VPU band.
+
+2. **THE MECHANISM (the reference's own two-pass chain)**: (a)
+   `MoveThroughAdd` (propagate_affine_reshape.cpp:1264-1370, the
+   :115 site) folds the AdjustConvolutionInputShape OUTPUT AR
+   through the mask Add — `ShapeCast(another_input)` to the AR
+   input's shape, the Add CLONED over `[AR_input, shapecast]`
+   (retyped into the conv's [1,32,4,288] balance domain), the AR
+   composed over the moved Add (`reshape_out`), the original output
+   AR orphaned and DCE'd — so the conv's FIRST USER becomes the Add
+   itself; (b) `EfficientIROrder`'s reorderOperations general arm
+   (reorder_ir_utils.cpp:55-70, moveBefore(first user)) then pulls
+   the conv to just before the Add — i.e., AFTER the whole
+   [broadcast + marshalling] cluster — THE REF'S ORDER. Ours kept
+   the output AR (the Add stayed [1,32,1,1152], the marshalling
+   targeted it), so the conv's first user was the adjacent AR and
+   the move was a no-op.
+
+3. **THE ROOT (a substrate bug, not a translation gap)**: our
+   MoveThroughAdd is translated 1:1 AND fires on the exact form in
+   isolation (the unit test). On the walk it declined at the
+   single-use gate: the output AR's uses list carried the Add's
+   `(op, operand-0)` entry TWICE. `IE.move-permute-post-eltwise`
+   (member 232) is where the doubling enters (the new
+   ZEOLITE_DSIE_USE_AUDIT instrument — every live op's operand must
+   appear in its value's uses list EXACTLY once, checked per member):
+   the pass's two RAUW helpers (`replace_uses_where_owner_is_
+   permute_child` :1433-1457 + `replace_all_uses_except` :1461-1483)
+   called `ie::set_operand` inside the uses loop (which INSERTS the
+   use into the new value's list at the head) AND THEN
+   splice-onto-front prepended the same `moved` entries again —
+   every moved use DOUBLED. The same bug in
+   propagate_mem_permute_through_eltwise.rs's
+   `replace_all_uses_except_op` (:1188-1210). THE FIX (the ie.rs
+   `replace_all_uses_except` form, mlir's `use.set` = dropUse+addUse
+   — ONE registration): the direct operand write
+   `ctx.ops[u.op].operands[u.operand] = to` in the loop, the single
+   prepend after. THE AUDIT IS NOW CLEAN (zero offenders over the
+   whole 272-member IE walk; the pre-existing count-0 class = the
+   block args, which keep no uses list on this substrate — skipped).
+
+4. **THE CONVERGENCE**: the audit clean -> MoveThroughAdd FIRES on
+   all six attention layers -> the output AR folds through the Adds
+   (the marshalling retargets to the [1,32,4,288] domain) ->
+   EfficientIROrder moves the convs past the broadcast chains ->
+   THE COST VECTOR APPLIES (the r30 guard prints no DECLINE line:
+   the 9,090-exec kind sequence matches position-for-position) ->
+   the schedule runs under real VPUNN costs. THE CASCADE: the blob
+   1,060,732,272 -> 1,059,929,104 (−803,168); the ledger 17 -> 16
+   DIFF sections, **+676,368 -> −126,800 B** (0.012%); the barrier
+   band 4,254 -> 4,034 barriers / queues 4,060-1,622 -> 4,046-1,610
+   (THE PIN at 4,028/4,047-1,612: **+6 barriers, −3 DMA tasks away**);
+   the DPU/SHAVE task populations EXACT (dpu.invariant
+   1,233,408==1,233,408, dpu.variant 1,483,776==1,483,776 — the
+   [1,32,4,288]-domain Add now pools like the ref's); the pool
+   classes FLIPPED: the +13x32,768 and +3x73,728 ours-extra bands
+   GONE (now ours 36 vs gold 40 tables — a −4x32,768 residue, the
+   address-coupled merge sets over-merging under the new schedule)
+   + the small tails (+1x8,192, −1x3,072, +1x1,024; sum −124,928 ==
+   the pool delta).
+
+5. **THE REMAINING 16 SECTIONS**: the size-equal payload band
+   (MetadataSection/shave.params/task.shave.invocation/dpu.invariant/
+   dpu.variant/mapped_inference/perf.metrics — the SAME records, the
+   pid/address cascade), the size band (buffer.Constant −125,928,
+   managedBarrier +96, task.dma.0.0 −224, task.dma.0.1 −448,
+   workItem −704), and the rela tables. THE NEXT SURFACE: the
+   +6-barrier/+3-DMA residue (the pin's last distance — bracket the
+   SimplifySchedule entry state), the table merge sets (the
+   −4x32,768 flip), the pointer/pid cascade in the size-equal
+   sections.
+
+## (at) Reproduce (round 31)
+
+```
+# THE USE-LIST AUDIT (the root instrument — zero offenders post-fix)
+export ZEOLITE_DSIE_USE_AUDIT=1
+bash scripts/lfm-ours-bracket.sh r31n 1
+grep -ac "USE-AUDIT" ~/.cache/zeolite/refdump/lfm/r31n.err   # 0
+# THE MOVE-THROUGH-ADD TRACE (the fold's fire)
+export ZEOLITE_DEBUG_MTA=1
+bash scripts/lfm-ours-bracket.sh r31o 41,99
+grep -a "MTA\[" ~/.cache/zeolite/refdump/lfm/r31o.err | grep mask_add | head
+                                  # ... decline: no AffineReshape input (the :210
+                                  # site, pre-AR), then FIRE (the :115 site)
+# THE PIN (now +6 barriers away)
+grep -a "guard DECLINE" ~/.cache/zeolite/refdump/lfm/r31o.err
+                                  # barriers 4034 (pins 7086/6628/4028);
+                                  # queues 4046/1610/3504/274
+# THE LEDGER
+bash scripts/mem-gate.sh ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r31n.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # DIFFER -126,800; 16 DIFF sections
+# THE POOL CENSUS (the table classes flipped)
+bash scripts/mem-gate.sh python3 scripts/lfm-r29-pool-classes.py \
+    ~/.cache/zeolite/refdump/lfm/r31n.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # -4x32768 +1x8192 -1x3072 +1x1024
+                                  # ... sum -124,928
+```
+
+Gates round 31 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT, twice, fresh paths); the qwen full-blob
+gate **IDENTICAL** (1127.05 s); the ds_shave_exit_gate IDENTICAL
+(the round's commit message carries the run); the lib suite 1,337
+passed 0 failed (+2: move_through_add_fires_on_the_sdpa_output_ar +
+moved_uses_are_registered_exactly_once — the root pin); `cargo fmt
+--all --check` clean; the LFM walk determinism byte-identical
+(r31n == r31o == 1,059,929,104 B across the debug-cleanup boundary).
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
++6-BARRIER/+3-DMA RESIDUE — the pin's last distance (4,034 vs 4,028
+barriers, 4,046/1,610 vs 4,047/1,612 queues; bracket the
+SimplifySchedule entry band against the ref's r22-ref-barriers.ir
+captures; the task.dma −1/−2 and workItem −11 record deltas are the
+same class); (2) THE TABLE MERGE SETS' FLIP (the −4x32,768: ours 36
+vs gold 40 tables — the RelocateWeightsTable products' CMX-address
+coupling under the NEW schedule; re-read the r30 merge-set census);
+(3) THE SIZE-EQUAL PID/ADDRESS CASCADE (the 7 sections whose record
+populations are EXACT — the barrier-pid assignment + the pointer
+words); (4) the residual view-loc classes (the ±10 PermuteCast /
+±6 GenericReshape band — now INCLUDING the balance-domain
+marshalling the fold introduced, if any).

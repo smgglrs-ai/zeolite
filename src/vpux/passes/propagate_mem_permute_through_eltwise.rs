@@ -1189,7 +1189,10 @@ fn replace_all_uses_except_op(ctx: &mut IrContext, from: ValueId, to: ValueId, e
     let mut moved = Vec::new();
     for u in &old_uses {
         if u.op != except_op {
-            ie::set_operand(ctx, u.op, u.operand, to);
+            // LFM r31 USE-LIST FIX: the direct operand write (the
+            // ie::set_operand + prepend double — see
+            // move_permute_post_eltwise.rs's twin fix)
+            ctx.ops[u.op.0 as usize].operands[u.operand] = to;
             moved.push(*u);
         }
     }

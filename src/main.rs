@@ -2941,6 +2941,80 @@ fn main() {
                                 }
                                 // ds53: the IE-member IR dump (the const-order
                                 // bisect; the backend BT dump's print form)
+                                // LFM r31: the use-list audit — every live
+                                // op's operand must appear in its value's
+                                // uses list EXACTLY once, and every uses
+                                // entry must match a live op's actual
+                                // operand (the doubled-(583,0) root hunt;
+                                // env-gated, stderr-only).
+                                if std::env::var("ZEOLITE_DSIE_USE_AUDIT").is_ok() {
+                                    let mut offenders = 0usize;
+                                    let mut first: Option<String> = None;
+                                    for o in ctx.walk_block(ctx.module_block()) {
+                                        let od = ctx.op(o);
+                                        for (idx, &v) in od.operands.iter().enumerate() {
+                                            // block-arg values keep no uses
+                                            // list on this substrate (a
+                                            // pre-existing count-0 class) —
+                                            // audit op-result values only
+                                            if !matches!(
+                                                ctx.values[v.0 as usize].def,
+                                                zeolite::vpux::ir::ValueDef::OpResult { .. }
+                                            ) {
+                                                continue;
+                                            }
+                                            let n = ctx.values[v.0 as usize]
+                                                .uses
+                                                .iter()
+                                                .filter(|u| u.op == o && u.operand == idx)
+                                                .count();
+                                            if n != 1 {
+                                                offenders += 1;
+                                                if first.is_none() {
+                                                    first = Some(format!(
+                                                        "op#{o:?} {} operand {idx} value#{v:?} \
+                                                         count {n} (loc {:?})",
+                                                        od.name.to_string(),
+                                                        od.loc
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mut stale = 0usize;
+                                    let mut first_stale: Option<String> = None;
+                                    for (vi, vd) in ctx.values.iter().enumerate() {
+                                        for u in &vd.uses {
+                                            let ok = ctx
+                                                .ops
+                                                .get(u.op.0 as usize)
+                                                .map(|od| {
+                                                    od.block.is_some()
+                                                        && od.operands.get(u.operand)
+                                                            == Some(&zeolite::vpux::ir::ValueId(
+                                                                vi as u32,
+                                                            ))
+                                                })
+                                                .unwrap_or(false);
+                                            if !ok {
+                                                stale += 1;
+                                                if first_stale.is_none() {
+                                                    first_stale = Some(format!(
+                                                        "value#{vi:?} use ({:?},{}) stale",
+                                                        u.op, u.operand
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if offenders > 0 || stale > 0 {
+                                        eprintln!(
+                                            "vpux-dsie: USE-AUDIT[IE{i:03}]: {offenders} \
+                                             operand-count offenders, {stale} stale entries; \
+                                             first: {first:?}; first stale: {first_stale:?}"
+                                        );
+                                    }
+                                }
                                 if ie_ir_bts.contains(&i) {
                                     if let Some(prefix) = ie_ir_prefix.clone() {
                                         let mut out = String::new();
