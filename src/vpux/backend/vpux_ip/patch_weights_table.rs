@@ -549,20 +549,33 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // distinct pool positions, the r20 pool decode's own evidence).
     // The mile-34 byte-fnv key (the patched bytes as `content`)
     // over-merged that class (ours 3 vs the golden's 8 on the LFM
-    // graph). The chain key = the source's own identity (its recorded
-    // fold chain, or — for a chainless source — its RESOURCE id) +
-    // the relocate params, exactly derived_content_attr's form;
-    // `content` stays as the payload bytes for the byte-window
-    // consumers (the same form the fold products carry).
-    let identity = crate::vpux::passes::canonicalizer::derived_content_attr(
-        ctx,
-        table_const,
-        format!(
-            "relocate_weights_table::ptr={weights_ptr_val},sparsity={sparsity_ptr},\
-             size={table_size},bits={weights_elem_bit_size},comp={compression_key:?},\
-             align={alignment},ch=0,oc=0"
-        ),
-    );
+    // graph). The chain key = the source's IDENTITY (its recorded
+    // fold chain, or — for a chainless fusion product — its BYTE
+    // identity: the reference's own OperationFolder has already CSE'd
+    // byte-equal fused sources by the time PatchWeightsTable runs, so
+    // they are ONE source in the chain composition —
+    // content_identity_of's form; the DS golden's ONE 6,144-B table
+    // fetched by ~26 per-layer DMAs, the mile-34 pin) + the relocate
+    // params; `content` stays as the payload bytes for the
+    // byte-window consumers (the same form the fold products carry).
+    let base_key =
+        crate::vpux::passes::canonicalizer::content_identity_of(ctx, table_const, num_entries * 4)
+            .unwrap_or_else(|| Attribute::Opaque(format!("op{}", table_const.0)));
+    // THE SIZE TERM: the reference's `weightsTableSize` param is the
+    // STANDALONE table's own extent (getWeightTableSize's unfused arm
+    // — the type's total size); this substrate's fused-blob arithmetic
+    // (`weights_ptr − base_offset`) is per-layer-distinct bookkeeping
+    // that does not shape the product (the patch extent is
+    // `num_entries` words either way — the DS layers 0+27 pair: equal
+    // 4,096-B products, equal params, distinct fused-root offsets).
+    // The key carries the EFFECTIVE extent (the words actually
+    // patched), restoring the reference's merge semantics.
+    let patched_extent = num_entries * 4;
+    let identity = Attribute::Opaque(format!(
+        "{base_key:?}|relocate_weights_table::ptr={weights_ptr_val},sparsity={sparsity_ptr},\
+         size={patched_extent},bits={weights_elem_bit_size},comp={compression_key:?},\
+         align={alignment},ch=0,oc=0"
+    ));
     ctx.set_attr(new_const, "content", Attribute::Bytes(shared));
     ctx.set_attr(new_const, "content_attr", identity);
     let old_result = ctx.op(table_const).results[0];

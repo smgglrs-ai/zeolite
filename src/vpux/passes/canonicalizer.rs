@@ -1261,6 +1261,43 @@ pub(crate) fn derived_content_attr(
     Attribute::Opaque(format!("{base_key:?}|{transform}"))
 }
 
+/// The patch product's BASE identity (LFM ROUND 21): the fnv over the
+/// FIRST `window_bytes` of the source's payload — the TABLE WINDOW
+/// the patch actually reads — the reference's own base semantics:
+/// the reference patches the STANDALONE table const whose ContentAttr
+/// is its DENSE content (`createWeightsTableData`'s pristine words —
+/// the ramp + the per-OC scale/bias words), so two sources whose
+/// table windows are byte-equal are the SAME base in the reference's
+/// chain composition — the DS golden's ONE 4,096-B SDPA slot fetched
+/// by BOTH layers' DMAs (layers 0+27: byte-equal pristine windows,
+/// per-layer-distinct fused-blob tails and fold-stamped
+/// `content_attr` chains on this substrate). The chain form is
+/// deliberately NOT consulted at the patch boundary: the fold-stamped
+/// chain keys are the fold-CSE device (gqa13's discipline), finer
+/// than the reference's dense base here.
+pub(crate) fn content_identity_of(
+    ctx: &mut IrContext,
+    op: OpId,
+    window_bytes: usize,
+) -> Option<Attribute> {
+    let bytes = ctx
+        .op(op)
+        .attrs
+        .get("content_bytes")
+        .and_then(|a| a.as_byte_arc())
+        .or_else(|| {
+            ctx.op(op)
+                .attrs
+                .get("content")
+                .and_then(|a| a.as_byte_arc())
+        })?;
+    let n = window_bytes.min(bytes.len());
+    Some(Attribute::Int {
+        value: fnv1a(&bytes[..n]) as i64,
+        width: 64,
+    })
+}
+
 /// VPUIP::PermuteCastOp::fold's SPLAT const arm (permute_cast.cpp:
 /// 447-479): every reference arm leaves a splat's bytes unchanged —
 /// the folded const is the result type (the order change) over the

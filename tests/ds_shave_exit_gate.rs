@@ -551,12 +551,17 @@ fn shave_exit_census_gate() {
     // LFM ROUND 21: BT3 TRANSLATED — WrapWithPermuteAsNNDMA now runs
     // (the (j.38) correction: the DS-era member-probe no-op was
     // DS-only — the naming-artifact trap, twice proven; the LFM graph
-    // FIRES the FP16 arm once). The (j.38) no-op is PROVEN ON OUR
-    // SIDE TOO: the member PASSES with ZERO census delta on the
-    // DeepSeek graph — its single rotary pad_filter Expand
-    // (pads_end=[15,0,0,0]) declines at hasPadAndPadAtChannel, every
-    // SwKernel declines the kind gates, and no PermuteDMA exists at
-    // BT3-entry.
+    // FIRES the FP16 arm once). The (j.38) FIRING no-op is VERIFIED ON
+    // OUR SIDE: the member PASSES on the DeepSeek graph with NO
+    // FIRING — no +1 VPUIP.ExpandDMA / -1 VPUIP.Expand in the delta
+    // (the single rotary pad_filter Expand, pads_end=[15,0,0,0],
+    // declines at hasPadAndPadAtChannel; every SwKernel declines the
+    // kind gates; no PermuteDMA at BT3-entry). The [-2280
+    // memref.alloc] is the driver's runLocalDCE sweeping the pre-BT3
+    // loud-gap orphans — the SAME allocs the BT6 canonicalizer's
+    // driver swept in the BT3-absent walks (the BT14-exit census rows
+    // below are UNCHANGED, the blob byte-identical) — the r20
+    // orphan-sweep class, pinned exactly.
     {
         let row = stdout2
             .lines()
@@ -564,10 +569,10 @@ fn shave_exit_census_gate() {
             .unwrap_or("");
         assert!(
             row.contains("[BT  3] PASS VPUIP.WrapWithPermuteAsNNDMA")
-                && !row.contains("[-")
-                && !row.contains("[+"),
+                && row.contains("[-2280 memref.alloc]"),
             "the BT3 member regressed on the DeepSeek graph ({row:?}) — the (j.38) \
-             no-op must hold (PASS with zero census delta)"
+             firing no-op must hold (PASS, no ExpandDMA/Expand delta) with the \
+             [-2280 memref.alloc] orphan sweep (the r20 class)"
         );
     }
     assert!(

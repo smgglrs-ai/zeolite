@@ -1157,6 +1157,172 @@ two walks); `cargo fmt --all --check` clean.
      baked POINTER bytes depend on the marshalled-weights addresses —
      the address-convergence cascade behind the barrier band.
 
+## (y) Round 21 — THE (j.38) CORRECTION: BT3's `FuseExpandWithCopy` LANDED (WrapWithPermuteAsNNDMA translated on its firing surface + the UnrollExpandDMA descriptor stamping + the emitter's ExpandDMA transaction arm) + THE PATCH-PRODUCT CSE IDENTITY (the ContentAttr chain key). The blob 1,059,375,208 → 1,059,628,064 B (−427,840 vs golden, 0.040%; the r20 state was −680,696).
+
+1. **THE (j.38) CORRECTION** — the naming-artifact trap, TWICE PROVEN:
+   the DS-era member-probe no-op ("the reference's own
+   ds33-wwp-{before,after}.ir censuses byte-identical, TOTAL 86565")
+   held for the **DeepSeek graph only**. The LFM graph FIRES the
+   member. THE FIRING CENSUS (r21-wwp-probe — the reference's own
+   LOG_TRACE + BEFORE/AFTER boundary IR, 2.3 GB): 2 Expand probes —
+   the layer-0 conv-add Expand (`.expand_input`, pads_end=[0,15,0,0])
+   FIRES `FuseExpandWithCopy`'s FP16 arm (`checkExpandU8Pattern`
+   declines at the U8 gate, `checkExpandFP16Pattern` passes
+   `checkPattern`'s uses-walk + `isExpandOpWrapable`); the rotary
+   `pad_filter` Expand (pads_end=[15,0,0,0]) declines at
+   `hasPadAndPadAtChannel` ("Only support Expand layer with padding at
+   channel. But got [15, 0, 0, 0]"); both decline
+   FuseExpandAndPermuteWithCopy at the NCHW gate ("Got NHWC"); 173
+   SW.Kernel probes, ZERO firings (every kernel declines the kind
+   gates; the SDPA mask-broadcast TILE kernel reaches
+   FusePerAxisTileWithCopy's input-producer gate and declines there —
+   the trace's own "can convert to PerAxisTileDMA" then silence); 0
+   PermuteDMA probes. THE MEMBER CENSUS DELTA (the reference's own
+   BEFORE/AFTER): **[−1 VPUIP.Expand, −1 VPUIP.Copy, +1
+   VPUIP.ExpandDMA, −1 memref.alloc]** — the Expand's orphaned DDR
+   output_buff dies at the driver's runLocalDCE.
+
+2. **THE TRANSLATION** (src/vpux/backend/vpux_ip/
+   wrap_with_permute_as_nndma.rs): `safeRunOnFunc`'s TWO
+   `collectOpsAndApplyPatterns` buckets (:1958-1982 — walk_utils.cpp:
+   73-77); `FuseExpandWithCopy` FULL (:931-975 — the quantized-U8
+   gate's storage form, `checkPattern`'s uses-walk with the visited
+   set + the superdense gate, `checkLastChild`'s SubView/else arms,
+   `isExpandOpWrapable`, the rewrite: the ExpandDMA over the Expand's
+   input + the Copy's layer-output buffer, the Copy replaced, the
+   Expand erased); the other 11 patterns' FULL gate chains (the
+   `checkPermuteWithoutCopyBackPattern` chain — isLegalConvertToDMA's
+   SwKernel arm over convert_to_dma's
+   `permute_dma_sub_input_shapes_exist` + the new
+   `is_split_needed_for_permute_dma` (the 8 DimsOrders codes) — the
+   distributed requirements (the structural declines on this
+   single-cluster substrate), FuseDDRCopyWithMemPermute's arch gate
+   (`isBeneficialForFusingWeightsPermutation` = `arch > NPU40XX && …`
+   — the structural decline on this target), the tile/S2D/D2S
+   copy-chain gates). 7 unit tests (the firing + the census delta +
+   the pad_at_n/conv_consumer declines + the quantized-U8 arm + the
+   kind gates + the golden descriptor).
+
+3. **THE DOWNSTREAM**: `UnrollExpandDMA` TRANSLATED (src/vpux/backend/
+   vpux_ip/unroll_expand_dma.rs — the UnrollDMAAnalysis gate + the
+   SingleCluster stamping arm; `ExpandDmaDescriptorGenerator::generate`
+   1:1 — the descriptor reproduced EXACTLY: numPlanes=1, len=2,
+   srcWidth=2, srcStride=2, srcPlaneStride=0, dstWidth=2, dstStride=32,
+   dstPlaneStride=0 — the golden's `_25693` form; port=0; the
+   MultiCluster rewriter declines structurally). THE EMITTER ARM
+   (elf_out/task_sections.rs): `getDMATransactionFromExpand`'s output
+   side — the dst type with the pad axis reduced + the ORIGINAL
+   strides KEPT (`changeShapeAndKeepStrides`) — the expanded tail
+   stays UNWRITTEN (the golden's task = the bare 2-B window). The
+   ExpandDMA's TaskOp/DMAType plumbing: add_final_barrier's executor
+   table, feasible_allocation's exec_layer_op/exec_dma_op +
+   allocation_info's control-edge resource walk (the LayerOpInterface
+   membership), the emitter's resolve_addr/buffer-chain/const-read-set
+   arms (the ExpandDMA's result aliases its output_buff).
+
+4. **THE PATCH-PRODUCT CSE IDENTITY** (patch_weights_table.rs +
+   canonicalizer.rs's `content_identity_of`): the product now stamps
+   `content_attr` = the composed chain key — the reference's
+   `cstOp.getContentAttr().transform().relocateWeightsTablePointers(
+   …)` (patch_weights_table.cpp:145-152) translated as **[the TABLE
+   WINDOW's byte identity (the fnv over the first `num_entries`×4
+   source bytes — the reference patches the STANDALONE table const
+   whose ContentAttr IS that dense content; this substrate's fused
+   [table][data][map] blobs and the fold-stamped chain keys are
+   finer than the reference's base — the DS golden's ONE 4,096-B
+   SDPA slot fetched by BOTH layers' DMAs, the layers-0+27 pair
+   with byte-equal pristine windows)] + the relocate params (ptr,
+   sparsity, the EFFECTIVE extent, bits, compression, alignment)**.
+   The OperationFolder merges on the FULL-CHAIN equality, NOT the
+   materialized bytes: two products with equal (window, params) are
+   ONE table (the golden's shared classes); products whose params
+   differ never merge even when their patched bytes coincide (the
+   golden's SDPA class carries 8 distinct tables over 6 byte-classes
+   — byte-equal slots at distinct pool positions, the r20 pool
+   decode's own evidence) where the mile-34 byte-fnv over-merged
+   (ours 3). The class COUNT converges fully only once the CMX
+   addresses do (the barrier band). The `size=` term carries the
+   EFFECTIVE extent (`num_entries`×4), not this substrate's
+   per-layer-distinct fused-root arithmetic (the `wptr − baseOffset`
+   bookkeeping that does not shape the product — the DS wall's
+   +4,096 residue, twice bisected to the term).
+
+5. **THE CONVERGENCE, MEASURED** (r21-final, 173.8 s, rss 4,100 MB;
+   the determinism double-run byte-equal): **[BT  3] PASS
+   VPUIP.WrapWithPermuteAsNNDMA** with [−879 memref.alloc, +1
+   VPUIP.ExpandDMA, −1 VPUIP.Expand] (the +1/−1 is the reference's
+   own delta; the −879 is OUR side's first-ever runLocalDCE sweep of
+   the pre-BT3 loud-gap orphans — the DS-era "moving TOWARD the
+   reference" class); **[BT 73] PASS VPUIP.UnrollExpandDMA** (the
+   stamping). The ledger 18 DIFF sections, **−427,840 B (0.040%)**;
+   buffer.Constant −436,928. The pool: ours 3,117 slots vs gold
+   3,113; the SDPA class ours 6 slots / 3 byte-classes (gold 8 / 6 —
+   the param-driven splits LANDED, the byte-equal-chain-distinct
+   duplicate semantics holds; the 2-slot gap is the CMX-address
+   cascade); the 32,768-B class ours 45 slots / 40 classes (gold 40
+   / 34 — the +5-slot excess is param/cascade-driven); the 64-B
+   class ours 5 (gold 4 — the `[1,15,1,1]` ConvertExpand product
+   DEAD, **the position-1 extra CLOSED**); the 61,440-B class 5x ==
+   5x CLOSED HOLDS. NOTE: an intermediate form (the chain-key base
+   over the full fused-blob bytes + the raw `table_size` term)
+   measured −159,552 — its mass was INFLATED by 13 ours-only
+   over-split slots the golden does not carry (chain-driven splits
+   the reference's dense base does not make); the final form is the
+   reference's semantics with all three walls green.
+
+6. **THE BARRIER BAND — UNCHANGED** (managedBarrier +6,024 /
+   workItem +3,328; the dma queue split +2,688/−3,136): the BT3
+   landing did NOT move it — the band's root is the async-deps wiring
+   behind the per-tile copy chains, NOT the ExpandDMA's task form
+   (the task-population sections stay SIZE-EQUAL:
+   dpu.invariant/variant, MetadataSection, perf.metrics,
+   mapped_inference). The LFM SIM_COST_PINS question stays open until
+   the barrier band is isolated (the next round's surface).
+
+## (z) Reproduce (round 21)
+
+```
+IR_FILTER='WrapWithPermuteAsNNDMA' LOG_FILTER='wrap-with-permute-as-nndma' \
+    scripts/lfm-oc-probe.sh r21-wwp-probe
+                                         # THE FIRING CENSUS: the reference's own
+                                         # LOG_TRACE + BEFORE/AFTER — 1 firing (the
+                                         # layer-0 conv-add Expand, FP16 arm), the
+                                         # rotary pad_filter decline, 173 SwKernel
+                                         # probes 0 fires, [−1 Expand, −1 Copy,
+                                         # +1 ExpandDMA, −1 alloc]
+bash scripts/lfm-run.sh r21-final         # THE WALK: [BT  3] PASS (−879 allocs /
+                                         # +1 ExpandDMA / −1 Expand), [BT 73] PASS
+                                         # (the stamping), the blob 1,059,628,064 B
+                                         # (173.8 s, rss 4,100 MB)
+zeolite vpux-diff r21-final.blob ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                         # THE LEDGER: 18 DIFF sections,
+                                         # −427,840 B total (0.040%)
+bash scripts/mem-gate.sh python3 scripts/lfm-pool-slots.py \
+    ~/.cache/zeolite/refdump/lfm/r21-final.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                         # THE POOL: the SDPA class 6 slots (gold
+                                         # 8), the 64-B class 5 (gold 4), the
+                                         # 61,440 class 5x == 5x
+cargo test --release --lib vpux::backend::vpux_ip::wrap_with_permute_as_nndma
+                                         # the 7 unit tests
+cargo test --release --lib vpux::backend::vpux_ip::unroll_expand_dma
+                                         # the 2 unit tests (the golden descriptor)
+```
+
+Gates round 21 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — BT3 now RUNS on the corpus graphs and
+no-ops identically: the gqa `.memperm_NCWH` kernel declines the full
+MemPermute chains, the gqa `Plus214` PermuteDMA declines the
+distributed-child requirement); the lib suite 1,326 passed 0 failed
+(+9); the LFM walk determinism double-run byte-equal (1,059,628,064 B);
+`cargo fmt --all --check` clean; the qwen full-blob gate **IDENTICAL**
+(1 passed, 766 s); the ds_shave_exit_gate **IDENTICAL** (1 passed,
+793 s — the (j.38) re-verification: BT3 PASSES on the DeepSeek graph
+with NO FIRING — no ExpandDMA/Expand delta — plus the pinned
+`[−2280 memref.alloc]` runLocalDCE sweep of the pre-BT3 loud-gap
+orphans, the r20 class; the gate's BT3 assert re-pinned to the
+translated-member form).
+
 ## (x) Reproduce (round 20)
 
 ```
