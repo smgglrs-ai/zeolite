@@ -939,18 +939,34 @@ pub fn align_depth_wise_weights_tensor(
     let Some(def) = def else {
         return Err("no defining op for the filter".into());
     };
-    let content = crate::vpux::dialect::ie::const_payload_bytes(ctx, def)
-        .ok_or("const filter without a content window — cannot align")?;
+    // LFM ROUND 29: the payload at the filter's EXPRESSED element — the
+    // reference composes the ContentAttr chain
+    // (`weightsContentAttr.transform().reorder(NCHW).reshape(
+    // flatWeightShape).padWithZero(...).reorder(NHWC)`,
+    // const_utils.cpp:285-306) over the source's FULL content attr (the
+    // dequant casts riding along) and materializes at the expressed
+    // element; `const_bytes_at_type` is that chain reader on this
+    // substrate (getValues<type.elem> through the const_dequantize
+    // stamp — MILE-55). The RAW storage window (the pre-round form,
+    // `const_payload_bytes` at `store_elem`'s width) dropped the chain:
+    // the LFM temporal-conv kernels ([2048,1,1,3] u8-storage f16-typed,
+    // the dequantize stamp) aligned to a 32,768-B u8-width payload
+    // under the [2048,16,1,1] f16 type — the fused blobs materialized
+    // [table][RAW QUANTIZED KERNEL] = 65,536 B where the golden carries
+    // [table][DEQUANTIZED f16 KERNEL] = 98,304 B (the r29 pool decode's
+    // ours-only 8 x 65,536 class vs the golden's 10 x 98,304).
+    let content = crate::vpux::dialect::ie::const_bytes_at_type(ctx, def)
+        .ok_or("const filter without a materializable content — cannot align")?;
     let store_elem =
         crate::vpux::dialect::ie::storage_elem_of(ctx, def).unwrap_or(filter_ty.elem_type);
-    if store_elem.bit_width() < 8 {
+    if store_elem.bit_width() < 8 && filter_ty.elem_type != store_elem {
         return Err(
             "alignDepthWiseWeightsTensor on a sub-byte storage filter: the bit-level \
              content repack is not translated"
                 .into(),
         );
     }
-    let elem_bytes = (store_elem.bit_width() / 8) as usize;
+    let elem_bytes = ((filter_ty.elem_type.bit_width() + 7) / 8) as usize;
     let total = (oc * filters_per_in_chan * ky * kx) as usize;
     if content.len() != total * elem_bytes {
         return Err(format!(
@@ -1006,8 +1022,16 @@ pub fn align_depth_wise_weights_tensor(
         Some(format!("{loc}.aligned")),
         pos,
     );
+    // LFM ROUND 29: the payload is the chain-materialized window at the
+    // EXPRESSED element (the loops above run over `const_bytes_at_type`
+    // bytes; the reference's padWithZero composes AFTER the source's
+    // dequant casts, so the pads are true expressed-elem zeros) — the
+    // storage/dequantize stamps must NOT ride along, or the downstream
+    // chain readers (the emitter's const_bytes_at_type, the
+    // FuseConstants concatenation) would materialize a second time.
+    // The reference's aligned const carries the composed chain whose
+    // materialization IS these bytes; this substrate's eager form.
     ctx.set_attr(new_const, "content", Attribute::Bytes(nhwc_bytes.into()));
-    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new_const, def);
     Ok(ctx.op(new_const).results[0])
 }
 
@@ -1178,6 +1202,140 @@ mod tests {
             ElemType::F16,
             crate::vpux::ir::types::MemoryKind::DDR,
         )
+    }
+
+    /// LFM ROUND 29 (the temporal-conv kernel class): the const-path
+    /// alignment materializes the payload at the filter's EXPRESSED
+    /// element — the reference composes the ContentAttr chain
+    /// (`weightsContentAttr.transform().reorder(NCHW).reshape(
+    /// flatWeightShape).padWithZero(...).reorder(NHWC)`,
+    /// const_utils.cpp:285-306) over the source's dequant casts and
+    /// materializes at getValues<f16>; a u8-storage f16-typed kernel
+    /// (the const_dequantize stamp) aligns to the DEQUANTIZED,
+    /// padded-to-16 f16 window — [OC,16,1,1] f16 bytes — with no
+    /// storage/dequantize stamps riding along (the payload is final).
+    /// The pre-round form read the RAW storage window at the storage
+    /// width: [table][RAW u8 KERNEL] fused blobs of 65,536 B where the
+    /// golden carries [table][DEQUANTIZED f16 KERNEL] = 98,304 B.
+    #[test]
+    fn dw_const_filter_aligns_at_the_expressed_elem() {
+        use crate::vpux::ir::{InsertPos, OpBuilder, OpName};
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let body = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            body
+        };
+        // the source kernel: [4,1,1,3] f16-typed, u8 storage, the
+        // per-OC dequantize stamp (quantized_dim 0, zp 0, scales x1/2/4/8)
+        let mut kty = f16_nchw(vec![4, 1, 1, 3]);
+        kty.quant = Some(std::rc::Rc::new(QuantizedType::UniformPerAxis {
+            flags: 0,
+            storage: crate::vpux::ir::types::QuantStorage::Elem(ElemType::U8),
+            expressed: ElemType::F16,
+            scales: vec![1.0, 2.0, 4.0, 8.0],
+            zero_points: vec![0; 4],
+            quantized_dim: 0,
+            storage_min: 0,
+            storage_max: 255,
+        }));
+        let spelling = kty.quant.as_ref().unwrap().to_mlir_string();
+        let (anchor, k, p) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let anchor = b.create(OpName::new("IE", "GroupConvolution"), vec![], vec![], body);
+            let k = b.create(OpName::new("const", "Declare"), vec![], vec![kty], body);
+            // the corpus regression form: a PLAIN f16 const (no stamps)
+            let p = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![f16_nchw(vec![2, 1, 1, 3])],
+                body,
+            );
+            let _ = b.create(OpName::new("func", "return"), vec![], vec![], body);
+            (anchor, k, p)
+        };
+        // every OC carries the taps [1, 2, 3] in u8 storage
+        ctx.set_attr(
+            k,
+            "content_bytes",
+            crate::vpux::ir::Attribute::Bytes(vec![1u8, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3].into()),
+        );
+        ctx.set_attr(
+            k,
+            "storage_elem",
+            crate::vpux::ir::Attribute::Str("U8".into()),
+        );
+        ctx.set_attr(
+            k,
+            "const_dequantize",
+            crate::vpux::ir::Attribute::Str(spelling),
+        );
+        ctx.set_attr(
+            k,
+            "const_dequantize_shape",
+            crate::vpux::ir::Attribute::IntArray(vec![4, 1, 1, 3]),
+        );
+        ctx.set_attr(
+            p,
+            "content_bytes",
+            crate::vpux::ir::Attribute::Bytes(
+                vec![0u8, 0x3C, 0, 0x40, 0, 0x42, 0, 0x3C, 0, 0x40, 0, 0x42].into(),
+            ),
+        );
+
+        let kval = ctx.op(k).results[0];
+        let aligned =
+            align_depth_wise_weights_tensor(&mut ctx, "site", kval, InsertPos::Before(anchor))
+                .unwrap();
+        let def = ctx.defining_op(aligned).unwrap();
+        let aty = ctx.value(aligned).ty.clone();
+        assert_eq!(aty.shape.raw(), &[4, 16, 1, 1], "the aligned shape");
+        assert_eq!(aty.elem_type, ElemType::F16);
+        // the payload: per OC [tap0, tap1, tap2, 13 x 0.0] as f16
+        let bytes = ctx
+            .get_attr(def, "content")
+            .and_then(|a| a.as_byte_slice())
+            .expect("the aligned payload")
+            .to_vec();
+        assert_eq!(bytes.len(), 4 * 16 * 2, "the expressed-elem byte count");
+        let f16_at = |i: usize| u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+        let f32_of = |h: u16| crate::vpux::dialect::ie::f16_bits_to_f32_pub(h);
+        // OC0: 1.0 2.0 3.0 (scale 1), OC3: 8.0 16.0 24.0 (scale 8)
+        assert!((f32_of(f16_at(0)) - 1.0).abs() < 1e-6);
+        assert!((f32_of(f16_at(1)) - 2.0).abs() < 1e-6);
+        assert!((f32_of(f16_at(2)) - 3.0).abs() < 1e-6);
+        assert!((f32_of(f16_at(48)) - 8.0).abs() < 1e-6);
+        assert!((f32_of(f16_at(49)) - 16.0).abs() < 1e-6);
+        assert!((f32_of(f16_at(50)) - 24.0).abs() < 1e-6);
+        // the 13 per-OC pads are TRUE expressed-elem zeros
+        for i in 3..16 {
+            assert_eq!(f16_at(i), 0, "OC0 pad {i}");
+            assert_eq!(f16_at(48 + i), 0, "OC3 pad {i}");
+        }
+        // the stamps do NOT ride along — the payload is final (the
+        // downstream chain readers must not materialize a second time)
+        assert!(
+            ctx.get_attr(def, "storage_elem").is_none()
+                && ctx.get_attr(def, "const_dequantize").is_none(),
+            "no storage/dequantize stamps on the aligned const"
+        );
+        // the corpus regression form: the PLAIN f16 const (no stamps)
+        // aligns to the same window it did before the round — the
+        // bytes move verbatim at the f16 width
+        let pval = ctx.op(p).results[0];
+        let aligned_p =
+            align_depth_wise_weights_tensor(&mut ctx, "plain", pval, InsertPos::Before(anchor))
+                .unwrap();
+        let defp = ctx.defining_op(aligned_p).unwrap();
+        let pbytes = ctx
+            .get_attr(defp, "content")
+            .and_then(|a| a.as_byte_slice())
+            .expect("the plain aligned payload")
+            .to_vec();
+        assert_eq!(pbytes.len(), 2 * 16 * 2);
+        assert_eq!(&pbytes[..6], &[0, 0x3C, 0, 0x40, 0, 0x42]);
+        assert_eq!(&pbytes[32..38], &[0, 0x3C, 0, 0x40, 0, 0x42]);
     }
 
     /// extractScalesOrDefault: per-axis scales extracted verbatim,
