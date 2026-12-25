@@ -1894,3 +1894,168 @@ byte-neutral on both frozen campaigns; the full default suite green
 (1,345 passed — the gqa compile-perf flake is the documented
 contention class, green solo); the gather_negative_index_wraps +
 pairing unit tests green; `cargo fmt --all --check` clean.
+
+## (aa) Round 22 — THE BARRIER BAND DECOMPOSED: the LFM SIM_COST_PINS question ANSWERED (the graph BINDS the simulator — 9,437 Run lines; the cost vector EXTRACTED and PINNED as the third SIM_COST_PINS entry, ARMED-DECLINING), the band's root REFUTED as the r10-class reduce-arm skip alone (the BT86-ENTRY state already diverges: ours 4,281 barriers / 4,059-1,598-3,504-274 vs the reference's 4,028 / 4,047-1,612-3,504-274), the +253 barrier mass BORN IN BarrierOptimization (the entry −2 amplified to the exit +253), and the blob-level divergence measured PERVASIVE (99% of the size-equal sections' records differ — the pid/address cascade). THE LEDGER UNCHANGED: 18 DIFF, −427,840 B.
+
+The round's instruments (all WINDOWED, all committed as refs under
+refdump/lfm/): the reference's own SimplifySchedule LOG_TRACE
+(r22-ref-sim.log, 127,659 lines, 35.0-s compile — scripts/
+lfm-ref-sim-trace.sh), the barrier-family boundary bracket
+(r22-ref-barriers.ir, 3.5 GB, 6 sections — SplitControlGraph /
+BarrierOptimization / SimplifySchedule × BEFORE_AFTER, one compile),
+our walk's BT dumps at 51/83/84/85/86 (r22-ours-barriers-bt<N>.ir,
+scripts/lfm-ours-bracket.sh), and the binding-table diff instrument
+(scripts/lfm-r22-binding-diff.py — both grammars, order-independent
+signature histograms + positional tables).
+
+1. **THE SIM_COST_PINS QUESTION — ANSWERED (the mission's first
+   branch)**: the LFM graph BINDS the simulator at SimplifySchedule.
+   The reference's reduce arm is UNCONDITIONAL (simplify_schedule.cpp:
+   344-386 — `_reduceParallelControlFlows` default true at :318-319),
+   and the captured trace carries the simulator's own 9,437
+   `Run <queue>[…][<idx>]: cost: N cycleBegin: N cycleEnd: N` rows
+   (inference_execution_simulator.cpp:317): DMA_NN:0 4,047 /
+   DMA_NN:1 1,612 / DPU:0 3,504 / SHAVE_ACT:0 274 — plus 8,466
+   `Decrement virt barrier` rows over 4,028 DISTINCT virt-barrier ids
+   (max 4,027): the reference's BT86-ENTRY barrier count IS 4,028.
+   **THE COST VECTOR PINNED**: docs/data/census/lfm-sim-costs.tsv
+   (9,437 rows, scripts/q9-sim-costs-extract.py over the trace — the
+   r10 method) landed as the THIRD `SIM_COST_PINS` entry
+   (barrier_count 4,028) in simplify_schedule.rs. The SHAVE_ACT costs
+   are ALL 1 with max concurrency 2 (≤ the qwen-calibrated
+   SIM_SHAVE_ACT_SLOTS=9 — no LFM recalibration needed). **ARMED-
+   DECLINING**: our walk's BT86-entry state does NOT match the pin —
+   the guard prints its own decline (r22-ours-wlml.err:
+   "SimplifySchedule guard DECLINE: barriers 4281 (pins
+   7086/6628/4028); actual queues {(0,0): 4059, (0,1): 1598,
+   (2,0): 3504, (4,0): 274}") and the reduce arm stays skipped loudly
+   — the vector applies itself the round the entry state converges.
+   THE CORPUS/QWEN/DS walks all decline it (barrier counts 7,086 /
+   6,628 / small) — byte-neutral everywhere today.
+
+2. **THE BAND'S ROOT — REFUTED AS THE REDUCE-ARM SKIP ALONE, THE
+   ENTRY STATE DECOMPOSED**: the r10 precondition (the BT86-entry
+   state matching, the DS round's 0/17,273) does NOT hold for LFM.
+   Ours vs the reference at BT86-ENTRY: barriers **4,281 vs 4,028**
+   (+253); DMA queues **4,059/1,598 vs 4,047/1,612** (+12 DDR / −14
+   CMX — 26 tasks whose INPUT mem kinds differ, the marshalling);
+   tasks 9,435 vs 9,437 (**−2**, all DMA: DPU 3,504 == 3,504 and
+   SHAVE_ACT 274 == 274 EXACT). The task ORDER also diverges from
+   task[0] (the reference's first task = the embedding Convert_1
+   input_ids read; ours = the converted_to_i32 MASK-WINDOW read —
+   the front-chain order divergence), and the wait-count
+   distribution shifts by ~550 tasks: ours **+549 one-wait / −554
+   two-wait / +3 three-wait** across all kinds (DMA +282/−292/+8,
+   DPU +281/−273/−8, SHAVE −14/+11/+3) — ~550 tasks carry ONE FEWER
+   WAIT on ours (the async-deps wiring class).
+
+3. **THE BAND'S +253 BORN IN BarrierOptimization** (the bracket's
+   ladder, exact counts per section): the reference — SplitControlGraph
+   is count-neutral (9,246 barriers in/out), BarrierOptimization does
+   the WHOLE merge **9,246 → 4,028** (erases 5,218), SimplifySchedule
+   is count-neutral (4,028 → 4,028 — the reduce arm adds LINKS, no
+   barriers); ours — 9,244 → **4,281** (erases 4,963). The entry
+   divergence is −2 barriers; the exit divergence is +253: the merge
+   cascade amplifies the upstream wiring/root 126×. The BT89-93
+   additions (+24 +1 +1 −15) then carry +253 to the blob's final
+   +251 (managedBarrier 4,292 vs 4,041, +6,024 B at 24 B/barrier).
+
+4. **THE BLOB-LEVEL MEASUREMENT — PERVASIVE**: over the r21-final
+   blob's size-equal sections, **99% of the records differ**
+   (task.dpu.invariant 3,492/3,504 differ, identical prefix 0;
+   task.dma.0.0 4,346/4,370, prefix 9; program.managedBarrier
+   4,017/4,041, prefix 0; program.workItem 1,308/1,582, prefix 5)
+   and the record MULTISETS barely overlap (12 / 323 / 38 shared
+   records): the barrier-PID assignment + the CMX-address cascade
+   rewrite essentially every record. The ledger's ±0.04% is a SIZE
+   metric — the CONTENT divergence is pervasive and rides the
+   wiring/order root (the mission's item 2 cascade, now measured).
+
+5. **THE MACHINERY VERIFIED 1:1 (the排除 ladder)**: SplitLargeInvariants
+   (split_large_invariants.cpp:112-162 — chunk 0 keeps the original
+   waits, the last chunk the original updates, EVERY chunk carries
+   both; our split_large_invariants.rs matches — the earlier
+   suspicious zero-wait split products were the binding-diff's own
+   ordinal-space bug, fixed) and OptimizeAsyncDeps/AsyncDepsInfo
+   (async_deps_info.cpp: the 10,000-op closure threshold :23-31, the
+   full BitVector closure :80-99, the partial DenseSet :64-77, the
+   order-independent transitive reduction :231-280 — our
+   async_deps_info.rs is equivalent; LFM carries ~9,141 execs at
+   BT45-entry, UNDER the threshold → the FULL closure branch on
+   ours). The ~550 one-fewer-wait class therefore enters through the
+   DEPS-MAP INPUT — the exec operand wiring upstream of BT45 (the
+   async family/bufferize marshalling) — or through the reference's
+   own exec count crossing the threshold (its OptimizeAsyncDeps trace
+   capture returned EMPTY on this build — the analysis's nested
+   `Logger::global().nest("async-deps-info", 0)` logger emits nothing
+   under the filter form; scripts/lfm-ref-adeps-trace.sh now brackets
+   the boundary's IR instead — the next round's first instrument).
+
+6. **THE LEDGER — UNCHANGED** (the pin declines; zero behavior
+   change): 18 DIFF sections, **−427,840 B (0.040%)**; the walk
+   deterministic (r22-ours-wlml: 1,059,628,064 B, 176.5 s, rss
+   4,116 MB — byte-identical to the r21-final pin).
+
+## (ab) Reproduce (round 22)
+
+```
+bash scripts/lfm-ref-sim-trace.sh r22-ref-sim
+                                         # THE SIM TRACE: the reference's own
+                                         # SimplifySchedule LOG_TRACE — 9,437 Run
+                                         # lines (the cost vector + the queue
+                                         # shapes + the 4,028 barrier ids)
+bash scripts/mem-gate.sh python3 scripts/q9-sim-costs-extract.py \
+    ~/.cache/zeolite/refdump/lfm/r22-ref-sim.log \
+    docs/data/census/lfm-sim-costs.tsv  # THE PIN TABLE (9,437 rows)
+LFM_BRACKET_FILTER='SplitControlGraph|BarrierOptimization|SimplifySchedule' \
+    LFM_BRACKET_ORDER=BEFORE_AFTER bash scripts/lfm-bracket.sh r22-ref-barriers
+                                         # THE BRACKET: 6 sections, 3.5 GB —
+                                         # the reference's 9,246→4,028 merge and
+                                         # the count-neutral SimplifySchedule
+ZEOLITE_DEBUG_WLML=1 bash scripts/lfm-run.sh r22-ours-wlml keep
+                                         # OUR walk: the guard-decline line in
+                                         # the .err (barriers 4281 vs pin 4028)
+bash scripts/lfm-ours-bracket.sh r22-ours-barriers 51,83,84,85,86
+                                         # OUR BT dumps (the binding tables)
+bash scripts/mem-gate.sh python3 scripts/lfm-r22-binding-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r22/ref-before-split.ir \
+    ~/.cache/zeolite/refdump/lfm/r22-ours-barriers-bt83.ir
+                                         # THE BINDING DIFF: the +549/−554
+                                         # wait-count shift, the +12/−14 DMA
+                                         # mem classes, the −2 task delta
+zeolite vpux-diff ~/.cache/zeolite/refdump/lfm/r22-ours-wlml.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                         # THE LEDGER: 18 DIFF, −427,840 B
+                                         # (UNCHANGED)
+bash scripts/lfm-ref-adeps-trace.sh r22-ref-adeps
+                                         # the NEXT ROUND's first instrument:
+                                         # the reference's OptimizeAsyncDeps
+                                         # boundary (the exec count + the deps
+                                         # wiring ground truth)
+```
+
+Gates round 22 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — the third pin declines on every corpus
+graph, first try); the lib suite 1,326 passed 0 failed (no new tests —
+the pin is data + the guard's own decline line); the qwen full-blob
+gate **IDENTICAL**; the ds_shave_exit_gate **IDENTICAL** (both frozen
+campaigns' graphs match their OWN pins before the LFM entry is ever
+consulted — the pins are mutually exclusive by barrier count);
+`cargo fmt --all --check` clean; the LFM walk determinism re-verified
+(r22-ours-wlml byte-identical to the r21 pin).
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+FRONT-CHAIN TASK-ORDER ROOT — the net func's op order diverges from
+position 0 (the mask-window chain leads ours, the embedding chain
+leads the reference's); bracket the reference's own boundaries through
+the bufferize/async band (the OptimizeAsyncDeps bracket first — the
+exec count vs the 10,000 threshold, then the per-exec deps wiring)
+and root the order; (2) THE ~550 ONE-FEWER-WAIT CLASS — the async-deps
+INPUT wiring (the exec operands feeding AsyncDepsInfo's deps map);
+(3) THE −2 DMA TASKS + the 26-task mem-class split (the marshalling
+classes); (4) THE BARRIEROPTIMIZATION MERGE CASCADE (born +253 —
+re-evaluate after 1-3 converge); (5) THE REDUCE-ARM PIN FIRES
+(armed this round — the moment the BT86-entry state matches the
+4,028/4,047/1,612/3,504/274 pin, the guard passes and the vector
+applies; then the BT86-exit binding tables diff against the reference's
+AfterSS section as the DS r10 did).

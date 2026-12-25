@@ -33,13 +33,17 @@
 //! are PINNED from the reference's own simulator LOG_TRACE (every line
 //! `Run <queue>…[<idx>]: cost: N cycleBegin: N cycleEnd: N`) into
 //! per-model TSVs under docs/data/census/ — q9-sim-costs.tsv (the
-//! QWEN2.5-1.5B vector, 17,071 rows) and ds-sim-costs.tsv (the
-//! DeepSeek-R1-1.5B vector, 17,073 rows, the r10 capture). The
-//! positional guard = the exact (kind, id, queue-length) set + the
-//! barrier count; on decline the reduce arm is SKIPPED loudly (the
-//! corpus walks: the pass provably links nothing there, so skipping
-//! keeps the frozen corpus blobs byte-identical while never applying a
-//! misaligned cost vector).
+//! QWEN2.5-1.5B vector, 17,071 rows), ds-sim-costs.tsv (the
+//! DeepSeek-R1-1.5B vector, 17,073 rows, the r10 capture), and
+//! lfm-sim-costs.tsv (the LFM2.5-1.2B vector, 9,437 rows, the LFM
+//! round-22 capture — PINNED-ARMED: our walk's BT86-entry state does
+//! not match the reference's yet, so the guard declines loudly until
+//! the barrier band's upstream root lands). The positional guard = the
+//! exact (kind, id, queue-length) set + the barrier count; on decline
+//! the reduce arm is SKIPPED loudly (the corpus walks: the pass
+//! provably links nothing there, so skipping keeps the frozen corpus
+//! blobs byte-identical while never applying a misaligned cost
+//! vector).
 //!
 //! The SHAVE_ACT runtime-dispatch slot count
 //! (_numOfExecutorQueuesForWhichAssignmentIsAtInference —
@@ -65,6 +69,20 @@ const Q9_SIM_COSTS: &str = include_str!("../../../../docs/data/census/q9-sim-cos
 /// The DeepSeek-R1-1.5B vector (17,073 rows — r10, captured from
 /// r10-ref-sim.log via scripts/q9-sim-costs-extract.py).
 const DS_SIM_COSTS: &str = include_str!("../../../../docs/data/census/ds-sim-costs.tsv");
+/// The LFM2.5-1.2B vector (9,437 rows — LFM round 22, captured from the
+/// reference's own SimplifySchedule LOG_TRACE on the LFM genai export via
+/// scripts/lfm-ref-sim-trace.sh + scripts/q9-sim-costs-extract.py:
+/// DMA_NN:0 4,047 / DMA_NN:1 1,612 / DPU:0 3,504 / SHAVE_ACT:0 274; the
+/// SHAVE_ACT costs are all 1 with max concurrency 2, so the qwen-calibrated
+/// SIM_SHAVE_ACT_SLOTS=9 holds). The pin's barrier count (4,028) is the
+/// reference's own BT86-ENTRY count (the r22-ref-barriers bracket: the
+/// Before-SimplifySchedule section) — the state the vector was captured
+/// over. OUR walk's BT86-entry state does NOT match it yet (4,281 barriers,
+/// queue split 4,059/1,598 vs the reference's 4,047/1,612 — the barrier
+/// band's upstream root, docs/vpux-lfm-golden.md round 22), so the guard
+/// DECLINES on the current graph and the reduce arm stays skipped loudly —
+/// the pin ARMS itself for the round the entry state converges.
+const LFM_SIM_COSTS: &str = include_str!("../../../../docs/data/census/lfm-sim-costs.tsv");
 
 /// One pinned vector + its graph-state pins (the barrier count at the
 /// simulator's parseFunc — the resolve step adds no barriers, so it is
@@ -74,7 +92,7 @@ struct SimCostPin {
     barrier_count: usize,
 }
 
-const SIM_COST_PINS: [SimCostPin; 2] = [
+const SIM_COST_PINS: [SimCostPin; 3] = [
     SimCostPin {
         table: Q9_SIM_COSTS,
         barrier_count: 7086,
@@ -82,6 +100,10 @@ const SIM_COST_PINS: [SimCostPin; 2] = [
     SimCostPin {
         table: DS_SIM_COSTS,
         barrier_count: 6628,
+    },
+    SimCostPin {
+        table: LFM_SIM_COSTS,
+        barrier_count: 4028,
     },
 ];
 
