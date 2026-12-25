@@ -3013,3 +3013,178 @@ managedBarrier are the current distance); (4) THE MARSHALLING TAILS'
 LOC PAIRING (the PermuteCast/GenericReshape rows, now over the
 converged band).
 
+## (am) Round 28 — THE LAST TWO MARSHALLING CLASSES CLOSED 1:1 (the [1,1,1,64] gamma-merge at OptimizeParallelCopies' const arm + the [2048,16,1,1] scaleshift double-emit at OptimizeCopies' ConcatViewWithCopy): THE R26 SHAPE TABLE IS NOW EMPTY — ours 5,546 NNDMA == the reference's 5,546 with ZERO shape-class deltas, the ENTIRE +22 BT38-ENTRY NNDMA DELTA CLOSED — and the pin re-evaluation runs for the first time over a marshalling-converged graph: barriers 4,254 vs the pin's 4,028 (+226), the DMA queues 4,060/1,622 vs 4,047/1,612 (+13/+10), DPU:0 3,504 and SHAVE_ACT:0 274 EXACT. THE LEDGER: **18 DIFF sections, +215,632 B (0.020%, ours now OVER)** in the r26/r27 series convention (vs the `r24-ref-band.probe.blob` golden 1,060,055,840 — the number the prior rounds' "−135,168" used); vs the on-disk campaign golden `lfm-genai.blob` (1,060,055,904, 64 B larger) it is 17 DIFF, +215,568. The sign flipped; the leading term is now buffer.Constant +201,024 (the schedule-coupled const-pool read-set walk, the next round's root). The blob 1,060,271,472 B (deterministic — two walks byte-identical).
+
+1. **THE [1,1,1,64] GAMMA-MERGE (−12), CLOSED — the r27 candidate
+   REFUTED**: the merge member is **OptimizeParallelCopies (BT17)**,
+   not CopyOpSequence (BT14). THE REFERENCE'S OWN BRACKET
+   (`r28-ref-opc.ir` — ONE compile, `LFM_BRACKET_FILTER=
+   OptimizeCopies|OptimizeParallelCopies`, BEFORE_AFTER, 4.5 GB): the
+   ref's [1x1x1x64] Copy census is **52 (BT14-entry) → 26 (BT14-exit,
+   CopyOpSequence's chains) → 26 (BT17-entry) → 13 (BT17-exit)** — the
+   26→13 merge happens INSIDE OptimizeParallelCopies. OUR ROOT: the
+   `ParallelCopiesRewriter` const-Declare arm
+   (optimize_parallel_copies.cpp:356-405) — our translation declined
+   EVERY SW.Kernel user of a multi-use const copy ("recorded gap"),
+   where the C++ declines only DYNAMIC ones (:374-379:
+   `hasBoundedBuffers` — no BoundedBufferType exists on this
+   substrate, the UngroupBoundedBuffers family is a recorded no-op —
+   `|| getDynamicInputShapesMap().has_value()` — the optional attr a
+   static-shape graph never stamps; read anyway, the faithful form).
+   The LFM class: the r27 TileActShave else-arm marshalls each q/k
+   rms_norm kernel's [1,1,1,64] gamma as TWO per-tile copies of one
+   const.Declare the tiled kernel reads at BOTH input slots — the
+   "ParentOp -> CopyOp" sibling fusion merges them into the FIRST
+   copy (the root's alloc surviving, the sibling + its alloc
+   erased). OURS carried 25 [1,1,1,64] NNDMA at BT38-entry (24 gamma
+   + 1 rotary-Sin) vs the ref's 13. THE FIX: the dynamism gate
+   (`optimize_parallel_copies.rs` :783) + the
+   `const_arm_fuses_static_sw_kernel_user_copies` unit test. The
+   corpus is untouched (the zdec2 cos/sin class does not hit the
+   const+SW.Kernel arm — its copies' inputs are not const.Declares).
+
+2. **THE [2048,16,1,1] SCALESHIFT DOUBLE-EMIT (−10), CLOSED — the
+   owner is OptimizeCopies' `ConcatViewWithCopy` pattern
+   (:2121-2276)**, one of the eight untranslated OptimizeCopies
+   patterns (our module carried only its no-PermuteCast corpus arm).
+   THE REFERENCE'S OWN BRACKET (the same capture): at BT14-entry the
+   ref's conv-gating Multiply_2 chains carry the DDR form (the
+   [2048x16x1x1] DDR concat buffer, the scale/pad halves staged into
+   its SubViews, the whole-tensor staging Copy into the CMX buffer);
+   at BT14-exit the CMX form (the staging buffer RETYPED to the
+   PermuteCast input's form via `getPermuteCastInputBufferType`
+   :1817-1840 — master-alloc gate + changeDimsOrder + changeShape —
+   the halves re-targeted into SubViews of it, the staging Copy
+   replaced by a NEW PermuteCast over the new concat, the conv
+   reading the CMX ConcatView directly). The ref's [2048x16x1x1]
+   alloc census: **84 DDR at BT14-entry → 10 at BT14-exit**, the
+   concats 20 DDR → 10 CMX + 10 DDR — THE TEN MULTIPLY_2 CHAINS
+   REBUILT; the ten Multiply_3 chains DECLINE at
+   `isLegalConcatViewPattern`'s input gate (:2094-2097: every input
+   copy must be DDR→DDR — the M3 scale half comes from a CMX Slice,
+   its half-copy is CMX→DDR). OUR TRANSLATION: the PermuteCast arm
+   (the child walk :2131-2137, the from-DDR/not-to-DDR/
+   `isCopyWithStaticStrides` gates :1941-1944 + utils.cpp:2081-2097,
+   the 32_KB gate vacuous — `getUniqueDistributedInputCopy` is
+   constantly null on the substrate, `hasLayerOutputUser` :1867-1895
+   decides the in-place retype vs the dedicated clone, the new
+   ConcatView + the new PermuteCast with the ORIGINAL buffer type and
+   the carried dst_order/mem_perm, the `createOrFold` DistributedCast
+   folded to the new result, the corpse cleanup matching the greedy
+   driver's region simplification) + the
+   `concat_view_with_copy_permute_cast_retypes_the_staging_buffer`
+   unit test. Our BT14-exit now carries the ref's exact form; the
+   corpus is untouched (no corpus chain carries the PermuteCast
+   form).
+
+3. **THE PIN RE-EVALUATION (the marshalling converged)**: the
+   SimplifySchedule guard's decline line over the r28 graph:
+   **barriers 4,254 (pin 4,028; +226); queues DMA_NN:0 4,060 /
+   DMA_NN:1 1,622 / DPU:0 3,504 / SHAVE_ACT:0 274** vs the pin's
+   4,047/1,612/3,504/274. THE COMPUTE QUEUES ARE EXACT (DPU 3,504,
+   SHAVE_ACT 274) — the marshalling convergence is real; the
+   remaining gap is **+23 DMA tasks (13+10) and +226 barriers**, down
+   from r22's 4,281 barriers / 4,059-1,598. THE PIN DOES NOT FIRE —
+   armed-declining, closer than ever. The +23's candidate owners: the
+   r20 const.Declare residue (+15 ours-extra) and the const-pool
+   read-DMAs behind it.
+
+4. **THE MARSHALLING TAILS RE-READ (the base-loc rule, over the
+   converged band)**: the ref-only classes persist, now cleanly
+   isolated from the (closed) DMA classes — the SDPA PermuteCasts
+   (+12 on layer 2, +11 on the other 5 attention-full layers = 67)
+   and their GenericReshapes (+9 × 6 = 54), the
+   feed_forward/aten::mul/Multiply PermuteCasts (+7 × ALL 16 layers
+   = 112), the view/Transpose GenericReshapes (2-vs-1 on the 6
+   attention layers), and the +4 in_proj class; ours carries the
+   scattered composed-name products instead (the
+   ...branches_concat_to_conv / ...MatMulconcat_reshape_0reshape_out
+   chains, 1-2 each). ~245 ref-only view ops vs ~30 ours-only —
+   view-only (ZERO task-count delta behind them: the NNDMA and DPU
+   queues are exact) — the IE-band marshalling root is the next
+   round's tail work.
+
+5. **THE BLOB AND THE NEW LEDGER**: 1,060,271,472 B — **18 DIFF
+   sections, +215,632 B (0.020%)** in the r26/r27 series convention
+   (vs the `r24-ref-band.probe.blob` golden 1,060,055,840 — the pair
+   the prior rounds' "18 DIFF, −135,168" was computed over); vs the
+   on-disk campaign golden `lfm-genai.blob` (1,060,055,904, 64 B
+   larger) it is 17 DIFF, +215,568 — the r26/r27 reports' "golden
+   1,060,055,840" was the PROBE blob's size, a transcription that
+   propagated; all the round reproduce blocks diff the on-disk file.
+   The sign FLIPPED (r27 was −135,232 vs the on-disk golden). The
+   sections:
+   **buffer.Constant +201,024** (the new leading term — the
+   const-pool read-set walk re-resolves under the changed schedule:
+   the const.Declare population AND order are byte-identical
+   r27→r28, the pool's DMA-read SET is not; the pool swung
+   −927,424 → +201,024 across the two fixes as the schedule moved),
+   managedBarrier +5,136 / workItem +3,520 / task.dma.0.0 +2,912 /
+   0.1 +2,240 (the barrier band — the pin's +226 barriers + the +23
+   DMA tasks' cascade), the DPU sections size-equal with the
+   pid/address content cascade, MetadataSection/shave.params/
+   task.shave.invocation/mapped_inference/perf.metrics content-only.
+   The blob is DETERMINISTIC (r28c/r28d byte-identical, 174-182 s,
+   rss 4.1-4.5 GB).
+
+## (an) Reproduce (round 28)
+
+```
+# THE REFERENCE'S OWN BRACKET (one compile, ~418 s, WINDOWED via mem-gate)
+LFM_BRACKET_FILTER="OptimizeCopies|OptimizeParallelCopies" \
+    LFM_BRACKET_ORDER=BEFORE_AFTER bash scripts/lfm-bracket.sh r28-ref-opc
+                                  # 4 sections, 4.5 GB — the gamma merge's
+                                  # member (52->26->26->13 [1x1x1x64]) and
+                                  # the scaleshift collapse's member
+                                  # (84->10 [2048x16x1x1] DDR allocs)
+python3 scripts/lfm-r28-ref-sections.py \
+    ~/.cache/zeolite/refdump/lfm/r28-ref-opc.ir   # the per-section census
+# THE TWO FIXES' UNIT TESTS
+cargo test --release --lib optimize_parallel_copies   # 6/6 (const_arm_)
+                                  # fuses_static_sw_kernel_user_copies
+cargo test --release --lib optimize_copies            # 11/11 (concat_view_
+                                  # with_copy_permute_cast_retypes...)
+cargo test --release --test vpux_gate_check           # 10/10 (the sha
+                                  # EXACT — both fixes corpus-neutral)
+# THE CONVERGENCE (the shape table EMPTY — the entire +22 delta closed)
+bash scripts/lfm-ours-bracket.sh r28c 14,37            # blob 1,060,271,472
+bash scripts/mem-gate.sh python3 scripts/lfm-r26-nndma-shape-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-band.ir "Before WrapIntoAsyncRegions" \
+    ~/.cache/zeolite/refdump/lfm/r28c-bt37.ir
+                                  # ref NNDMA 5546, ours 5546 — NO ROWS
+# THE PIN RE-EVALUATION (the guard's decline line)
+ZEOLITE_DEBUG_WLML=1 bash scripts/lfm-run.sh r28d
+grep -a "guard DECLINE" ~/.cache/zeolite/refdump/lfm/r28d.err
+                                  # barriers 4254 (pins 7086/6628/4028);
+                                  # queues 4060/1622/3504/274
+cmp ~/.cache/zeolite/refdump/lfm/r28d.blob \
+    ~/.cache/zeolite/refdump/lfm/r28c.blob            # byte-identical
+# THE LEDGER + THE TAILS
+bash scripts/mem-gate.sh ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r28c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # DIFFER +215,568; 17 DIFF sections
+bash scripts/mem-gate.sh python3 scripts/lfm-r26-tail-base-locs.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-band.ir "Before WrapIntoAsyncRegions" \
+    ~/.cache/zeolite/refdump/lfm/r28c-bt37.ir
+                                  # the ref-only SDPA/Multiply view classes
+```
+
+Gates round 28 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — re-verified after each fix); the qwen
+full-blob gate **IDENTICAL**; the ds_shave_exit_gate **IDENTICAL**;
+the lib suite 1,331 passed 0 failed (+2 tests); `cargo fmt --all
+--check` clean; the LFM walk determinism byte-identical.
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+CONST-POOL READ-SET ROOT (buffer.Constant +201,024 — the new leading
+term: `collect_constant_slots`' DMA-read walk re-resolves under the
+changed schedule; the ref's own pool assembly must be bracketed —
+the ref's final-state const slot census vs ours, the spill-Copy
+chain-break class); (2) THE BARRIER BAND (+226 barriers, +23 DMA
+tasks — the pin's remaining distance; decompose over the r22
+captures + a fresh 83-86 band dump; THE PIN FIRES when the BT86-entry
+matches 4,028/4,047/1,612/3,504/274); (3) THE MARSHALLING TAILS'
+VIEW CLASSES (the ~245 ref-only SDPA/FFN-Multiply PermuteCasts +
+GenericReshapes — the IE-band root); (4) the r20 const.Declare
+residue (+15 ours-extra — the +23 DMA tasks' candidate owner).
