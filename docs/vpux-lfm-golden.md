@@ -2839,3 +2839,177 @@ BT23/24 captures (the ~380-s compile each) to bracket the exact member;
 MARSHALLING TAILS' LOC PAIRING (the PermuteCast +10 / GenericReshape
 +6 rows under the base-loc rule).
 
+## (ak) Round 27 — THE MARSHALLING-CLASS ROOTS LANDED: TWO OF THE THREE NAMED CLASSES FIXED 1:1 (the QK cluster-split windowing + the SDPA [1,32,4,288] shape-form) + THE THIRD DECOMPOSED TO ITS EXACT TOPOLOGY (the scaleshift double-emit: ours DDR-concats and full-stages BOTH conv-gate Multiplys, the ref CMX-concats Multiply_2 and full-stages only Multiply_3) + A NEW FOURTH CLASS NAMED (the [1,1,1,64] RMS-gamma per-tile copy merge: ours 25 vs ref 13 — the copy-band's same-source sequence merge). THE LEDGER: 18 DIFF sections, **−135,168 B (0.013%)** — down from −427,840 B (0.040%), a 68% reduction; the blob 1,059,920,672 B. The BT38-entry NNDMA delta collapsed from −26 to +22, decomposed EXACTLY by the two residual classes (−10 + −12).
+
+1. **THE ROUND-26 BRACKET GUESS REFUTED, THE TRUE MEMBERS PINNED FROM
+   THE ON-DISK CAPTURES** (no new ref compile needed — the r24
+   band/async captures + the ref's own ie-exit dump carried the
+   whole story): the three classes are NOT made in the BT20-37
+   copy-optimization + DMA-conversion band. (a) The cluster-split
+   halves are born at **BT1 TileActShaveKernelTask**: the ref's
+   After-TileActShave section carries the [1,1,16,64]/[1,1,4,64]
+   SubView+alloc+Copy rows (24/24/24 per shape + 6 kernels) that the
+   After-OneShotBufferize section lacks entirely — the tiler itself
+   re-marshalls the per-tile inputs. (b) The [1,32,4,288] window form
+   is born in the **IE band**, at the ref's own ie-exit (6
+   `IE.AffineReshape {shape_value=[1,32,4,288]}` feeding the 6
+   `IE.GroupConvolution {groups=32}` scale_multiply convs) — the
+   r23 IE-exit 2-row residue (ours +10 PermuteCast, +6 AffineReshape)
+   WAS this class. (c) The scaleshift staging forms are born at the
+   bufferize boundary (both sides carry the [2048,16,1,1] concat
+   chains at BT0-exit; the collapse differs).
+
+2. **CLASS (a) — THE QK CLUSTER-SPLIT WINDOWING, LANDED 1:1**: the
+   C++ `SwKernelRewriter` runs TWO input/output marshalling forms,
+   keyed on `needInsertSubviewOnly` (tile_act_shave_kernel_task.cpp:
+   1332-1386): the `insertSubview`=TRUE form (SubView the operands —
+   the zdec2 corpus surface, the only form our translation carried)
+   and the FALSE form — `createNewInputs` (:1545-1599) looks THROUGH
+   a CopyOp-defined input (`inputCopyOp->getInput()`), SubViews the
+   DDR source per tile, allocates a fresh per-tile buffer, and copies
+   the tile into it ("If there is a CopyOp, create new CopyOps to
+   replace it"); `createNewOutBuffs` (:1613-1667) gives the tiled
+   kernel its own fresh per-tile out allocs; and
+   `replaceOpWithConcatView` (:1735-1763) copies each tile result
+   into SubViews of a NEW whole-tensor out buff, ConcatViews the
+   copies, and erases the now-dead original input CopyOps and out
+   buffs (:1762-1776). The gate: `needInsertSubviewOnly` = FALSE for
+   the LFM q/k `rms_norm` kernels (the [1,1,1,64] gamma's highest
+   non-trivial dim W≠ the C tile dim breaks `isMemContiguous`, and
+   rms_norm is not in `SW_KERNELS_SUPPORTING_STRIDE`), and
+   `checkTilePattern` (:1465-1515) gates the copy-inserting form on
+   the CMX budget (`getTotalCMXSize` + the per-tile sizes). OUR FIX:
+   the three else-arms + the CMX gate landed 1:1
+   (tile_act_shave_kernel_task.rs: the `insert_subview` now threads
+   through the operand/out-buff/ConcatView creation +
+   `check_tile_pattern`); the LFM BT1-exit now carries the ref's
+   EXACT After-TileActShave form (24 SubView + 24 alloc + 24 Copy per
+   half-shape, 6 kernels each — the row-for-row match), and the BT38
+   shape table's four QK rows VANISHED. **THE GQA EXPOSURE (the
+   first wall catch)**: the else-arm made our truncated
+   `SW_KERNELS_WITH_BROADCAST` list load-bearing — gqa's
+   `eltwise_greater` kernel (broadcast inputs [1,1,1,4]/[1,4,1,1])
+   took the else arm and moved the gqa corpus blob; the C++ list
+   (sw_utils.hpp:215-244) carries 29 entries where our corpus-scoped
+   head carried 8 — the list completed 1:1 and the gate restored
+   (`eltwise_greater`'s broadcast-filtered tiled types keep the
+   SubView form).
+
+3. **CLASS (b) — THE SDPA [1,32,4,288] SHAPE-FORM, LANDED 1:1**: the
+   C++ `AdjustConvolutionInputShape` registers `ReshapeConvInput`
+   TWICE (adjust_convolution_input_shape.cpp:1513-1517) — the
+   Convolution instantiation (favorLargerHeight=TRUE, the zdec2
+   corpus surface) AND the GroupConvolution instantiation
+   (**favorLargerHeight=FALSE**, E147489: "Disabling reshape with
+   large height for GroupConv"), whose `[1, C, 1, W] → [1, C,
+   alignment, W/alignment]` wrap at alignment=4 is EXACTLY the ref's
+   `[1,32,1,1152] → [1,32,4,288]` (the pass's own doc comment at
+   :498-510). Our translation carried only the Convolution form (the
+   recorded scoped gap "no IE.GroupConvolution on the corpus" — TRUE
+   for zdec2, FALSE for LFM: the 6 SDPA scale_multiply convs are
+   1×1 GroupConvolutions with H=1, W=1152). OUR FIX: the
+   GroupConvolution instantiation (favor_larger_height=false) + the
+   `rewriter.clone`-fidelity clone (the main-arm clone keeps the
+   op's own name/attrs/loc — only `buildCustomOp`, the
+   expandDimToReshape arm, composes `.aligned`) + the root-op guard
+   inside `match_and_rewrite` (our pattern driver applies EVERY
+   pattern to every collected op — the first walk caught the
+   Convolution instance firing on the GroupConvols and producing the
+   transposed `[1,32,288,4]`). The BT38 shape table's SDPA rows
+   ([1,32,4,288]/[32,16,1,1]/[32,1,1,4] ref-only vs
+   [1,32,288,4]/[1,1,1,1536] ours-only) VANISHED — the
+   `groupconv_wrap_fires_flat_window` unit test pins the form
+   (the in_AR mapping [[0],[1],[2],[2,3]], the conv at [1,32,4,288],
+   the out_AR back).
+
+4. **CLASS (c) — THE SCALESHIFT DOUBLE-EMIT, DECOMPOSED TO ITS
+   TOPOLOGY (not yet fixed)**: the ref's conv-gating chains
+   (Multiply_2/Multiply_3, the 10 non-windowed layers) — the ref
+   stages the scale half [2048,1,1,1] and the pad half [2048,15,1,1]
+   into SubViews of a **CMX** [2048,16,1,1] buffer and the
+   Multiply_2 conv reads the CMX ConcatView directly (NO
+   whole-tensor staging DMA); the Multiply_3 chain ALSO builds the
+   CMX concat, then PermuteCasts it to a DDR-typed view and stages
+   the WHOLE [2048,16,1,1] DDR→CMX into the conv (the one
+   [2048,16,1,1] NNDMA/layer). OURS concats and permutes in **DDR**
+   and full-stages BOTH chains (2/layer): the [2048,16,1,1] concat
+   buffer's MEMORY SPACE is the root surface (a bufferize placement
+   decision — the r18 windowing-band residue class), plus the
+   question of why the ref's Multiply_3 alone carries the DDR
+   round-trip. −10 ours-extra, unchanged by (a)/(b).
+
+5. **THE NEW FOURTH CLASS — THE [1,1,1,64] GAMMA-COPY MERGE (−12)**:
+   class (a)'s else-arm creates two per-tile gamma copies per RMS
+   kernel (ours 24 + 1 other = 25 at BT38-entry) where the ref's
+   band MERGES same-source consecutive copies down to 12 + 1 = 13
+   (the merge happens BT2-37 — the ref's After-TileActShave still
+   carries both). The candidate member: OptimizeCopies' (BT14)
+   CopyOpSequence reduce arm (optimize_copies.cpp:401-726, the
+   non-distributed arm :532-538) — the next round's condition diff.
+   With class (c) this class accounts for the ENTIRE remaining BT38
+   NNDMA delta (+22 ours-extra, −10 −12 = EXACT).
+
+6. **THE BLOB**: 1,059,920,672 B (was the r21 pin 1,059,628,064; the
+   golden 1,060,055,840) — the ledger **18 DIFF sections,
+   −135,168 B (0.013%)**: buffer.Constant −156,352 (the fused-const
+   pool — still the leading term, the r20 const residue +15
+   ours-extra declares), program.managedBarrier +6,096 /
+   program.workItem +3,584 (the class-(a) DMAs' barrier cascade),
+   task.dma.0.0 +7,616 / task.dma.0.1 +1,792 (the +22 DMAs), the
+   DPU-task sections size-equal with content divergence at +69/+32
+   (the [1,32,4,288] workload records). The scheduler/head-order
+   consequence: the +22 extra DMAs push ours FURTHER from the pin's
+   4,028-barrier BT86-entry state (the managedBarrier +76) — the pin
+   stays armed-declining until the marshalling converges.
+
+## (al) Reproduce (round 27)
+
+```
+# THE TWO WALL-BREAKING CATCHES (the else-arm's gqa exposure)
+ZEOLITE_DEBUG_TILE_ELSE=1 cargo test --release --test vpux_gate_check \
+    the_gqa_full_blob_diff          # the first form: eltwise_greater
+                                  # fired the else arm (the blob +1,456 B,
+                                  # task.dma/barriers moved) — the
+                                  # SW_KERNELS_WITH_BROADCAST completion
+                                  # restores it; NO tile-else lines after
+cargo test --release --test vpux_gate_check   # 10/10 (the sha EXACT)
+# THE GROUPCONV ORIENTATION CATCH (the root-op guard)
+cargo test --release --lib adjust_convolution   # groupconv_wrap_fires_
+                                  # flat_window pins [1,32,4,288]
+# THE WALK (with the class-verification dumps)
+ZEOLITE_DSIE_BACKEND_IR_BT=1,37 ZEOLITE_DSIE_BACKEND_IR=<out>/r27-ours \
+ZEOLITE_DSIE_IE_IR_BT=266 ZEOLITE_DSIE_IE_IR=<out>/r27-ours \
+    bash scripts/lfm-run.sh r27-ours    # blob 1,059,920,672 B (173.7 s,
+                                  # rss 4,492 MB)
+zeolite vpux-diff r27-ours.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 73 OK / 18 DIFF, −135,168 B
+bash scripts/mem-gate.sh python3 scripts/lfm-r26-nndma-shape-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-band.ir "Before WrapIntoAsyncRegions" \
+    ~/.cache/zeolite/refdump/lfm/r27-ours-bt37.ir
+                                  # THE TWO RESIDUAL ROWS ONLY:
+                                  # 2048,16,1,1 −10 / 1,1,1,64 −12
+# THE BT1 FORM MATCH (the class-(a) landing)
+grep -c 'res=\[\[1, 1, 16, 64\]|' r27-ours-bt1.ir   # 78 = the ref's
+                                  # 24 SubView + 24 alloc + 24 Copy + 6
+                                  # SW.Kernel rows (the k-half same)
+```
+
+Gates round 27 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**; the
+ds_shave_exit_gate **IDENTICAL**; `cargo fmt --all --check` clean; the
+lib suite 1,329 passed 0 failed (+1).
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+[1,1,1,64] GAMMA-MERGE (−12) — the copy-band's same-source sequence
+merge (OptimizeCopies BT14's CopyOpSequence :532-538 condition diff;
+ours keeps 25 where the ref keeps 13); (2) THE SCALESHIFT DOUBLE-EMIT
+(−10, class (c)) — the [2048,16,1,1] concat buffer's mem-space
+placement (the bufferize decision tree: CMX on the ref for Multiply_2,
+DDR on ours for both) + the ref's Multiply_3-only DDR round-trip; (3)
+THE PIN RE-EVALUATION once the marshalling converges (the BT86-entry
+4,028/4,047/1,612/3,504/274 vector; the +22 DMA delta and the +76
+managedBarrier are the current distance); (4) THE MARSHALLING TAILS'
+LOC PAIRING (the PermuteCast/GenericReshape rows, now over the
+converged band).
+
