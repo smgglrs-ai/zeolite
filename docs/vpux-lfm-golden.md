@@ -3533,8 +3533,7 @@ sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**
 (911.09 s); the ds_shave_exit_gate **IDENTICAL** (837.18 s); the lib
 suite green (+2: splat_window_expands_to_the_type_extent +
 lfm_cycle_cost_table_shape); `cargo fmt --all --check` clean; the LFM
-walk re-verified on the final tree (the blob, the guard line, the
-census).
+walk determinism byte-identical (r30b == r30a, sha `fdd06b3e…`).
 
 THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
 LAYER-2 SDPA TRANSPOSITION (the 2-mismatch root — the
