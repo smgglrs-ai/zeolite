@@ -3352,6 +3352,21 @@ fn main() {
                                 tp.elapsed().as_secs_f64() * 1e3,
                                 rss_now()
                             );
+                            // LFM r24: ZEOLITE_DSIE_NCE_DUMP=<path> — the
+                            // NCE-exit IR dump (the ir_dump_block form,
+                            // the BT-dump shape applied at the
+                            // ConvertIEToVPUNCE exit) — the NCE→BT38
+                            // order-band bisect's FIRST boundary (the
+                            // reference's counterpart: the
+                            // ConvertIEToVPUNCE AFTER section).
+                            if let Ok(path) = std::env::var("ZEOLITE_DSIE_NCE_DUMP") {
+                                let mut out = String::new();
+                                if let Some(fb) = net_func_block_for_dump(&ctx) {
+                                    ir_dump_block(&ctx, fb, 0, &mut out, &mut Default::default());
+                                }
+                                std::fs::write(&path, out).expect("write the NCE-exit IR dump");
+                                println!("vpux-dsie: NCE-exit IR dump written to {path}");
+                            }
                         }
                         Err(e) => println!(
                             "vpux-dsie: [NCE] STOP {:<58} FAILED: {}",
@@ -3740,6 +3755,17 @@ fn main() {
                                             seq.join(",")
                                         );
                                     }
+                                    // LFM r24: ZEOLITE_DEBUG_LFMORDER — the
+                                    // per-member head-band order signature
+                                    // (the whole-band bisect probe; see
+                                    // lfm_order_sig).
+                                    if std::env::var("ZEOLITE_DEBUG_LFMORDER").is_ok() {
+                                        let (n_total, sig) = lfm_order_sig(&ctx);
+                                        println!(
+                                            "vpux-dsie: lfmorder[DHW{i:>3}] {}: nops={n_total} head={sig}",
+                                            e.name()
+                                        );
+                                    }
                                     // MILE-46 (memory): the between-member
                                     // compaction (the DHW leg's first)
                                     maybe_compact(&mut ctx);
@@ -3953,6 +3979,32 @@ fn main() {
                                     rows.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
                                     for (t, n) in &rows {
                                         println!("vpux-dsie:   {t:<34} {n}");
+                                    }
+                                    // LFM r24: ZEOLITE_DSIE_BUFFERIZE_DUMP=<path>
+                                    // — the bufferize-exit IR dump (the
+                                    // ir_dump_block form) — the
+                                    // NCE→BT38 order-band bisect's
+                                    // FOURTH boundary (the reference's
+                                    // counterpart: the
+                                    // OneShotBufferizeVPU2VPUIP AFTER
+                                    // section; our BUFFERIZE crossing IS
+                                    // that member).
+                                    if let Ok(path) = std::env::var("ZEOLITE_DSIE_BUFFERIZE_DUMP") {
+                                        let mut out = String::new();
+                                        if let Some(fb) = net_func_block_for_dump(&ctx) {
+                                            ir_dump_block(
+                                                &ctx,
+                                                fb,
+                                                0,
+                                                &mut out,
+                                                &mut Default::default(),
+                                            );
+                                        }
+                                        std::fs::write(&path, out)
+                                            .expect("write the bufferize-exit IR dump");
+                                        println!(
+                                            "vpux-dsie: bufferize-exit IR dump written to {path}"
+                                        );
                                     }
                                     if let Ok(exit_ref) =
                                         std::env::var("ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS")
@@ -4353,6 +4405,19 @@ fn main() {
                                                                     quant_class_census(&ctx)
                                                                 );
                                                             }
+                                                        }
+                                                        // LFM r24: ZEOLITE_DEBUG_LFMORDER —
+                                                        // the per-member head-band order
+                                                        // signature (the whole-band bisect
+                                                        // probe; see lfm_order_sig).
+                                                        if std::env::var("ZEOLITE_DEBUG_LFMORDER")
+                                                            .is_ok()
+                                                        {
+                                                            let (n_total, sig) =
+                                                                lfm_order_sig(&ctx);
+                                                            println!(
+                                                                "vpux-dsie: lfmorder[BT{i:>3}] {name}: nops={n_total} head={sig}"
+                                                            );
                                                         }
                                                         if bt_census == Some(i) {
                                                             let mut rows: Vec<(String, u32)> =
@@ -11894,4 +11959,72 @@ fn ir_dump_block(
             }
         }
     }
+}
+
+// LFM r24: the per-member head-band order signature — MAIN's top-level
+// ops (the net-func block, NO recursion into nested regions — the exact
+// lens of WrapIntoAsyncRegions' walk), the decl classes skipped, the
+// first 40 (name@loc) pairs printed after every DHW and BT member under
+// ZEOLITE_DEBUG_LFMORDER. Post-BT38 the top level IS the exec order; the
+// NCE→BT38 order-band bisect's our-side probe (one walk localizes the
+// member where the front-chain order changes; the reference's own
+// boundary sections are the other side of the bracket).
+fn lfm_order_sig(ctx: &zeolite::vpux::ir::IrContext) -> (usize, String) {
+    // main's block: net_func_block_for_dump's own rule (execs>0 first,
+    // else the largest func block)
+    let mut best: Option<(usize, zeolite::vpux::ir::BlockId)> = None;
+    for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+        let region = ctx.op(f).regions[0];
+        let block = ctx.regions[region.0 as usize].blocks[0];
+        let execs = ctx
+            .block(block)
+            .ops
+            .iter()
+            .filter(|&&o| {
+                let od = ctx.op(o);
+                (od.name.dialect == "async" && od.name.op == "execute")
+                    || (od.name.dialect == "VPURT" && od.name.op == "Task")
+            })
+            .count();
+        if execs > 0 && best.map(|(s, _)| execs > s).unwrap_or(true) {
+            best = Some((execs, block));
+        }
+    }
+    if best.is_none() {
+        let mut big: Option<(usize, zeolite::vpux::ir::BlockId)> = None;
+        for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+            let region = ctx.op(f).regions[0];
+            let block = ctx.regions[region.0 as usize].blocks[0];
+            let n = ctx.block(block).ops.len();
+            if big.map(|(s, _)| n > s).unwrap_or(true) {
+                big = Some((n, block));
+            }
+        }
+        best = big;
+    }
+    let Some(blk) = best.map(|(_, b)| b) else {
+        return (0, String::new());
+    };
+    let mut n_total = 0usize;
+    let mut sig: Vec<String> = Vec::new();
+    for &o in &ctx.block(blk).ops {
+        let od = ctx.op(o);
+        if od.name.dialect == "const"
+            || (od.name.dialect == "memref" && od.name.op == "alloc")
+            || (od.name.dialect == "VPURT" && od.name.op == "DeclareBuffer")
+            || od.name.dialect == "builtin"
+            || (od.name.dialect == "func" && od.name.op == "func")
+        {
+            continue;
+        }
+        n_total += 1;
+        if sig.len() < 40 {
+            sig.push(format!(
+                "{}@{}",
+                od.name,
+                od.loc.clone().unwrap_or_default()
+            ));
+        }
+    }
+    (n_total, sig.join(";"))
 }

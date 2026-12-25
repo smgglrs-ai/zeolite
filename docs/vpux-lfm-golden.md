@@ -2273,3 +2273,179 @@ SDPA windowing — the PREFETCHING-path residue); (3) THE −2 DMA EXECS
 BT86-entry state matches 4,028/4,047/1,612/3,504/274 (the reduce-arm
 vector then applies; the AfterSS binding diff, the DS r10 closing
 form).
+
+## (ae) Round 24 — THE NCE→BT38 ORDER BAND CLEARED (the r23 bracket hypothesis REFUTED-REFINED: every boundary from the NCE-exit to the BT38-exit is order-clean, position-for-position; the BT38-exit exec orders MATCH on both sides) + THE FLIP'S ENTRY MEMBER PINNED TO **FEASIBLEALLOCATION (BT42)** (both sides promote the state reads into the exec head at their own FeasibleAllocation — the scheduler's prefetching arm; the ref lands them at [2],[5],[7]… after the emb-convert, ours at [1] before it) + THE BARE-`.to_maxpool` LOC ROOT NAMED WITH ITS GQA EXPOSURE (the 1:1 stamps are blob-neutral on LFM/zdec2 but move the gqa corpus blob — a downstream loc-reader the next round brackets). THE LEDGER UNCHANGED: 18 DIFF, −427,840 B (the blob 1,059,628,064 B, sha `40bbc80c…` — the round's landed changes are blob-neutral).
+
+The round's instruments (on disk under refdump/lfm/; the scripts +
+the tool committed): the our-side one-walk bisect kit (r24-ours-band:
+the NCE-exit/SHAVE-exit/DHW-exit/bufferize-exit stage dumps — the two
+NEW env instruments `ZEOLITE_DSIE_NCE_DUMP`/`ZEOLITE_DSIE_BUFFERIZE_DUMP`
+(the ir_dump_block form) — plus the bt37 dump and the
+`ZEOLITE_DEBUG_LFMORDER` per-member probe; r24-ours-async: the
+bt39/40/41/42 dumps), the reference's own boundary captures
+(r24-ref-band.ir, 4.0 GB, 6 sections:
+OneShotBufferizeVPU2VPUIP/TileActShaveKernelTask/WrapIntoAsyncRegions
+BEFORE+AFTER; r24-ref-async.ir, 3.5 GB, 6 sections:
+MoveViewOpsIntoAsyncRegions/MoveWaitResultToAsyncBlockArgs/
+FeasibleAllocation BEFORE+AFTER — one ~380-s compile each), and
+scripts/lfm-r24-band-diff.py (the boundary order-diff: both reference
+dump shapes — the FUNC-pass sections print main's body at 2-space, the
+MODULE-pass sections at 4-space under the `func.func @main` anchor —
+both our dump forms, and the NAME-ONLY order lens that strips the
+loc-suffix noise).
+
+1. **THE BAND LADDER (the mission's item 1, ANSWERED — the band is
+   CLEAN)**: the r23 finding "the flip enters between the IE-exit and
+   BT38" bracketed the interval but never its interior. The r24 ladder
+   walks it boundary by boundary (reference section vs our dump, the
+   name-only order alignment):
+   | boundary | ref | ours | same-index name mismatches |
+   |---|---|---|---|
+   | NCE-exit | 9,164 | 9,149 | **0** |
+   | SHAVE-exit | 9,128 | 9,113 | **0** |
+   | DHW-exit | 24,569 | 24,552 | **0** |
+   | bufferize-exit | 50,563 | 50,556 | **0** |
+   | BT38-entry (full sequence) | 37,494 | 37,432 | 6,016 |
+   | BT38-entry (async-op subsequence) | 9,043 | 9,017 | ~0 (structurally paired) |
+   The count deltas are the known residue rows (PermuteCast/
+   AffineReshape/func.return + the band-local Copy/View/alloc classes);
+   the ORDER never flips anywhere in NCE→BT38. The BT38-entry
+   full-sequence divergence (6,016) is the view/marshalling INTERLEAVE
+   (the `.input-N-CMX` staging chains, the fused-const placement, the
+   ref-only VPURT.Alloc class) — real content classes, but the
+   ASYNC-LAYER ops (what WrapIntoAsyncRegions walks) stay in one order.
+
+2. **THE FLIP'S ENTRY MEMBER — FEASIBLEALLOCATION (BT42)**: the BT38-exit
+   exec orders MATCH: ours [emb-read, emb-convert, Gather-convert,
+   GatherDMA, RMS-read…] and the reference's [emb-read, emb-convert,
+   Gather, Gather, RMS…] — the state reads DEFERRED at ~[114] on both
+   sides (positions [114], [640], [1713]… on the ref). The promotion
+   into the head enters at each side's OWN FeasibleAllocation:
+   - ref 'After FeasibleAllocation': [emb-read, emb-convert,
+     **conv.0-state-read**, Gather-convert, layers.0-Concat,
+     **conv.1-state-read**, layers.1-Concat, **conv.2-state-read**…]
+     (9,143 execs — the +53 from the pass's own restructure).
+   - ours bt42-exit: [emb-read, **conv.0-state-read@fused_dma**,
+     emb-convert, scaleshift-NDMA, Gather-convert…].
+   THE MECHANISM (cited): the FeasibleMemoryScheduler's prefetching arm
+   — getPrefetchCandidates (feasible_memory_scheduler.cpp:893-956: the
+   "op id < 10" + level-window filters, cpp:892-893; the IR-ordering
+   gate cpp:912; the spilled-read arm cpp:925-955) and the
+   prefetched-first sort comparator (cpp:118-121). OURS RUNS THE SAME
+   ARM (the promotion happens — the state read reaches [1]) but
+   produces a DIFFERENT order; the scheduler consumes the exec graph
+   whose content still differs (the marshalling classes + the −26
+   async-op delta at BT38-entry), and the fidelity question (our
+   scheduler vs the C++ transcript over the SAME input — the r23
+   method) is the next round's first job.
+
+3. **THE MARSHALLING CLASSES — BRACKETED TO THE CONTENT, NOT THE
+   STRUCTURE**: the state-read chain CONVERGES on both sides through
+   the whole band. At the bufferize-exit BOTH sides carry the FULL
+   round-trip — GenericReshape(DDR f32) → ConvertDMA(DDR f16) →
+   Copy(DDR→CMX staging) → SW.Kernel MemPermute(CMX→CMX,
+   [1,1,2048,3]→[1,1,3,2048]) → Copy(CMX→DDR) → GenericReshape →
+   PermuteCast — and by the BT38-entry BOTH have collapsed it to
+   [GenericReshape → **ConvertDMA(CMX-direct)** → **PermuteDMA**]
+   (the ref: `outputs(%…Concat : memref<1x1x2048x3xf16, [@CMX_NN, 0]>)`
+   + `VPUIP.PermuteDMA <{mem_perm = (d0,d1,d3,d2)}>`; ours: the
+   `fused_dma` ConvertDMA writing the CMX staging + the
+   `reorder_0.memperm_4675` PermuteDMA). The BT0-37 copy-optimization
+   band (OptimizeConvertDMAOp BT23, ConvertToDMA BT24) does the SAME
+   collapse on both sides. THE r23 class (a)'s "2×10 extra
+   [1,2048,3,1] NNDMA chains" are the `.to_maxpool` chain products
+   (the MaxPool marshalling: 516 ops on ours at BT38-entry — 28
+   NCEClusterTask + 46+18 NNDMA + 62 alloc + 36 SubView + 6 ConcatView
+   — over the [1,64,8,384]/[1,64,8,1152] SDPA-KV and the conv-state
+   rings), whose REFERENCE counterparts carry the base locs
+   (`…Concat_6302`, `…ScaledDotProductAttention_2408`) — the pairing
+   broke on the loc, not the structure.
+
+4. **THE BARE-`.to_maxpool` LOC ROOT — NAMED, NOT LANDED (the byte
+   gate's verdict)**: our ConvertMemPermuteToMaxPool/WithPermuteCast
+   create every product LOC-LESS — the C++ stamps `origOp.getLoc()` on
+   the in/out PermuteCasts and the ShapeCast
+   (convert_mem_permute_to_op.cpp:97-98, :141-147, :228-237), and
+   `createIdentityMaxPool` composes `appendLoc(input.getLoc(),
+   "to_maxpool")` (pooling_utils.cpp:53-63) over the loc'd producer.
+   With the producer loc-less, our MaxPool's base composed over `""` —
+   the bare `.to_maxpool` locs (16 at our IE-exit, 516 chain ops at
+   the BT38-entry). THE EXPOSURE (the honest finding): stamping the
+   locs 1:1 is blob-neutral on the LFM and zdec2 graphs but MOVES THE
+   GQA CORPUS BLOB (the `shave.params`/`task.shave.invocation`
+   sections — the `the_gqa_full_blob_diff` byte gate FAILS, 9/10
+   otherwise-green) — the gqa graph (the `.memperm_NCWH` SwKernel
+   chain, the only corpus graph with the SW MemPermute kernel) has a
+   DOWNSTREAM LOC-READER the other graphs lack; the pre-existing
+   loc-less form is load-bearing for that blob's byte-identity (a
+   compensating-divergence pair). The stamps land WITH the reader's
+   root — the next round's first bracket. THE PAIRING NOISE CLASS
+   stays: the next round's align-diffs must strip the `.to_maxpool`
+   suffix (and its base-loss) to pair the MaxPool chains against the
+   reference's base-loc forms.
+
+5. **THE REMAINING NAMED CLASSES (the honest ledger)**: the BT38-entry
+   content delta (−62 top-level ops, ours 37,432 vs ref 37,494)
+   decomposes into: the ref-only `VPURT.Alloc` class (the ref's
+   Swizzling/UngroupBoundedBuffers products ours does not create), the
+   fused-const placement head (ours inserts the
+   `conv_in_fused_constant` consts at [0..11] where the ref keeps its
+   cst block shape), and the marshalling tails (the Copy/View staging
+   counts). The −2 DMA execs and the ~550-wait class ride these +
+   the BT42 scheduler's order. The pin stays ARMED-DECLINING.
+
+## (af) Reproduce (round 24)
+
+```
+bash scripts/mem-gate.sh python3 scripts/lfm-r24-band-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r19-nce-bracket.ir "After ConvertIEToVPUNCE" \
+    ~/.cache/zeolite/refdump/lfm/r24-ours-nce-exit.ir
+                                          # L1-L4: the band ladder (the
+                                          # NCE/SHAVE/DHW/bufferize
+                                          # boundaries — 0 same-index
+                                          # name mismatches each)
+LFM_BRACKET_FILTER='OneShotBufferizeVPU2VPUIP|TileActShaveKernelTask|WrapIntoAsyncRegions' \
+    LFM_BRACKET_ORDER=BEFORE_AFTER scripts/lfm-bracket.sh r24-ref-band
+LFM_BRACKET_FILTER='MoveViewOpsIntoAsyncRegions|MoveWaitResultToAsyncBlockArgs|FeasibleAllocation' \
+    LFM_BRACKET_ORDER=BEFORE_AFTER scripts/lfm-bracket.sh r24-ref-async
+                                          # the reference's own band +
+                                          # async-family boundaries (one
+                                          # ~380-s compile each)
+ZEOLITE_DSIE_NCE_DUMP=… ZEOLITE_DSIE_BUFFERIZE_DUMP=… \
+ZEOLITE_DSIE_SHAVE_DUMP=… ZEOLITE_DSIE_DHW_EXIT_DUMP=… \
+ZEOLITE_DEBUG_LFMORDER=1 scripts/lfm-ours-bracket.sh r24-ours-band 0,37
+                                          # our one-walk bisect kit (the
+                                          # four stage dumps + bt37 +
+                                          # the per-member probe)
+bash scripts/mem-gate.sh python3 scripts/lfm-r24-band-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-async.ir "After FeasibleAllocation" \
+    ~/.cache/zeolite/refdump/lfm/r24-ours-async-bt42.ir
+                                          # THE ENTRY MEMBER: both sides'
+                                          # FeasibleAllocation-AFTER exec
+                                          # heads — the state reads
+                                          # promoted, differently
+```
+
+Gates round 24 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**; the
+ds_shave_exit_gate **IDENTICAL**; the lib suite green; the LFM walk
+determinism re-verified on the final tree (1,059,628,064 B, sha
+`40bbc80c…` — the r21 pin); `cargo fmt --all --check` clean.
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+GQA LOC-READER + THE LOC-STAMP PAIR (the bare-`.to_maxpool` root's
+exposure: stamp the origOp.getLoc() products AND root the gqa
+downstream loc-reader that the stamps move — the
+`.memperm_NCWH` SwKernel chain is the only corpus graph with the
+reader); (2) THE FEASIBLEALLOCATION TRANSCRIPTION — the r23 method
+extended to the scheduler: transcribe the C++ FeasibleMemoryScheduler
+(feasible_memory_scheduler.cpp, 2,683 lines: the ready-heap order, the
+prefetching arm :893-1013, the cycle model, the spilling) over OUR
+BT42-entry graph and diff against our scheduler's exec order — the
+fidelity-vs-input question settled empirically; (3) THE BT0-37 CONTENT
+DECOMPOSITION — the VPURT.Alloc class (Swizzling's alloc REPLACEMENT,
+swizzling.cpp:415-433 — ours stamps the existing alloc in place), the
+fused-const placement head, and the −26 async-op delta's tail classes;
+(4) THE MARSHALLING TAILS now that the loc pairing rule is known (the
+MaxPool/KV/scaleshift chains by base loc + the suffix strip); (5) THE
+PIN FIRES once the BT86-entry state matches 4,028/4,047/1,612/3,504/274.
