@@ -783,10 +783,23 @@ fn is_copy_fusable(ctx: &IrContext, state: &mut RewriterState, copy: OpId) -> bo
             for user in ctx.users(d.results[0]) {
                 let un = ctx.op(user).name.clone();
                 if un.dialect == "VPUIP" && un.op == "SW.Kernel" {
-                    // :374-379 hasBoundedBuffers / dynamic input
-                    // shapes — no substrate SwKernel reads a multi-use
-                    // const copy at this position (recorded gap)
-                    return false;
+                    // :374-379 — the DYNAMIC-operation decline only:
+                    // hasBoundedBuffers (any operand/result a
+                    // VPUIP.BoundedBufferType — no such type exists on
+                    // this substrate; the UngroupBoundedBuffers family
+                    // is a recorded no-op and every value is a static
+                    // NdType, so that arm is constantly false) ||
+                    // getDynamicInputShapesMap().has_value() (the
+                    // optional attr a static-shape graph never stamps —
+                    // read it anyway, the faithful form). A STATIC
+                    // SwKernel user falls through: the LFM RMS-gamma
+                    // class — the two per-tile copies of one [1,1,1,64]
+                    // gamma Declare a tiled rms_norm kernel reads —
+                    // stays fusable (the reference's 24→12 gamma-copy
+                    // merge this member owns).
+                    if ctx.get_attr(user, "dynamic_input_shapes_map").is_some() {
+                        return false;
+                    }
                 }
                 if un.dialect == "VPUIP" && un.op == "NCEClusterTask" {
                     // :383-402 — the operand frame via the task's own
@@ -1797,6 +1810,64 @@ mod tests {
         assert!(ctx.op(c2).block.is_none(), "the sibling copy is erased");
         assert!(ctx.op(b2).block.is_none(), "the dead sibling alloc dies");
         assert!(ctx.op(c1).block.is_some(), "the root copy survives");
+    }
+
+    /// THE LFM RMS-GAMMA CLASS (:373-379): two copies of one MULTI-USE
+    /// const.Declare whose only user is a STATIC SW.Kernel (the tiled
+    /// rms_norm kernel reads both per-tile gamma copies) — the copies
+    /// FUSE. The C++ declines only DYNAMIC SwKernel users
+    /// (hasBoundedBuffers || getDynamicInputShapesMap); the old
+    /// translation declined every SW.Kernel user and kept both copies
+    /// (the 25-vs-13 [1,1,1,64] NNDMA row).
+    #[test]
+    fn const_arm_fuses_static_sw_kernel_user_copies() {
+        let mut ctx = IrContext::default();
+        let gamma = {
+            let block = ctx.module_block();
+            crate::vpux::ir::create_op_at(
+                &mut ctx,
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![mk(&[1, 1, 1, 64], MemoryKind::DDR)],
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        let b1 = alloc(&mut ctx, mk(&[1, 1, 1, 64], MemoryKind::CMX_NN));
+        let b2 = alloc(&mut ctx, mk(&[1, 1, 1, 64], MemoryKind::CMX_NN));
+        let c1 = copy(&mut ctx, gamma, b1, mk(&[1, 1, 1, 64], MemoryKind::CMX_NN));
+        let c2 = copy(&mut ctx, gamma, b2, mk(&[1, 1, 1, 64], MemoryKind::CMX_NN));
+        // the tiled rms_norm form (the LFM BT1-exit shape): ONE
+        // SW.Kernel reading BOTH per-tile gamma copies + its out buff
+        let out = alloc(&mut ctx, mk(&[1, 1, 16, 64], MemoryKind::CMX_NN));
+        let (c1_res, c2_res, out_res) = (
+            ctx.op(c1).results[0],
+            ctx.op(c2).results[0],
+            ctx.op(out).results[0],
+        );
+        let sw = {
+            let block = ctx.module_block();
+            crate::vpux::ir::create_op_at(
+                &mut ctx,
+                OpName::new("VPUIP", "SW.Kernel"),
+                vec![c1_res, c2_res, out_res],
+                vec![mk(&[1, 1, 16, 64], MemoryKind::CMX_NN)],
+                None,
+                InsertPos::BlockEnd(block),
+            )
+        };
+        let pc = PassContext::default();
+        OptimizeParallelCopiesPass
+            .run(&mut ctx, &pc)
+            .expect("the pass runs");
+        assert_eq!(copy_count(&ctx), 1, "the per-tile gamma copies must fuse");
+        assert!(ctx.op(c2).block.is_none(), "the sibling copy is erased");
+        assert!(ctx.op(b2).block.is_none(), "the dead sibling alloc dies");
+        assert!(ctx.op(c1).block.is_some(), "the root copy survives");
+        // the kernel now reads the root's result at BOTH per-tile slots
+        let sw_ops = ctx.op(sw).operands.clone();
+        assert_eq!(sw_ops[0], ctx.op(c1).results[0]);
+        assert_eq!(sw_ops[1], ctx.op(c1).results[0]);
     }
 
     /// THE MILE-32 ARM: SharedBuffer -> SubView -> Copy — two sibling
