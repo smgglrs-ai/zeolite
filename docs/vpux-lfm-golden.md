@@ -2059,3 +2059,217 @@ re-evaluate after 1-3 converge); (5) THE REDUCE-ARM PIN FIRES
 4,028/4,047/1,612/3,504/274 pin, the guard passes and the vector
 applies; then the BT86-exit binding tables diff against the reference's
 AfterSS section as the DS r10 did).
+
+## (ac) Round 23 — THE ENTRY-STATE DECOMPOSITION: the OptimizeAsyncDeps bracket landed (the reference's BT45-entry = 9,143 execs vs ours 9,141 — the −2 all-DMA class already present at ENTRY; BOTH sides under the 10,000-op closure threshold, the partial-closure theory REFUTED), THE ~550 ONE-FEWER-WAIT CLASS DECOMPOSED TO THE INPUT WIRING (the reduce verified EQUIVALENT EMPIRICALLY — our in-memory output 17,389 edges == the C++ transcript over our input EXACTLY; the reference's 17,933 over its own; the output distributions differ by exactly the class: ours +545 one-dep / −552 two-dep / +5 three-dep), THE FRONT-CHAIN ORDER ROOT BRACKETED TO THE NCE→BT38 BAND (the IE-exit op orders MATCH — the name histograms EXACT, the head bands aligned; the flip enters between the IE-exit and BT38), THE LOC-STAMPING ROOT LANDED 1:1 (the UseUserPrecision argument-restore converts carried the BARE `converted_to_{}` — the reference composes appendLoc(getValueLocation(arg), …) over the net.DataInfo INPUT's loc; the r22 "mask-window" reading of our task[0] was the mis-loc'd EMBEDDING READ), AND THE MARSHALLING CLASSES NAMED (the state-read DDR-vs-CMX + the 2×10 extra NNDMA chain, the missing state-write PermuteCast, the KV SDPA windowing, the scaleshift DDR/CMX split). THE LEDGER UNCHANGED: 18 DIFF, −427,840 B (the blob 1,059,628,064 byte-identical to the r21/r22 pin — the loc fix is blob-neutral).
+
+The round's instruments (on disk under refdump/lfm/; the scripts + the
+census committed): the reference's own OptimizeAsyncDeps boundary bracket
+(r23-ref-adeps.ir, 1.2 GB, 2 sections — scripts/lfm-ref-adeps-trace.sh,
+one 130.7-s compile), our walk's bt44/bt45 dumps (r23-ours-adeps +
+r23-ours-locfix), our IE-exit IR (r23-ours-ie266.ir, member 266 — the
+last PASS member; 267-271 are GAPs), the deps-rows debug dump
+(r23-adeps-rows.txt, 18,282 lines — the new ZEOLITE_DEBUG_ADEPS=path
+instrument), and the three diff tools (scripts/lfm-r23-exec-diff.py — the
+first-cut loc/order diff; scripts/lfm-r23-align-diff.py — the structural
+signature pairing with the class-count mismatches; scripts/
+lfm-r23-order-diff.py — the IE-exit order diff).
+
+1. **THE BRACKET — the reference's BT45-entry ground truth**: 9,143
+   async.execute ops at OptimizeAsyncDeps-entry (and -exit — count-
+   neutral), the reference's executors DMA_NN 5,659 / DPU 3,322 /
+   SHAVE_ACT 162 (ours 5,657/3,322/162 — the −2 in the DMA class). The
+   closure-branch log line count 0 (the analysis's nested logger still
+   filter-silent on this build — the IR section is the instrument, as
+   armed in r22); the exec count itself answers the question:
+   **9,143 < 10,000 → the FULL BitVector closure branch on BOTH
+   sides** — the r22 partial-closure hypothesis is REFUTED and the
+   machinery equivalence is settled by direct measurement below. The
+   exec ORDER: the reference leads [0]=the embedding read
+   (GenericReshape(%input_ids) + NNDMA, ZERO deps), [1]=the embedding
+   i64→i32 SHAVE convert, [2]=the conv.0 state read (a token dep on
+   [0]! — the FeasibleAllocation buffer-reuse serialization edge),
+   [3]=the Gather convert, [4]=the layers.0 state-ring Concat
+   PermuteDMA, [5]=the conv.1 state read … — the state-read band
+   interleaved at the head, the mask chain at #1,238.
+
+2. **THE ~550 ONE-FEWER-WAIT CLASS — DECOMPOSED (the mission's item 2,
+   ANSWERED)**: the deps-map INPUT at BT45-entry (the union of the
+   token deps and the body operands — addExecOp reads ALL operands,
+   async_deps_info.cpp:194): ours **38,019 edges** vs the reference
+   **39,249** (−1,230), the distributions shifted (the ref tail:
+   64 execs × 25 deps, 19×16, 19×17 … up to 1×260; ours: 69×17, 15×59,
+   10×64 … 1×262). THE REDUCE — verified equivalent EMPIRICALLY, not
+   by code reading: the new ZEOLITE_DEBUG_ADEPS instrument dumps our
+   per-exec rows in/out of optimize_deps_map; our in-memory output is
+   **17,389 edges == the C++-transcribed closure+reduction over our
+   own parsed input EXACTLY (0 input-row mismatches)**; the same
+   transcript over the reference's input gives **17,933**. Both
+   reductions leave NO row above 3 edges. THE OUTPUT DISTRIBUTIONS:
+   ours 1×0 / **2,153×1 / 5,725×2 / 1,262×3** vs the reference's
+   1×0 / **1,608×1 / 6,277×2 / 1,257×3** — **+545 one-dep / −552
+   two-dep / +5 three-dep: THE ~550 CLASS, EXACTLY** (the r22
+   task-level +549/−554/+3 within the unroll deltas). THE ROOT: **the
+   INPUT WIRING** (the exec operand wiring upstream of BT45 — the
+   async family BT38-41 plus the FeasibleAllocation BT42 control
+   edges), itself driven by the ORDER and the marshalling classes
+   (below). NOTE: the bt45 dump's naive union (24,636) double-counts —
+   update_token_dependencies writes the reduced row into the TOKEN
+   segment while the BODY operands survive (the C++
+   getDependenciesMutable().assign touches only the dependency
+   segment), and OURS materializes the captured values as body
+   operands where the reference's DPU execs capture outer-scope values
+   directly — the post-pass union re-adds 7,247 edges on ours, 466 on
+   the reference. The `reduces_mixed_graph_rows_to_the_implied_minimum`
+   unit test pins the C++ erase semantics (a diamond + a chain + a
+   fan-in: the implied BODY-producer edges erase from the token segment
+   exactly like the reference's).
+
+3. **THE FRONT-CHAIN ORDER ROOT — BRACKETED (the mission's item 1)**:
+   the IE-exit op orders MATCH. Our member-266 dump (the last PASS IE
+   member; 267-271 are no-op GAPs) vs the reference's own ie-exit dump
+   (lfm-ie-exit.BEFORE.ir): the op-name histograms EXACT (IE.Slice
+   1,895 == 1,895, const.Declare 1,862 == 1,862, IE.Convolution
+   1,806 == 1,806, IE.AvgPool 128 == 128, IE.Concat 89 == 89,
+   IE.ShapeCast 88 == 88 — the r18 2-row residue only: PermuteCast
+   474/464, AffineReshape 310/304), and the HEAD BANDS ALIGN: the
+   const block, then the 10 state AffineReshapes at [1862..1872]
+   (REVERSE layer order on both sides), the embedding chain at
+   [1873..1877], the layers.0 scaleshift band at [1934..1949] with the
+   conv.0 state convert at [1938], the layers.1 band at [2237+]. THE
+   FLIP ENTERS BETWEEN THE IE-EXIT AND BT38 — the NCE/SHAVE/DHW
+   (81 members) + bufferize + BT0-37 band. THE EXEC-LEVEL ORDER at
+   BT45-entry: ours [0]=the embedding read, [1]=the conv.0 state read,
+   [2]=the embedding convert (the reference: [1]=the convert, [2]=the
+   state read — a REAL adjacent swap), then ours interleaves the
+   marshalling chains (the scaleshift/fused_dma execs) between the
+   state reads where the reference defers them — 3,888 non-monotonic
+   pairings over the 8,792 structurally-paired execs. The r15 note
+   ("the IE-band producer-consumer adjacency holds; the flip is
+   later") is CONFIRMED with the boundary pinned.
+
+4. **THE LOC-STAMPING ROOT — LANDED 1:1 (a UseUserPrecision fidelity
+   bug, blob-neutral)**: our argument-restore converts (the pass that
+   re-types the func args onto the user precision and inserts the
+   IE.Convert back) were stamped with the BARE `converted_to_{}` loc —
+   the reference composes **appendLoc(getValueLocation(arg) — the
+   net.DataInfo INPUT's loc (utils/locations.cpp:44-62) —
+   "converted_to_{}")** (use_user_precision.cpp:70-71 +
+   utils/rewriter.cpp:362-366). Every restore product downstream
+   inherited the mis-name: our state-read ARs carried
+   `converted_to_f16.target_9` (the bare base + the 4-D materializer's
+   `.target_N` suffix, convert_shape_to_4d.cpp:4109-4180) where the
+   reference carries `cache_params.past.conv.9`; our embedding-read
+   exec carried `converted_to_i32.input-0-CMX` — the r22 report's
+   "mask-window chain leads ours" was a MISREADING of the mis-loc'd
+   embedding read (our task[0] IS the reference's task[0]). FIXED 1:1:
+   `net_input_locs` stamped at to_substrate (ir_ext.rs, alongside the
+   existing net_output_locs) + the base-loc composition in
+   use_user_precision.rs; the
+   `restore_convert_carries_the_input_datainfo_loc` unit test. THE
+   BLOB: byte-identical (1,059,628,064 — locs never enter the blob);
+   the three walls verify. The residual loc differences (the
+   `.target_N` materializer chains, the `.as_convolution.conv_in_fused`
+   buffer names) are the instrument's remaining pairing noise —
+   blob-invisible, named for the next round.
+
+5. **THE MARSHALLING CLASSES — NAMED (the input-wiring's structural
+   form, the mission's item 3)**: the structural signature pairing
+   (8,792 pairs over the 145 count-matched classes; the write-target
+   key does not bridge — our buffer locs carry the chain suffixes)
+   leaves four class families, each a ±10-20 redistribution between
+   adjacent signature classes (the TOTALS equal — the exec population
+   is the same, the marshalling differs):
+   - **THE STATE-READ mem kind**: the reference's 10 state reads
+     (GenericReshape+NNDMA+PermuteCast×2+SubView×2) write **CMX
+     directly**; ours write **DDR** and carry 2×10 EXTRA NNDMA execs
+     ([1,2048,3,1] DDR→CMX chains) the reference does not have.
+   - **THE STATE-WRITE PermuteCast**: the reference's 10 state-write
+     SHAVE execs carry a PermuteCast inner op (the NHWC
+     order-stamping); ours miss it — the round-18 windowing band's
+     residue.
+   - **THE KV SDPA windowing**: the reference reads the KV states as
+     4-window DMAs ([1,1,4,64] / [1,1,16,64] — 24 per layer-pair) and
+     runs the SDPA MatMuls over [1,32,4,288] tiles; ours reads
+     [1,1,32,64] whole (6 DMAs) + SHAVE splits, the MatMuls over
+     [1,32,1,1152].
+   - **THE SCALESHIFT DDR/CMX split**: the 84 scaleshift-weights reads
+     (42 sites × 2) split 10 DDR + 74 CMX on the reference, 20 DDR +
+     64 CMX on ours — the r22 +12 DDR/−14 CMX task class's exec-level
+     form.
+   The −2 DMA execs (9,143 vs 9,141) ride these redistribution
+   classes (all-DMA, already present at BT45-entry — upstream of the
+   deps machinery entirely).
+
+6. **THE REDUCE'S ORDER-STATISTICS** (the transcript's verification
+   detail): the reference's input carries MORE edges (39,249 vs
+   38,019) yet reduces to nearly the same total (17,933 vs 17,389) —
+   the reference's extra 1,230 edges are almost entirely
+   transitively-implied (the FeasibleAllocation chains), while ours
+   are direct: the same reduce, different input structure. The task
+   waits at BT51 derive from the TOKEN segment = the reduced rows —
+   the ~550 wait-count shift is the INPUT's fingerprint carried
+   through.
+
+## (ad) Reproduce (round 23)
+
+```
+bash scripts/lfm-ref-adeps-trace.sh r23-ref-adeps
+                                          # THE BRACKET: the reference's
+                                          # OptimizeAsyncDeps boundary —
+                                          # 9,143 execs (BEFORE == AFTER),
+                                          # both sides under the 10,000
+                                          # threshold; the nested logger
+                                          # still silent (0 lines)
+bash scripts/lfm-ours-bracket.sh r23-ours-locfix 44,45
+                                          # OUR bt44/bt45 (the loc-fixed
+                                          # walk; the blob byte-identical)
+bash scripts/mem-gate.sh python3 scripts/lfm-r23-align-diff.py \
+    ~/.cache/zeolite/refdump/lfm/r23-ref-adeps.ir before \
+    ~/.cache/zeolite/refdump/lfm/r23-ours-locfix-bt44.ir
+                                          # THE STRUCTURAL PAIRING: the
+                                          # class-count mismatches (the
+                                          # state-read/KV/scaleshift
+                                          # classes), the non-monotonic
+                                          # order pairings (3,888)
+ZEOLITE_DEBUG_ADEPS=~/.cache/zeolite/refdump/lfm/r23-adeps-rows.txt \
+    bash scripts/lfm-run.sh r23-ours-rows
+                                          # THE DEPS-ROWS INSTRUMENT: our
+                                          # per-exec rows in/out of the
+                                          # reduce (17,389 out == the C++
+                                          # transcript exactly)
+bash scripts/mem-gate.sh python3 scripts/lfm-r23-order-diff.py \
+    ~/.cache/zeolite/refdump/lfm/lfm-ie-exit.BEFORE.ir \
+    ~/.cache/zeolite/refdump/lfm/r23-ours-ie266.ir
+                                          # THE IE-EXIT ORDER: the name
+                                          # histograms EXACT; the flip
+                                          # enters in NCE→BT38
+cargo test --release --lib vpux::passes::use_user_precision
+cargo test --release --lib vpux::backend::vpux_ip::optimize_async_deps
+                                          # the 2 new unit tests (the
+                                          # input-datainfo loc, the C++
+                                          # erase semantics)
+```
+
+Gates round 23 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — the loc fix is corpus-neutral, first try);
+the qwen full-blob gate **IDENTICAL**; the ds_shave_exit_gate
+**IDENTICAL** (both re-run on the final tree); the lib suite 1,328
+passed 0 failed (+2 unit tests); the LFM walk determinism re-verified
+(r23-ours-locfix / r23-ours-rows: 1,059,628,064 B byte-identical to the
+r21 pin — the loc fix + the debug instrument are blob-neutral);
+`cargo fmt --all --check` clean.
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+NCE→BT38 ORDER BAND — the flip's entry member (bracket the
+NCE/SHAVE/DHW/bufferize/BT0-37 band on both sides: our bt38 dump exists
+(r23-ours, the single-index form); the reference's own boundary dumps
+at the ConvertToVPUIP/async-family members — the
+LFM_BRACKET_FILTER='ConvertIEToVPUNCE|ConvertLayers2VPU|…' form, then
+the DHW bisect); (2) THE INPUT-WIRING ROOT — the marshalling classes
+(the state-read DDR-vs-CMX + the 2×10 extra NNDMA chain, the missing
+state-write PermuteCast — the round-18 windowing band's residue; the KV
+SDPA windowing — the PREFETCHING-path residue); (3) THE −2 DMA EXECS
+(the redistribution classes' tail); (4) THE PIN FIRES once the
+BT86-entry state matches 4,028/4,047/1,612/3,504/274 (the reduce-arm
+vector then applies; the AfterSS binding diff, the DS r10 closing
+form).

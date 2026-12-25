@@ -311,6 +311,24 @@ impl IeModule<'_> {
                 "net_user_output_elems",
                 crate::vpux::ir::Attribute::StrArray(output_elems),
             );
+            // the INPUT DataInfo LOCS (utils/locations.cpp:44-62
+            // getValueLocation over a BlockArgument — the net.DataInfo
+            // input's loc, IE.cpp:6402-6422 createLayerLocation over the
+            // parameter's friendly name). Read by UseUserPrecision's
+            // argument Converts (utils/rewriter.cpp:362-366: the
+            // cvtOpBuilder's baseLoc — appendLoc(argLoc, "converted_to_{}")
+            // at use_user_precision.cpp:70-71).
+            let input_locs: Vec<String> = self
+                .input_infos
+                .iter()
+                .take(self.num_args)
+                .map(|i| i.loc_name.clone())
+                .collect();
+            ctx.set_attr(
+                func,
+                "net_input_locs",
+                crate::vpux::ir::Attribute::StrArray(input_locs),
+            );
             // the DataInfo LOCS (IE.cpp:6402-6422 createDataInfoOp —
             // createLayerLocation(node.get_friendly_name(), …)): for a
             // Result the RESULT layer's friendly name. Read by

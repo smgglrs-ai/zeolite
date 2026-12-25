@@ -95,6 +95,19 @@ fn output_locs(ctx: &IrContext, func: OpId) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The net.DataInfo INPUT LOCS (to_substrate's `net_input_locs` —
+/// utils/locations.cpp:44-62 getValueLocation over a BlockArgument: the
+/// parameter's friendly-name loc). Empty when the net info is absent (the
+/// reference's developer-build arm, which synthesizes `generated_input_N`).
+fn input_locs(ctx: &IrContext, func: OpId) -> Vec<String> {
+    ctx.get_attr(func, "net_input_locs")
+        .and_then(|a| match a {
+            crate::vpux::ir::Attribute::StrArray(v) => Some(v.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 impl Pass for UseUserPrecisionPass {
     fn name(&self) -> &'static str {
         PASS
@@ -130,6 +143,7 @@ impl Pass for UseUserPrecisionPass {
             // an IE.Convert back to the ORIGINAL elem (the body stays in
             // the ConvertPrecisionToFP form)
             let args: Vec<ValueId> = module.block(body).args.clone();
+            let in_locs = input_locs(module, func);
             for (ind, &arg) in args.iter().enumerate() {
                 let Some(&user_elem) = input_elems.get(ind) else {
                     continue;
@@ -150,14 +164,24 @@ impl Pass for UseUserPrecisionPass {
                 let Some(first_user) = first_user else {
                     continue;
                 };
-                // cvtOpBuilder (:67-72): IE.ConvertOp result ORIG type,
-                // dstElemType = the orig elem; appendLoc "converted_to_{}"
+                // cvtOpBuilder (:67-72 over utils/rewriter.cpp:362-366):
+                // IE.ConvertOp result ORIG type, dstElemType = the orig
+                // elem; loc = appendLoc(getValueLocation(arg) — the
+                // net.DataInfo input's loc, utils/locations.cpp:44-62 —
+                // "converted_to_{}"). The bare fallback matches the
+                // reference's developer-build arm only
+                // (utils/locations.cpp:53-56 generated_input_N).
+                let base_loc = in_locs.get(ind).cloned().unwrap_or_default();
+                let cvt_loc = crate::vpux::dialect::ie::append_loc_str(
+                    &base_loc,
+                    &format!("converted_to_{}", orig_ty.elem_type.name()),
+                );
                 let cvt = crate::vpux::ir::create_op_at(
                     module,
                     OpName::new("IE", "Convert"),
                     vec![arg],
                     vec![orig_ty.clone()],
-                    Some(format!("converted_to_{}", orig_ty.elem_type.name())),
+                    Some(cvt_loc),
                     crate::vpux::ir::InsertPos::Before(first_user),
                 );
                 module.set_attr(
@@ -323,6 +347,43 @@ mod tests {
         );
         let _ = ret;
         ctx
+    }
+
+    #[test]
+    fn restore_convert_carries_the_input_datainfo_loc() {
+        // utils/rewriter.cpp:362-366 + use_user_precision.cpp:70-71: the
+        // argument restore convert's loc = appendLoc(getValueLocation(arg)
+        // — the net.DataInfo INPUT's loc, utils/locations.cpp:44-62 —
+        // "converted_to_f16"). The LFM round-23 root: the bare suffix
+        // (no base) mis-named every restore product downstream (the
+        // `converted_to_i32.input-0-CMX` exec locs at the async band).
+        let mut ctx = ctx_with_convert();
+        let func = ctx
+            .walk_block(ctx.module_block())
+            .into_iter()
+            .find(|&o| ctx.op(o).name == OpName::new("func", "func"))
+            .unwrap();
+        ctx.set_attr(
+            func,
+            "net_input_locs",
+            crate::vpux::ir::Attribute::StrArray(vec!["input_ids".into()]),
+        );
+        UseUserPrecisionPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let body = ctx.region(ctx.op(func).regions[0]).blocks[0];
+        let view = ctx
+            .block(body)
+            .ops
+            .iter()
+            .find(|&&o| ctx.op(o).name == OpName::new("IE", "PermuteCast"))
+            .copied()
+            .unwrap();
+        let cvt = ctx.defining_op(ctx.op(view).operands[0]).unwrap();
+        assert_eq!(
+            ctx.op(cvt).loc.as_deref(),
+            Some("input_ids.converted_to_f16")
+        );
     }
 
     #[test]
