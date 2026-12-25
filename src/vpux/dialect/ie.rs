@@ -1084,15 +1084,52 @@ pub fn const_bytes_at_type(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
                 } => (scales.clone(), zero_points.clone(), *quantized_dim as usize),
                 _ => return None,
             };
-            return Some(crate::vpux::passes::split_fake_quant::dequantize_values(
-                &vals, &shape, &scales, &zps, qdim, to,
+            return Some(expand_splat_window(
+                crate::vpux::passes::split_fake_quant::dequantize_values(
+                    &vals, &shape, &scales, &zps, qdim, to,
+                ),
+                &ty,
             ));
         }
     }
     match storage_elem_of(ctx, op) {
-        Some(from) if from != to => Some(materialize_elem_bytes(&bytes, from, to)),
-        _ => Some(bytes.to_vec()),
+        Some(from) if from != to => Some(expand_splat_window(
+            materialize_elem_bytes(&bytes, from, to),
+            &ty,
+        )),
+        _ => Some(expand_splat_window(bytes.to_vec(), &ty)),
     }
+}
+
+/// `Content::copyTo`'s `fillBuf` (const/utils/content.cpp:95-110): a
+/// one-element window IS the splat form — the read fills
+/// type.numElements() values with the single element cast to the
+/// final elem (`std::fill_n(dstPtr, dst.size() / VALUE_BYTE_SIZE,
+/// doCast(src.front()))` over the copyTo target, whose size is
+/// `getBinarySize` = `content.getType().getTotalAllocSize()`,
+/// VPUASM/ops/const_buffer.cpp:18-26). The fold products keep a splat
+/// SYMBOLIC — create_const_content stamps the one-element window with
+/// `lit_splat_count` riding the base metadata, and the
+/// affine_reshape fold drops the count — so the expansion keys on the
+/// window-vs-type arity, the reference's own splat test
+/// (`src.size() == 1`). Sub-byte elements pack through
+/// copySubByteContent's own fill (content.cpp:116-133) — untouched
+/// here (the recorded scoping).
+fn expand_splat_window(bytes: Vec<u8>, ty: &crate::vpux::ir::types::NdType) -> Vec<u8> {
+    let elem = ty.elem_type;
+    if elem.bit_width() < 8 {
+        return bytes;
+    }
+    let width = (elem.bit_width() / 8) as usize;
+    let count = ty.num_elements() as usize;
+    if count <= 1 || bytes.len() != width {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(count * width);
+    for _ in 0..count {
+        out.extend_from_slice(&bytes);
+    }
+    out
 }
 
 /// vpux::getValueLocation (utils/locations.cpp:28-52): the producing op's
@@ -1664,4 +1701,87 @@ pub fn find_single_op_from_largest_input(
         }
     }
     Some(target_def)
+}
+
+#[cfg(test)]
+mod const_bytes_at_type_tests {
+    use super::const_bytes_at_type;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{Attribute, IrContext, OpBuilder, OpName};
+
+    fn f16_4d(shape: Vec<i64>) -> NdType {
+        NdType::new(
+            Shape(shape),
+            DimsOrder::NCHW,
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    fn declare_with_bytes(
+        ctx: &mut IrContext,
+        ty: NdType,
+        bytes: Vec<u8>,
+    ) -> crate::vpux::ir::OpId {
+        let mb = ctx.module_block();
+        let body = {
+            let mut b = OpBuilder::new(ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            body
+        };
+        let c = {
+            let mut b = OpBuilder::new(ctx);
+            let c = b.create(OpName::new("const", "Declare"), vec![], vec![ty], body);
+            let _ = b.create(OpName::new("func", "return"), vec![], vec![], body);
+            c
+        };
+        let shared: std::sync::Arc<[u8]> = bytes.into();
+        ctx.set_attr(c, "content", Attribute::Bytes(shared.clone()));
+        ctx.set_attr(c, "content_bytes", Attribute::Bytes(shared));
+        c
+    }
+
+    /// LFM ROUND 30 (the pad-window class): the const read expands a
+    /// SYMBOLIC splat to the result type's extent — `Content::copyTo`
+    /// reads through `fillBuf` (const/utils/content.cpp:95-110), whose
+    /// `src.size() == 1` arm fills type.numElements() values with the
+    /// single element at the final elem; the copyTo target's size is
+    /// the content type's total alloc size (VPUASM/ops/const_buffer.cpp
+    /// :18-26). The pass-created pad consts carry the one-element
+    /// window under the FULL type ([1,1,1,1151] f16 — the
+    /// create_const_content form whose `lit_splat_count` the
+    /// affine_reshape fold drops), so the pool packs 2,302 B of the
+    /// splat value, not the 2-B base window.
+    #[test]
+    fn splat_window_expands_to_the_type_extent() {
+        let mut ctx = IrContext::default();
+        // the pad const: a 2-B f16 splat base under [1,1,1,1151]
+        let c = declare_with_bytes(&mut ctx, f16_4d(vec![1, 1, 1, 1151]), vec![0, 0]);
+        let out = const_bytes_at_type(&ctx, c).unwrap();
+        assert_eq!(out.len(), 2_302, "the splat fills the type extent");
+        assert!(out.iter().all(|&b| b == 0), "the splat value fills");
+
+        // the same splat over an f32 storage: the materialize cast
+        // runs on the single element, THEN the fill (the fold chain's
+        // f32-base form)
+        let c32 = declare_with_bytes(&mut ctx, f16_4d(vec![1, 1, 1, 1151]), vec![0; 4]);
+        ctx.set_attr(c32, "storage_elem", Attribute::Str("f32".into()));
+        let out32 = const_bytes_at_type(&ctx, c32).unwrap();
+        assert_eq!(out32.len(), 2_302, "the cast splat element fills");
+        assert!(out32.iter().all(|&b| b == 0));
+
+        // a one-element TYPE keeps its window verbatim (count 1)
+        let unit = declare_with_bytes(&mut ctx, f16_4d(vec![1, 1, 1, 1]), vec![0x10, 0x20]);
+        let out_unit = const_bytes_at_type(&ctx, unit).unwrap();
+        assert_eq!(out_unit, vec![0x10, 0x20]);
+
+        // a DENSE window passes through unchanged
+        let dense = declare_with_bytes(
+            &mut ctx,
+            f16_4d(vec![1, 1, 1, 4]),
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+        );
+        let out_dense = const_bytes_at_type(&ctx, dense).unwrap();
+        assert_eq!(out_dense, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
 }
