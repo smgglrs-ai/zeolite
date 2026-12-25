@@ -2822,8 +2822,9 @@ bash scripts/mem-gate.sh python3 scripts/lfm-r26-tail-base-locs.py \
 
 Gates round 26 (the final tree): `vpux_gate_check` 10/10 (the corpus
 sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**
-(1 passed, 875.00 s); the ds_shave_exit_gate re-run on the final tree;
-`cargo fmt --all --check` clean.
+(1 passed, 875.00 s); the ds_shave_exit_gate **IDENTICAL** (1 passed,
+866.92 s); `cargo fmt --all --check` clean; the LFM blob carries the
+r21 pin by construction (no Rust change this round).
 
 THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
 MARSHALLING-CLASS ROOTS — the BT20-37 band translation surface behind
