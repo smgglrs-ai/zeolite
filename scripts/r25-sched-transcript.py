@@ -34,7 +34,9 @@ Corpus-scope judgments (recorded):
     (no distributed buffers at FA).
 """
 
+import ast
 import bisect
+import re
 import sys
 
 # ExecutorKind (our ir pin: the byte-validated order)
@@ -1570,15 +1572,30 @@ def main():
         return
 
     sched.scheduling_loop()
+    # generateSchedule (:2556-2585): the returned schedule is SORTED by
+    # (cycleBegin, cycleEnd, opIdx) — the SCHEDULING order and the sorted
+    # order are DIFFERENT lists, and everything downstream (the linearize,
+    # PrefetchDataOps' pass-1 walk) consumes the sorted one. The r26 fix:
+    # the transcript used to walk the scheduling order, which diverged
+    # from our (faithful) Rust from pass-1 op '2' onward.
+    sched.scheduled_ops.sort(key=lambda e: (e[1], e[2], e[0]))
     order1 = [e[0] for e in sched.scheduled_ops]
-    print(f"# run-1 scheduled order: {len(order1)} ops", file=sys.stderr)
-    print(f"# run-1 head: {order1[:12]}", file=sys.stderr)
+    print(f"# run-1 sorted schedule: {len(order1)} ops", file=sys.stderr)
+    print(f"# run-1 sorted head: {order1[:12]}", file=sys.stderr)
 
     # linearizeScheduledComputeOps (:621-638): serial deps between
-    # consecutive same-kind compute ops in SCHEDULE order
+    # consecutive same-kind compute ops in the SORTED schedule. NOTE
+    # (r26): the C++ reads schedOp.queueType.execKind — the ENTRY's queue
+    # type, which for spill entries is DMA_NN (populateScheduledOps
+    # cpp:2322-2327) even though the op's own kind is compute. The spill
+    # entries are therefore SKIPPED by isComputeExecutorKind; using the
+    # op's dump kind (as this transcript once did) processed the spill
+    # entries too and fabricated serial deps the C++ does not add.
     prev = {}
     for e in sched.scheduled_ops:
         op = e[0]
+        if e[3] in (IMPLICIT_SPILL_WRITE_OP, IMPLICIT_SPILL_READ_OP):
+            continue  # the entry's queueType.execKind is DMA_NN
         kind = sched.execs[op].kind
         if kind not in COMPUTE_KINDS:
             continue
@@ -1595,16 +1612,50 @@ def main():
           file=sys.stderr)
     print(f"# prefetch head: {new_order[:12]}", file=sys.stderr)
 
+    # the ground-truth reorder check: our own walk's ZDEC13 banner (no
+    # loc mapping) — `--ours-trace <path>`
+    if "--ours-trace" in sys.argv:
+        ours = banner_check(sys.argv[sys.argv.index("--ours-trace") + 1])
+        if ours is not None:
+            match = ours == new_order
+            print(f"# BANNER REORDER VERDICT: {'MATCH' if match else 'DIVERGENT'}"
+                  f" (ours {len(ours)} ops, transcript {len(new_order)})",
+                  file=sys.stderr)
+            if not match:
+                for i, (a, b) in enumerate(zip(ours, new_order)):
+                    if a != b:
+                        print(f"#   first divergence at {i}: ours {a} trn {b}",
+                              file=sys.stderr)
+                        break
+
     # verify against the DUMPED run-2 (our Rust's own PrefetchDataOps):
-    # run-2's execs are the SAME ops in the new IR order — match by loc
-    loc2idx1 = {e.loc: i for i, e in enumerate(run1["execs"])}
-    dumped_order = [loc2idx1.get(e.loc) for e in run2["execs"]]
+    # run-2's execs are the SAME ops in the new IR order. The loc mapping
+    # is OCCURRENCE-INDEXED: 1,046 loc classes carry duplicates on LFM
+    # (4,334 extra execs — the .conv_in/.concat_out chains), so a plain
+    # loc->idx map is lossy and once misreported DIVERGENT on an
+    # otherwise-identical pair (the r26 finding). The reorder preserves
+    # the within-class order, so the i-th run-1 exec of a loc maps to
+    # the i-th run-2 exec of the same loc.
+    from collections import defaultdict
+    run1_by_loc = defaultdict(list)
+    for i, e in enumerate(run1["execs"]):
+        run1_by_loc[e.loc].append(i)
+    run2_occ = defaultdict(int)
+    dumped_order = []
+    for e in run2["execs"]:
+        occ = run2_occ[e.loc]
+        run2_occ[e.loc] = occ + 1
+        idxs = run1_by_loc.get(e.loc, [])
+        dumped_order.append(idxs[occ] if occ < len(idxs) else None)
     if None in dumped_order:
         print("# WARNING: run-2 carries locs absent from run-1 (spill products?)",
               file=sys.stderr)
     else:
         match = new_order == dumped_order
-        print(f"# PREFETCH-REORDER VERDICT: "
+        dup_classes = sum(1 for idxs in run1_by_loc.values() if len(idxs) > 1)
+        approx = " APPROXIMATE (loc collisions: " \
+                 f"{dup_classes} classes)" if dup_classes else ""
+        print(f"# PREFETCH-REORDER VERDICT{approx}: "
               f"{'MATCH' if match else 'DIVERGENT'} "
               f"(transcript {new_order[:12]} vs dumped {dumped_order[:12]})",
               file=sys.stderr)
@@ -1619,10 +1670,30 @@ def main():
     trace("Feasible Memory Scheduler init()")
     sched2 = Scheduler(run2, dma_count=1, dump_bufs=run2["bufs"])
     sched2.scheduling_loop()
+    # generateSchedule's sort (:2563-2582) — run 2 returns the same form
+    sched2.scheduled_ops.sort(key=lambda e: (e[1], e[2], e[0]))
     order2 = [e[0] for e in sched2.scheduled_ops]
-    print(f"# run-2 scheduled order: {len(order2)} ops", file=sys.stderr)
-    print(f"# run-2 head: {order2[:12]}", file=sys.stderr)
+    print(f"# run-2 sorted schedule: {len(order2)} ops", file=sys.stderr)
+    print(f"# run-2 sorted head: {order2[:12]}", file=sys.stderr)
     print(f"# THE TRANSCRIPT'S FINAL EXEC ORDER: {order2}", file=sys.stderr)
+
+
+def banner_check(trace_path):
+    """The ZDEC13 'prefetch new order' banner in our own trace is the
+    ground-truth reorder (no loc mapping) — compare against it when the
+    walk's trace is available: `--ours-trace <path>`."""
+    ours = None
+    with open(trace_path) as f:
+        for line in f:
+            if line.startswith("=== ZDEC13: prefetch new order"):
+                m = re.match(r"=== ZDEC13: prefetch new order \(run-1 indices\): (\[.*\]) ===",
+                             line.strip())
+                ours = ast.literal_eval(m.group(1))
+                break
+    if ours is None:
+        print(f"# BANNER CHECK: no new-order banner in {trace_path}", file=sys.stderr)
+        return
+    return ours
 
 
 if __name__ == "__main__":
