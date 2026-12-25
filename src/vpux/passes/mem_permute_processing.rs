@@ -1018,8 +1018,10 @@ impl RewritePattern for ConvertMemPermuteWithPermuteCast {
             return Ok(false);
         };
         // :226-238 — build PC -> MP -> PC
+        let orig_loc = rw.ctx.op(op).loc.clone();
         let in_pc = {
             let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![input], vec![new_in.clone()]);
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1047,6 +1049,7 @@ impl RewritePattern for ConvertMemPermuteWithPermuteCast {
                 vec![rw.ctx.op(new_mp).results[0]],
                 vec![out_ty.clone()],
             );
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1091,23 +1094,18 @@ impl RewritePattern for ConvertMemPermuteToMaxPool {
         if !is_legal_convert_to_pool(&in_ty, &out_ty, &mem_perm) {
             return Ok(false);
         }
-        // FIDELITY NOTE (a known, deliberate divergence): the C++ stamps
-        // origOp.getLoc() on every product (the in/out PermuteCasts
-        // :97-98/:141-142, the ShapeCast :146-147) and the MaxPool
-        // composes appendLoc(input.getLoc(), "to_maxpool")
-        // (pooling_utils.cpp:53-63). This translation creates the products
-        // loc-less, so the MaxPool's base composes over "" (the bare
-        // ".to_maxpool" locs). Stamping the locs 1:1 moves the GQA corpus
-        // blob (the shave.params/task.shave.invocation sections) — that
-        // graph's .memperm_NCWH SwKernel chain reads the loc downstream —
-        // so the stamps land together with that reader's root, not alone
-        // (docs/vpux-lfm-golden.md (ae) item 4).
+        // :69-71 — origOp.getLoc() stamps every product (the in/out
+        // PermuteCasts :97-98/:141-142, the ShapeCast :146-147); the
+        // MaxPool composes appendLoc(input.getLoc(), "to_maxpool")
+        // (pooling_utils.cpp:59) over the stamped inPermuteCast.
+        let orig_loc = rw.ctx.op(op).loc.clone();
         // :83-90 — the target input shape in NCHW order of dims
         let in_mem: Vec<i64> = in_ty.mem_shape().to_vec();
         // :94-98 — the inPermuteCast to NHWC with the identity mem_perm
         let in_pc = {
             let ty = infer_new_type_with_mem_perm(&in_ty, &DimsOrder::NCHW, &DimsOrder::NHWC);
             let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![input], vec![ty]);
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1152,6 +1150,7 @@ impl RewritePattern for ConvertMemPermuteToMaxPool {
                 vec![rw.ctx.op(latest_pooling).results[0]],
                 vec![ty],
             );
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1176,6 +1175,7 @@ impl RewritePattern for ConvertMemPermuteToMaxPool {
                 vec![out_pc],
                 vec![out_ty.clone()],
             );
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx
                 .set_attr(o, "shape", Attribute::IntArray(out_ty.shape.raw().to_vec()));
             rw.ctx.op(o).results[0]

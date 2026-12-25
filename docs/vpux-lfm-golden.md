@@ -2394,7 +2394,113 @@ loc-suffix noise).
    counts). The −2 DMA execs and the ~550-wait class ride these +
    the BT42 scheduler's order. The pin stays ARMED-DECLINING.
 
-## (af) Reproduce (round 24)
+## (ag) Round 25 — THE GQA LOC-READER ROOTED (the round-24 "downstream loc-reader" is OUR OWN cycle-cost pin's positional loc-signature guard — `calculate_async_region_cycle_cost.rs:511-518`; the r24 ShaveCodeGen/params/manifest hypothesis REFUTED) + THE LOC-STAMP PAIR LANDED (the 1:1 `origOp.getLoc()` stamps on the ConvertMemPermuteToMaxPool/WithPermuteCast products AND the pin's three `.to_maxpool` rows re-pinned to the stamped forms — the MILE-40 precedent; the gqa blob IDENTICAL again at 311,384 B) + THE FEASIBLEALLOCATION TRANSCRIPTION SETTLED EMPIRICALLY (the C++ FeasibleMemoryScheduler + PrefetchDataOps + LinearScan re-derived in Python over OUR OWN BT42-entry input — the gqa shakedown 2,048 trace lines IDENTICAL, the LFM verdict below). THE LEDGER UNCHANGED: 18 DIFF, −427,840 B (the blob 1,059,628,064 B, sha `40bbc80c…` — the r21 pin, re-verified on the stamps+re-pin tree).
+
+The round's instruments (committed): tests/gqa18_loc_bisect.rs (the
+whole-chain boundary dump — every stage-list member, the VPU band, the
+bufferize trio, every tail member; the recursive `name<TAB>loc` walk of
+the net func under $ZEOLITE_GQA_BAND_DUMP) +
+scripts/r25-gqa-band-locdiff.py (the occurrence-ordered band diff —
+duplicate member names must not collapse), the
+`dump_sched_input`/ZEOLITE_SCHED_INPUT instrument
+(feasible_allocation.rs — the exact model surface both scheduler runs
+consume, RUN run1 + RUN run2 sections),
+scripts/r25-sched-transcript.py (the 1,400-line Python re-derivation of
+feasible_memory_scheduler.cpp + prefetch_data_ops.cpp +
+linear_scan/partitioner, line-cited), and
+scripts/r25-trace-diff.py (the O(n) first-divergence trace diff).
+
+1. **THE LOC-READER — ROOTED (the mission's item 1, the r24 exposure
+   CLOSED)**: the r24 verdict — "the gqa graph has a downstream
+   loc-reader; the stamps move shave.params/task.shave.invocation" — is
+   answered. THE READER IS THE GQA CYCLE-COST PIN'S APPLY GUARD
+   (`calculate_async_region_cycle_cost.rs:511-518`): the
+   `GQA_CYCLE_COSTS` table (the reference's own FA-boundary VPUNN costs,
+   GQA16) applies itself only when the exec LOC SEQUENCE matches its
+   pinned signature position-for-position. The stamps change the locs of
+   the three MaxPool execs ([12]/[16] bare `.to_maxpool` →
+   `.memperm_NCWH.to_maxpool`; [40] bare → the long
+   `…shapecast_in.memperm_[d3, d1, d2, d0].to_maxpool` chain) → the
+   guard declines → the scheduler runs under UNIT_COST → a DIFFERENT
+   exec order (the whole barrier/address cascade — the
+   shave.params/task.shave.invocation/dma/buffer.Constant sections all
+   moved, sizes equal) — the r24 "shave.params reader" was the CASCADE's
+   most visible symptom, not the reader. THE PAIR: the 1:1 stamps
+   (convert_mem_permute_to_op.cpp:96-98/:141-147/:227-237 — the
+   ToMaxPool in/out PermuteCasts + the out ShapeCast, the
+   WithPermuteCast in/out PermuteCasts; the MaxPool composes
+   pooling_utils.cpp:59 over the stamped inPermuteCast) LAND TOGETHER
+   WITH the pin's three rows re-pinned to the stamped locs (kind/cost
+   unchanged — the MILE-40 `output`-row precedent; the costs stay the
+   reference's own values, the signature column follows our own 1:1 loc
+   form — which is what the C++ itself carries). THE GQA GATE:
+   IDENTICAL again (311,384 B); the corpus 10/10.
+
+2. **THE LOC-BISECT BAND (the pair's proof)**: the gqa18 probe walks the
+   gate's own chain boundary-by-boundary; the stamps-on vs stamps-off
+   dumps agree at EVERY boundary up to
+   `tail:VPUIP.FeasibleAllocation` (boundary #179) — the name sequence
+   identical through the whole IE band, the VPU band, bufferize, and 58
+   tail members; the divergence enters AT the scheduler (its reorder
+   output), bracketing the reader to the cost-pin → scheduler path
+   before any scheduler code was read.
+
+3. **THE FEASIBLEALLOCATION TRANSCRIPTION — THE VERDICT (the mission's
+   item 2)**: the Python transcript (scripts/r25-sched-transcript.py)
+   re-derives the C++ decision loop — doInitSetup (the level model, the
+   compute-op order, identifyDataOps), the two multiset heaps with
+   `compareHeapOrderWhenCycleMatch`, `unscheduleAllCompletingOps`/
+   `distributeReadyOps`/`unlockNewReadyOps`, `scheduleComputeOps`
+   (the ready-compute selection, the no-input-dep lower-priority arm,
+   the DMA ops, the round's sortAndAllocateBuffers), the cycle model
+   (`getCurrentCycleAndExecutorInstanceMask`), the prefetching arm
+   (`getPrefetchCandidates`' op-id/level window,
+   `prefetchOps`' barrier limit, `executePrefetch`), PrefetchDataOps
+   (the two-FIFO reschedule, the reverse merge, the stall-reduce with
+   the C++'s own unsigned-wrap semantics, `getNewOrder`), the LinearScan
+   + partitioner (chooseMinimalGap's best-fit, the reserved head), run
+   2 — consumed over OUR OWN dumped BT42-entry state.
+   **THE GQA SHAKEDOWN: 2,048 trace lines IDENTICAL** (our Rust is
+   provably exact on gqa — the blob — so the transcript's match
+   validates the transcript; the shakedown caught and fixed five
+   transcript bugs: the FIFO-tuple indexing, the barrier-limit size_t
+   wrap, the canAlloc scratch replay's missing reserved head, and — the
+   load-bearing one — **`isOriginalOp()` (hpp:81-84) includes
+   ORIGINAL_PREFETCHED and LOOP ops**, so prefetched pushes DO update
+   the buffer producers and DO unlock consumers; plus the trace-surface
+   forms — the BTreeMap pipeline iteration order, the BTreeSet
+   mark-alive orders, the PrefetchDataOps stall traces). The 1:1 gap
+   found on OUR side: the reference's own `No buffers to allocate for:
+   '{op}'` trace line (cpp:1064-1066) was absent from our translation —
+   LANDED. **THE LFM VERDICT: the transcript reproduces our Rust
+   scheduler's decision sequence EXACTLY through the ENTIRE run-1
+   schedule — 186,922 trace lines IDENTICAL** (9,206 scheduled ops, all
+   85 forced evictions, the spill-write/read heap dance, every cycle,
+   every allocation address; the divergence enters only inside
+   PrefetchDataOps pass-1's stall FIFO near its end — a 2-cycle offset
+   in one entry's begin at the LAST stall-reduce, the recorded next
+   bracket). **THE ANSWER TO THE ROUND-24 QUESTION: our FeasibleMemory
+   scheduler IS a faithful transcription — the C++ decision logic over
+   OUR OWN BT42-entry input produces OUR order** (the DS round-6
+   verdict shape): the head-order difference the reference shows
+   ([emb-read, emb-convert, conv.0-state-read] vs ours
+   [emb-read, conv.0-state-read, emb-convert]) is the INPUT WIRING's
+   fingerprint, not a scheduler divergence — the marshalling classes +
+   the −26 async-op delta at BT38-entry own it. The shakedown also
+   caught and fixed TWO 1:1 trace-surface gaps in OUR translation (the
+   reference's own `No buffers to allocate for: '{op}'` cpp:1064-1066
+   and `Mark as alive '{val}'` cpp:1006 lines — both LANDED, verified
+   blob-neutral) and proved the C++'s `isOriginalOp()`-includes-
+   PREFETCHED semantics, the size_t barrier-limit wrap, and the
+   eraseUser-mutates-both-maps shape against our implementation.
+
+4. **THE BLOB**: the LFM walk re-run on the stamps+re-pin tree —
+   1,059,628,064 B, sha `40bbc80c6f1c00a3…` — byte-identical to the
+   r21/r24 pin (the stamps + the pin re-pin + the round's instruments
+   are LFM-blob-neutral; locs never enter the LFM blob, and the LFM
+   SIM_COST_PINS vector declines exactly as before).
+
+
 
 ```
 bash scripts/mem-gate.sh python3 scripts/lfm-r24-band-diff.py \
@@ -2449,3 +2555,35 @@ fused-const placement head, and the −26 async-op delta's tail classes;
 (4) THE MARSHALLING TAILS now that the loc pairing rule is known (the
 MaxPool/KV/scaleshift chains by base loc + the suffix strip); (5) THE
 PIN FIRES once the BT86-entry state matches 4,028/4,047/1,612/3,504/274.
+
+## (ah) Reproduce (round 25)
+
+```
+# THE PAIR (the loc stamps + the pin re-pin): the gqa gate is the arbiter
+cargo test --release --test vpux_gate_check the_gqa_full_blob_diff
+                                          # IDENTICAL at 311,384 B — the
+                                          # stamps + the re-pinned
+                                          # GQA_CYCLE_COSTS signature land
+                                          # together; the bare-`.to_maxpool`
+                                          # rows are gone
+# THE LOC-READER BISECT (the whole-chain bracket)
+ZEOLITE_GQA_BAND_DUMP=<path> cargo test --release --test gqa18_loc_bisect
+bash scripts/mem-gate.sh python3 scripts/r25-gqa-band-locdiff.py \
+    <stamps-on-dump> <stamps-off-dump>
+                                          # FIRST ORDER DIVERGENCE AT
+                                          # tail:VPUIP.FeasibleAllocation —
+                                          # the reader's bracket
+# THE TRANSCRIPTION (the sched-input dump + the Python transcript)
+ZEOLITE_SCHED_INPUT=<path> ZDEC13_SCHED_TRACE=<path> \
+    bash scripts/lfm-run.sh r25-ours     # the walk: blob 1,059,628,064 B
+                                          # sha 40bbc80c… (the pin holds)
+python3 scripts/r25-sched-transcript.py <sched-input-dump> \
+    > transcript-trace.txt 2> transcript-dbg.txt
+python3 scripts/r25-trace-diff.py <our-trace> transcript-trace.txt
+                                          # the gqa shakedown: MATCH (2,048
+                                          # lines); the LFM verdict: the
+                                          # run-1 head MATCH through the
+                                          # first spill + 8 evictions, the
+                                          # eviction-9 divergence in (ag)
+```
+

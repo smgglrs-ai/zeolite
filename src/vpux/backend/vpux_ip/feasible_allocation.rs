@@ -472,6 +472,85 @@ fn deps_graph_from(deps: &AsyncDepsInfo) -> DepsGraph {
     }
 }
 
+/// LFM r25 (the FeasibleAllocation transcription, the mission's item 2):
+/// the env-gated scheduler-INPUT dump — the exact model surface the C++
+/// FeasibleMemoryScheduler consumes, in a parseable line form (the r23
+/// ZEOLITE_DEBUG_ADEPS transcript method extended to the scheduler).
+/// Two sections per walk: run-1 (the FA-entry state) and run-2 (the
+/// post-prefetch-reorder state). Off = zero behavior.
+fn dump_sched_input(
+    tag: &str,
+    ctx: &IrContext,
+    func_block: crate::vpux::ir::BlockId,
+    graph: &DepsGraph,
+    model: &IrSchedulerModel,
+) {
+    use std::io::Write as _;
+    let Ok(path) = std::env::var("ZEOLITE_SCHED_INPUT") else {
+        return;
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .expect("open the ZEOLITE_SCHED_INPUT file");
+    let n = model.exec_ops.len();
+    let _ = writeln!(
+        f,
+        "RUN {tag} n={n} dma_count=1 cmx={} reserved_head={} align={}",
+        CMX_AVAILABLE, CMX_RESERVED_HEAD, DEFAULT_CMX_ALIGNMENT
+    );
+    for i in 0..n {
+        let q = &model.queue_types[i];
+        let loc = ctx.op(model.exec_ops[i]).loc.clone().unwrap_or_default();
+        let _ = writeln!(
+            f,
+            "EXEC {i} kind={:?} q={:?}:{} cost={} indma={} out={} deps={:?} cons={:?} loc={}",
+            model.kinds[i],
+            q.exec_kind,
+            q.id,
+            model.costs[i],
+            model.input_dmas[i] as u8,
+            model.output_ops[i] as u8,
+            graph.deps[i],
+            graph.consumers[i],
+            loc,
+        );
+        let _ = writeln!(
+            f,
+            "BUFS {i} used={:?} in={:?} out={:?}",
+            model.used[i], model.in_bufs[i], model.out_bufs[i]
+        );
+    }
+    // the scan-registered buffers: size, alignment, the eviction
+    // priority's concat-view bit, the sort tie-break position
+    for (pos, &op) in ctx.block(func_block).ops.iter().enumerate() {
+        if !is_alloc_op(ctx, op) {
+            continue;
+        }
+        let ty = ctx.value_type(ctx.op(op).results[0]);
+        if ty.mem_kind != MemoryKind::CMX_NN {
+            continue;
+        }
+        let val = ctx.op(op).results[0];
+        let concat_user = ctx
+            .users(val)
+            .iter()
+            .any(|&u| ctx.op(u).name.dialect == "VPUIP" && ctx.op(u).name.op == "ConcatView");
+        let fixed = model
+            .buffer_fixed_address(val)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "none".into());
+        let label = model.buffer_label(val);
+        let _ = writeln!(
+            f,
+            "BUF {val:?} pos={pos} size={} align={} concat_user={concat_user} fixed={fixed} label={label}",
+            alloc_scan_size(ctx, op),
+            alloc_alignment(ctx, op),
+        );
+    }
+}
+
 /// linearizeScheduledComputeOps (:621-638) — serial deps between
 /// consecutive same-executor-kind compute ops in schedule order.
 fn linearize_scheduled_compute_ops(deps: &mut AsyncDepsInfo, scheduled: &[ScheduledOp]) {
@@ -1011,6 +1090,7 @@ impl Pass for FeasibleAllocationPass {
 
         let model = IrSchedulerModel::build(module, func_block, &deps_info, &live_range_info);
         let graph = deps_graph_from(&deps_info);
+        dump_sched_input("run1", module, func_block, &graph, &model);
         let out_degree = (0..deps_info.get_exec_op_count())
             .map(|i| deps_info.get_consumer_ops(i).len())
             .collect::<Vec<_>>();
@@ -1051,6 +1131,7 @@ impl Pass for FeasibleAllocationPass {
         let live2 = MemLiveRangeInfo::new(module, func_block, &aliases2, Some(MemoryKind::CMX_NN));
         let model2 = IrSchedulerModel::build(module, func_block, &deps_info, &live2);
         let graph2 = deps_graph_from(&deps_info);
+        dump_sched_input("run2", module, func_block, &graph2, &model2);
         let out_degree2 = (0..deps_info.get_exec_op_count())
             .map(|i| deps_info.get_consumer_ops(i).len())
             .collect::<Vec<_>>();

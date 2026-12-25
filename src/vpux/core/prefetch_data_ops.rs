@@ -437,6 +437,9 @@ impl<'d> PrefetchDataOps<'d> {
         let earliest_schedule_cycle = self.get_next_free_pipeline_cycle(ExecutorKind::DMA_NN, true);
         let cycle_cost = self.get_operation_cycle_cost(op_idx);
         let mut cycle_end = earliest_schedule_cycle + cycle_cost;
+        crate::vpux::core::sched_trace::strace(&format!(
+            "pdma: schedulePrefetchDMA op '{op_idx}' earliest {earliest_schedule_cycle} optimal {optimal_cycle_end} cost {cycle_cost} end {cycle_end}"
+        ));
 
         if cycle_end < optimal_cycle_end {
             // stall created on the prefetch FIFO
@@ -467,6 +470,9 @@ impl<'d> PrefetchDataOps<'d> {
         if optimal_cycle_end != usize::MIN && optimal_cycle_end >= cycle_cost {
             earliest_schedule_cycle = earliest_schedule_cycle.max(optimal_cycle_end - cycle_cost);
         }
+        crate::vpux::core::sched_trace::strace(&format!(
+            "pdma: scheduleDMA op '{op_idx}' earliest {earliest_schedule_cycle} optimal {optimal_cycle_end} cost {cycle_cost}"
+        ));
         self.schedule_op(
             op_idx,
             earliest_schedule_cycle,
@@ -532,6 +538,9 @@ impl<'d> PrefetchDataOps<'d> {
                 data_op_target_cycle_end = data_op_target_cycle_end.max(info.cycle_end());
             }
         }
+        crate::vpux::core::sched_trace::strace(&format!(
+            "pdma: scheduleDepsForCompute op '{op_idx}' target {data_op_target_cycle_end}"
+        ));
 
         for dep_idx in self.deps_info.get_op_deps(op_idx) {
             if self.is_scheduled(dep_idx) {

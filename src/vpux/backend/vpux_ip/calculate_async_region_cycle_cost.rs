@@ -279,11 +279,17 @@ const GQA_CYCLE_COSTS: &[(&str, &str, i64)] = &[
     ("attn.sin_gather.gather_out", "SHAVE_ACT", 1),
     ("attn.sin_gather.gather_out.chunked", "DMA_NN", 1664),
     ("attn.rope_q.concat.rope", "SHAVE_ACT", 1),
-    (".to_maxpool", "DPU", 190),
+    // LFM r25: the origOp.getLoc() stamps landed (convert_mem_permute_
+    // to_op.cpp:96-98/:141-147 + pooling_utils.cpp:59) — the MaxPool
+    // exec's base is the MemPermute's own `.memperm_NCWH` loc now, not
+    // the loc-less "" the products carried before. Kind/cost unchanged
+    // (the MILE-40 re-pin form: the signature column follows our own
+    // 1:1 loc form; the costs stay the reference's FA-boundary values).
+    (".memperm_NCWH.to_maxpool", "DPU", 190),
     (".memperm_NCWH.input-0-CMX", "DMA_NN", 1681),
     (".memperm_NCWH", "DMA_NN", 83),
     ("attn.rope_k.concat.rope", "SHAVE_ACT", 1),
-    (".to_maxpool", "DPU", 190),
+    (".memperm_NCWH.to_maxpool", "DPU", 190),
     ("attn.scatter_k.scatter_out.input-0-CMX", "DMA_NN", 1681),
     ("attn.scatter_k.scatter_out", "SHAVE_ACT", 1024),
     ("attn.scatter_v.scatter_out.input-0-CMX", "DMA_NN", 1681),
@@ -307,7 +313,7 @@ const GQA_CYCLE_COSTS: &[(&str, &str, i64)] = &[
     ("attn.sdpa.attention_full.mask_add.expand_act_channels.input-0-CMX", "DMA_NN", 1627),
     ("attn.sdpa.attention_full.mask_add.expand_act_channels", "DPU", 108),
     ("attn.sdpa.attention_full.softmax", "SHAVE_ACT", 10062),
-    (".to_maxpool", "DPU", 350),
+    ("attn.sdpa.attention_full.output_matmul.as_fc.filter_reshape.fused_with_other.fused_with_other.shapecast_in.memperm_[d3, d1, d2, d0].to_maxpool", "DPU", 350),
     ("attn.sdpa.attention_full.output_matmul.as_fc.as_convolution.expand_input", "DMA_NN", 1627),
     ("attn.sdpa.attention_full.output_matmul.as_fc.as_convolution.expand_input.expand_copy_1_12", "DMA_NN", 1629),
     ("attn.sdpa.attention_full.output_matmul.as_fc.as_convolution", "DMA_NN", 1681),

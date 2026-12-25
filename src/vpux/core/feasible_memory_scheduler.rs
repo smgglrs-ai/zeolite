@@ -901,6 +901,9 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             let earliest_consumer_idx = self.get_earliest_consumer_idx(execute_op_idx);
             let size = self.scan.handler().get_size(buffer);
             let output_idx = self.get_op_buffer_output_idx(execute_op_idx, buffer);
+            eprintln!(
+                "DBG eviction cand: p={priority} e={earliest_consumer_idx} s={size} w={execute_op_idx} o={output_idx} buf={buffer:?}"
+            );
             self.eviction_candidates_cache.insert(EvictionCandidate {
                 priority,
                 earliest_consumer_idx,
@@ -1666,6 +1669,8 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 // operation scheduled in this prefetch iteration also
                 // depends on it
                 self.scan.handler_mut().mark_as_alive(val);
+                // cpp:1006 — the reference's own trace line
+                strace(&format!("Mark as alive '{}'", self.model.buffer_label(val)));
                 self.schedule_spilled_op_buffer(op_idx, val);
             }
             spilled_buffers_vec.len()
@@ -1694,6 +1699,11 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
         // nceClusterCount = 1 on the corpus (NPU_MAX_TILES=1, the
         // resolved config the trace pins)
         let barrier_limit = BARRIER_PER_CLUSTER - scheduled_ops.len();
+        strace(&format!(
+            "pdma: prefetch entry: alive_count {alive_operation_count} barrier_limit {barrier_limit} scheduled {} alive_ops {:?}",
+            scheduled_ops.len(),
+            alive_operations.iter().collect::<Vec<_>>(),
+        ));
         if barrier_limit <= alive_operation_count {
             return;
         }
@@ -1721,6 +1731,9 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
             for op_idx in candidates {
                 let (schedule_cycle, mut operation_buffers) = self.get_prefetch_info(op_idx);
                 if operation_buffers.is_empty() {
+                    // cpp:1064-1066 — the reference's own trace line (the
+                    // already-scheduled/empty-buffers continue)
+                    strace(&format!("No buffers to allocate for: '{op_idx}'"));
                     continue;
                 }
 
@@ -1734,7 +1747,16 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 }
 
                 operation_buffers.extend(buffers_to_allocate.iter().copied());
-                if !self.can_alloc_buffers(&operation_buffers) {
+                let can = self.can_alloc_buffers(&operation_buffers);
+                strace(&format!(
+                    "pdma: prefetch cand {op_idx}: can_alloc {can} bufs {} total {}",
+                    operation_buffers.len(),
+                    operation_buffers
+                        .iter()
+                        .map(|&b| self.scan.handler().get_size(b))
+                        .sum::<u64>()
+                ));
+                if !can {
                     return;
                 }
 
