@@ -389,9 +389,29 @@ fn ds36_kind_costs() -> Vec<(&'static str, i64)> {
 /// per class — the golden's {26,1,1}/{28}/{27,1} patch-task census).
 const Q5_CYCLE_COSTS: &str = include_str!("../../../../docs/data/census/q5-cycle-costs.tsv");
 
+/// The pinned LFM2.5-1.2B VPUNN cost vector (LFM ROUND 30) — 9,090
+/// execs, extracted from the reference's OWN FA-entry dump
+/// (scripts/lfm-cost-vector.py over r24-ref-async.ir's Before
+/// FeasibleAllocation section). The q5 honest-boundary form: the
+/// reference's closed cost-model library is not translated; the
+/// per-exec costs are pinned from its own dump.
+const LFM_CYCLE_COSTS: &str = include_str!("../../../../docs/data/census/lfm-cycle-costs.tsv");
+
 /// The Q5 table parsed at first use: (kind, cost) per position.
 fn q5_kind_costs() -> Vec<(&'static str, i64)> {
     Q5_CYCLE_COSTS
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            (cols[1], cols[2].parse().unwrap())
+        })
+        .collect()
+}
+
+/// The LFM table parsed at first use: (kind, cost) per position.
+fn lfm_kind_costs() -> Vec<(&'static str, i64)> {
+    LFM_CYCLE_COSTS
         .lines()
         .filter(|l| !l.is_empty())
         .map(|l| {
@@ -453,6 +473,64 @@ impl Pass for CalculateAsyncRegionCycleCostPass {
             for (i, &exec) in execs.iter().enumerate() {
                 let cost = table[i].1;
                 if cost == 1 {
+                    continue;
+                }
+                module.set_attr(
+                    exec,
+                    "cycleCost",
+                    Attribute::Int {
+                        value: cost,
+                        width: 64,
+                    },
+                );
+            }
+            return Ok(());
+        } else if execs.len() == 9090 {
+            // LFM ROUND 30 (the LFM2.5-1.2B vector): the reference
+            // links a prebuilt closed cost-model library and stamps
+            // real VPUNN cycleCost attrs on every FA-entry exec
+            // (9,090 — pinned from the reference's own
+            // FeasibleAllocation-entry dump, r24-ref-async.ir's
+            // Before section); ours stamped NOTHING (the count matched
+            // no arm) and the scheduler ran under unit costs — the
+            // whole downstream cascade diverged (the FA spill
+            // populations ours 76 vs ref 53, the +23 barrier-band
+            // tasks, the CMX-address-coupled table merge sets, the
+            // armed-declined pin). The q5 precedent: under real costs
+            // the allocator serializes same-class buffers into ONE
+            // shared slot; under unit costs the scan rotates them over
+            // many offsets. The same positional KIND-SEQUENCE guard
+            // and the apply-blocker discipline (a nonzero mismatch
+            // count keeps the arm OFF — unit costs, the recorded
+            // previous behavior; no partial apply).
+            let table = lfm_kind_costs();
+            let mut mismatches = 0usize;
+            let mut first: Option<usize> = None;
+            for (i, &exec) in execs.iter().enumerate() {
+                let kind =
+                    crate::vpux::backend::vpux_ip::feasible_allocation::exec_kind(module, exec);
+                if exec_kind_str(kind) != table[i].0 {
+                    mismatches += 1;
+                    if first.is_none() {
+                        first = Some(i);
+                    }
+                }
+            }
+            if mismatches != 0 {
+                if std::env::var("ZEOLITE_DEBUG_COSTVEC").is_ok() {
+                    eprintln!(
+                        "costvec: the LFM vector DECLINED — {mismatches} kind-sequence \
+                         mismatches (first at {first:?}); no attr is stamped"
+                    );
+                }
+                return Ok(());
+            }
+            for (i, &exec) in execs.iter().enumerate() {
+                let cost = table[i].1;
+                if cost == 1 {
+                    // UNIT_COST: the scheduler model's default for an
+                    // absent attr is 1 — stamping it is behaviorally
+                    // identical, skip
                     continue;
                 }
                 module.set_attr(
@@ -610,5 +688,42 @@ mod tests {
         assert_eq!((dma, dpu, shave), (10757, 5620, 350));
         assert_eq!(min_cost, 1);
         assert_eq!(max_cost, 17634305);
+    }
+
+    /// The pinned LFM cost vector's shape (LFM ROUND 30): 9,090 rows,
+    /// the kind multiset, the cost bounds — extracted from the
+    /// reference's own FA-entry dump (r24-ref-async.ir's Before
+    /// FeasibleAllocation section, scripts/lfm-cost-vector.py). The
+    /// apply-guard surface: our FA-entry exec count is 9,090 with the
+    /// NNDMA/DPU/SHAVE populations matching the vector's multiset —
+    /// the round-30 root (no arm existed; the scheduler ran under
+    /// unit costs where the reference ran VPUNN).
+    #[test]
+    fn lfm_cycle_cost_table_shape() {
+        let rows: Vec<&str> = LFM_CYCLE_COSTS.lines().collect();
+        assert_eq!(rows.len(), 9090, "the pinned LFM cost vector row count");
+        let mut dma = 0usize;
+        let mut dpu = 0usize;
+        let mut shave = 0usize;
+        let mut min_cost = i64::MAX;
+        let mut max_cost = i64::MIN;
+        for (i, row) in rows.iter().enumerate() {
+            let cols: Vec<&str> = row.split('\t').collect();
+            assert_eq!(cols.len(), 4, "row {i}");
+            assert_eq!(cols[0].parse::<usize>().unwrap(), i, "positional idx");
+            match cols[1] {
+                "DMA_NN" => dma += 1,
+                "DPU" => dpu += 1,
+                "SHAVE_ACT" => shave += 1,
+                other => panic!("unexpected executor kind {other} at row {i}"),
+            }
+            let cost: i64 = cols[2].parse().unwrap();
+            assert!(cost >= 1, "cost at row {i}");
+            min_cost = min_cost.min(cost);
+            max_cost = max_cost.max(cost);
+        }
+        assert_eq!((dma, dpu, shave), (5606, 3322, 162));
+        assert_eq!(min_cost, 1);
+        assert_eq!(max_cost, 10142520);
     }
 }

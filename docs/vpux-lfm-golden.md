@@ -3396,3 +3396,157 @@ Add-const over-fusion + the +1 64-B + the write-only 3,072-B blobs);
 MARSHALLING TAILS' VIEW CLASSES (the ~245 ref-only PermuteCasts/
 GenericReshapes — the IE-band root, unchanged).
 
+
+## (aq) Round 30 — THE COST-VECTOR ROOT (the round's deepest find: OUR LFM SCHEDULER RAN UNDER UNIT COSTS WHERE THE REFERENCE RAN VPUNN) + THE PAD-WINDOW SPLAT EXPANSION LANDED + THE TABLE-CLASS BAND DECOMPOSED TO ITS MERGE SETS (the address-coupling census): the r29 story — "the +23 DMA tasks ARE the extra table slots' readers" — is CORRECTED by the round's censuses (the reader counts are EQUAL: 64 FFN window DMAs + 20 conv-chain table DMAs on BOTH sides), and the true +23 is the FEASIBLEALLOCATION SPILL POPULATION DELTA (ours spills 76 buffers, the reference 53 — the [1,2048,3,1] to_maxpool pairs, the Add_1/SOFTMAX/rotary chains), which in turn traces to the missing cost vector. THE LEDGER: 17 DIFF sections, **+676,368 B** (the blob 1,060,732,272 B; the pool delta +661,504 now PURELY the address-coupled table classes — the Pad class closed).
+
+1. **THE TABLE-CLASS BAND — DECOMPOSED TO ITS MERGE SETS (the
+   mission's item 1a, censused)**: ours 53 tables = 37 FFN windows +
+   16 whole conv tables vs the golden's 40 = 30 + 10, over EQUAL
+   reader counts (16 layers x 4 FFN cluster-tile windows = 64 DMAs
+   both sides; 20 conv chains = 10 layers x {Multiply_2, Multiply_3}
+   both sides). The +13 = the CSE merge-set delta, purely
+   ADDRESS-COUPLED: the RelocateWeightsTable products key on the
+   weightsPtr (the CMX address of the chain's [2048,15,1,1] f16 scale
+   buffer — the f16 half itself is ONE shared pool slot on both
+   sides), so chains whose scale buffers land at the same CMX address
+   share one table.
+
+   | side | whole-table merge sets (20 conv chains -> N tables) |
+   |---|---|
+   | golden (10) | {L0.M2, L1.M3, L4.M3, L15.M3}, {L0.M3}, {L1.M2}, {L3.M2, L9.M2, L11.M2, L13.M2, L15.M2}, {L3.M3, L9.M3, L11.M3, L13.M3}, {L4.M2}, {L6.M2}, {L6.M3}, {L7.M2}, {L7.M3} |
+   | ours (16) | {L6.M2, L9.M2, L13.M2}, {L6.M3, L9.M3, L13.M3} + 14 singletons |
+
+   Ours NEVER merges an M2 chain with an M3 chain; the golden's
+   {L0.M2, L1.M3, L4.M3, L15.M3} does. The FFN windows: the golden
+   shares one set across {L2,L8,L10,L12,L14} (the attention layers)
+   and another across {L3,L9,L11,L13}; ours shares less (37
+   distinct). The SDPA windows (11 vs 8) and the 3,072-B KV-concat
+   blobs (the golden {L10=L12=L14}, ours {L10=L14}+{L12}) are the
+   same class. ALL of them converge with the SCHEDULE — the allocator
+   serializes lifetime-disjoint buffers onto shared slots under the
+   reference's own priorities.
+
+2. **THE +23 DMA TASKS — THE SPILL DELTA (the r29 attribution
+   corrected)**: at the BarrierOptimization entry ours 9,269 barriers
+   / 9,460 tasks vs the reference's 9,246/9,437. The kind/mem
+   histogram (+10 DMA/CMX, +13 DMA/DDR) decomposes as the FA spill
+   population: ours' FeasibleAllocation creates 76 spill DMAs
+   (5,546 -> 5,622: the to_maxpool [1,2048,3,1] pairs x10, the
+   Multiply_1 [1,1,1,1] pairs x8, the Add_1 [1,16,16,8] pairs x6,
+   the SDPA SOFTMAX/mask_add [1,32,1,1152] pairs x4, the rotary
+   Sin/Cos [1,1,1,64] chains x2), the reference's 53 (5,546 ->
+   5,599). The [1,2048,3,1] marshalling FORM classes cancel (30 = 30
+   marshalling DMAs both sides: the writeback, the read, the
+   PermuteDMA; ours carries the `.to_maxpool.input-0-CMX` staging hop
+   + the spill pairs where the reference carries the bare-`Concat`
+   read + its own form) — the SPILLS are the delta.
+
+3. **THE COST-VECTOR ROOT (the round's do-the-hard-thing find)**: our
+   CalculateAsyncRegionCycleCost had NO LFM arm — the 9,090-exec
+   graph matched no vector, so every exec carried the absent-attr
+   default and the scheduler ran under UNIT COSTS
+   (feasible_memory_scheduler.cpp:454-464: "operations without cycle
+   cost will have cycle cost = 1"). THE REFERENCE stamps real VPUNN
+   costs on every FA-entry exec (calculate_async_region_cycle_cost
+   .cpp:41-45, the closed cost-model library — the honest boundary),
+   and the scheduler consumes them at every cycle assignment
+   (:801-809) and every spill decision (:711-716, :2179-2180 —
+   spilledOperationCycleCost). THE Q5 PRECEDENT, VERBATIM (the qwen
+   arm's own doc): "under real costs the allocator serializes
+   same-class buffers into ONE shared slot; under unit costs the
+   scan rotates them over many offsets" — the exact address-coupling
+   class the table band carries. THE LANDING: the reference's own
+   FA-entry cycleCost attrs pinned from r24-ref-async.ir's Before
+   FeasibleAllocation section (scripts/lfm-cost-vector.py ->
+   docs/data/census/lfm-cycle-costs.tsv, 9,090 rows: DMA_NN 5,606 +
+   DPU 3,322 + SHAVE_ACT 162, costs 1..10,142,520) + the arm with the
+   DS36/q5 positional KIND-SEQUENCE guard (a nonzero mismatch count
+   keeps the arm OFF — unit costs, the recorded previous behavior; no
+   partial apply).
+
+4. **THE SPLAT EXPANSION (the small-tail closure — commit 1)**: the
+   const read expands a 1-element window to the type's element count
+   (the fillBuf 1:1 form, const/utils/content.cpp:95-110 via
+   VPUASM/ops/const_buffer.cpp:15-21); ours' Pad const packed a 2-B
+   symbolic splat under the [1,1,1,1151] f16 type where the golden
+   packs the full 2,302-B window. A compensating under-sizing class
+   (r29's temporal-kernel pattern): the pool delta moves
+   +659,264 -> +661,504 with the compensator removed; the census's
+   -1x2,304 and +1x64 rows both VANISHED. The r29 "1,280-B Add-const
+   over-fusion" tail RETIRED as stale — both sides carry exactly one
+   768-B [1,1,1,384] f16 slot.
+
+5. **THE GUARD'S VERDICT (r30a) — THE ENTIRE REMAINING DISTANCE IS
+   ONE TRANSPOSITION**: the LFM vector DECLINED with exactly **2
+   kind-sequence mismatches at positions 1,198/1,199** (the first at
+   1,198): ours carries [DPU(scale_multiply conv), DMA_NN(the
+   mask_add.broadcast_rhs chain: the [1,1,1,576]x2 ConcatView + the
+   PerAxisTileDMA to [1,32,1,1152])] where the reference carries
+   [DMA_NN, DPU] — ONE ADJACENT TRANSPOSITION in layer 2's SDPA
+   block (the FIRST attention layer; the other five match
+   positionally). The DS36 "SDPA q-prep block rotation" family, one
+   pair instead of 237. The pin stayed armed-declined (4,254
+   barriers / queues 4,060-1,622, DPU 3,504 + SHAVE_ACT 274 EXACT),
+   the blob 1,060,732,272 = r29d + the splat's 2,048 exactly. THE
+   NEXT ROUND'S SURFACE: fix the transposition (the mask-broadcast
+   chain's placement relative to the scale_multiply chain in layer
+   2's block — the creation order in the SDPA decomposition), the
+   guard fires, the costs apply, and the whole cascade (the spills,
+   the barrier band, the pin, the CMX addresses, the table merge
+   sets, the +661,504 pool mass) converges behind it.
+
+## (ar) Reproduce (round 30)
+
+```
+# THE COST VECTOR (the reference's own FA-entry cycleCost attrs)
+bash scripts/mem-gate.sh python3 scripts/lfm-cost-vector.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-async.ir \
+    docs/data/census/lfm-cycle-costs.tsv
+                                  # 9,090 execs: DMA_NN 5606, DPU 3322,
+                                  # SHAVE_ACT 162, costs 1..10142520
+# THE WALK (the guard's verdict + the blob + the census)
+export ZEOLITE_DEBUG_COSTVEC=1 ZEOLITE_DEBUG_CMX=1 ZEOLITE_DEBUG_WLML=1
+bash scripts/lfm-ours-bracket.sh r30a 41,99
+grep -a "costvec" ~/.cache/zeolite/refdump/lfm/r30a.err
+                                  # the LFM vector DECLINED - 2
+                                  # kind-sequence mismatches (first at
+                                  # Some(1198))
+grep -a "guard DECLINE" ~/.cache/zeolite/refdump/lfm/r30a.err
+                                  # barriers 4254 (pins 7086/6628/4028);
+                                  # queues 4060/1622/3504/274
+# THE LEDGER
+bash scripts/mem-gate.sh ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r30a.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # DIFFER +676,368; 17 DIFF sections
+# THE POOL CENSUS (the Pad class GONE)
+bash scripts/mem-gate.sh python3 scripts/lfm-r29-pool-classes.py \
+    ~/.cache/zeolite/refdump/lfm/r30a.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # +13x32768 +3x73728 +1x8192 +2x3072
+                                  # ... sum +661,504 (the -1x2,304 and
+                                  # +1x64 rows VANISHED)
+```
+
+Gates round 30 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**
+(911.09 s); the ds_shave_exit_gate **IDENTICAL** (837.18 s); the lib
+suite green (+2: splat_window_expands_to_the_type_extent +
+lfm_cycle_cost_table_shape); `cargo fmt --all --check` clean; the LFM
+walk re-verified on the final tree (the blob, the guard line, the
+census).
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+LAYER-2 SDPA TRANSPOSITION (the 2-mismatch root — the
+mask_add.broadcast_rhs chain's placement relative to the
+scale_multiply chain in the first attention layer's block; bracket
+the creation order in the SDPA decomposition against the ref's
+band captures); (2) THE COST ARM FIRES once it closes — the costs
+apply, the schedule converges (the r26 fidelity proof: our FA is a
+faithful transcription given its input), the spills converge
+(+76 -> 53), the barrier band closes (+23/+226 -> 0), THE PIN FIRES
+(4,028/4,047/1,612/3,504/274), the CMX addresses converge and the
+TABLE MERGE SETS close (+661,504 -> ?); (3) the residual view-loc
+classes (the ~468 empty-loc views vs the ref's bare-loc forms — a
+form/loc class, the populations match within ±10 PermuteCast /
+±6 GenericReshape at the BT38 entry).
