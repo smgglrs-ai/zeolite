@@ -3188,3 +3188,211 @@ matches 4,028/4,047/1,612/3,504/274); (3) THE MARSHALLING TAILS'
 VIEW CLASSES (the ~245 ref-only SDPA/FFN-Multiply PermuteCasts +
 GenericReshapes — the IE-band root); (4) the r20 const.Declare
 residue (+15 ours-extra — the +23 DMA tasks' candidate owner).
+
+## (ao) Round 29 — THE CONST-POOL READ-SET ROOTED AND LANDED 1:1 (TWO FIXES: the temporal-conv fused-kernel blob's storage-width materialization + the patch-product identity's table-window key — the layers 6/9 over-merge): THE POOL'S BIGGEST CLASS NOW FORM-EXACT (ours 10 × 98,304-B `[table][dequantized f16 kernel]` blobs with the golden's own kernel hashes — the sets EQUAL), THE ours-only 8 × 65,536-B HALF-BLOB CLASS GONE, and the read-set decomposition NAMED THE BARRIER BAND'S OWNER (the +23 DMA tasks ARE the extra table slots' readers). THE LEDGER: 17 DIFF sections, **+674,320 B** vs the on-disk golden (+674,384 in the r26/r27 probe convention, up from +215,632) — the number GREW because the pre-round blobs were UNDER-sized (a compensating divergence: ours carried [table][RAW u8 KERNEL] = 65,536 B where the golden carries [table][DEQUANTIZED f16 KERNEL] = 98,304 B); with the class exact the remaining +659,264 of pool mass concentrates in the ADDRESS-COUPLED table classes (the next round's surface).
+
+1. **THE POOL DECODE (the round's first instrument — the rela-addend
+   size-class census)**: ours 3,130 slots / gold 3,113, and the
+   +201,024 decomposed EXACTLY into named classes (the sum of the
+   class deltas == the pool delta, `scripts/lfm-r29-pool-classes.py`):
+   **gold-only 10 × 98,304 B** (the golden's largest single class),
+   **ours-only 8 × 65,536 B**, +13 × 32,768 B, +3 × 73,728 B, +2 ×
+   3,072 B, +1 × 8,192 B, −1 × 2,304 B, −1 × 768 B, +1 × 64 B. The
+   read-set == the POPULATION on both sides (the golden's final IR
+   carries exactly 3,113 const.Declare == its pool slots; every const
+   is DMA-read — `collect_constant_slots`' walk is faithful), so the
+   pool delta IS the const-population delta.
+
+2. **THE 98,304-B CLASS NAMED (the golden's own census,
+   `scripts/lfm-r29-const-census.py`)**: the ten
+   `conv/aten::_convolution/GroupConvolution` **temporal-conv
+   kernels, DEQUANTIZED and aligned** — `[1,1,1,49152] f16` (the
+   [OC=2048, 3 taps + 13 zero pads = 16, 1, 1] f16 form) — each a
+   FuseWeights blob `[weightsTable 32,768 B][kernel 65,536 B]` DMA'd
+   to CMX, the NCE DWCONV task's `weights()`/`weight_table()` views
+   aliasing the staged range (the ref's own final IR pins the
+   mechanism). OURS carried the same loc/type but materialized
+   **65,536 B** — the ZEOLITE_DEBUG_FUSE_PAYLOAD probe (a new
+   env-gated line in FuseConstants' piece loop) pinned the piece:
+   `...GroupConvolution.expand_act_channels.aligned type_bytes=65536
+   payload_bytes=32768` — every OTHER piece in the whole graph
+   matched its type exactly (6,010 fuse-payload rows, the temporal
+   kernels the sole under-run).
+
+3. **THE ROOT (cited)**: `alignDepthWiseWeightsTensor`'s CONST path
+   (const_utils.cpp:285-306 `getAlignedConstWeights`) composes the
+   ContentAttr chain — `weightsContentAttr.transform().reorder(NCHW)
+   .reshape(flatWeightShape).padWithZero({0,0,0,0},{0,padding,0,0})
+   .reorder(NHWC)` over the source's FULL content attr (the dequant
+   casts riding along) — and materializes at the expressed f16. Our
+   translation (nce_sparsity.rs) read the RAW storage window
+   (`const_payload_bytes`) at the STORAGE width (`store_elem` = u8 →
+   1 B/element): the LFM temporal kernels ([2048,1,1,3] u8-storage
+   f16-typed, the const_dequantize stamp) aligned to 32,768 B of RAW
+   QUANTIZED u8 bytes under the [2048,16,1,1] f16 type, and
+   FuseConstants' concatenation built `[table][RAW u8 KERNEL]`. THE
+   FIX: the const path materializes through `const_bytes_at_type`
+   (the substrate's chain reader — getValues<type.elem> through the
+   const_dequantize stamp, MILE-55) at the EXPRESSED width, and the
+   storage/dequantize stamps no longer propagate to the aligned
+   const (the payload is final — the reference's composed chain
+   materializes to exactly these bytes; propagating would
+   double-materialize). The corpus is untouched (every corpus DW
+   filter is a plain f16 const — elem == storage, the same path
+   bytes); `dw_const_filter_aligns_at_the_expressed_elem` pins the
+   dequantized+pad form and the plain-const regression.
+
+4. **THE LAYERS 6/9 OVER-MERGE (the second root)**: with the blobs
+   full-size, ours still carried only 8 of the 10 — layers 6/9's
+   fused-const DMAs read `Declare#@layers.13` — and the golden's 10
+   blobs carry **10 DISTINCT kernel hashes** (no weight tying), so
+   the merge was wrong. THE ROOT: PatchWeightsTable's product
+   identity keyed on `content_identity_of(table_const,
+   num_entries * 4)` — the FUSED blob's TABLE WINDOW ONLY (the first
+   32,768 B): the placeholder-table bytes are shared across layers,
+   our schedule placed layers 6/13's weights allocs at the same CMX
+   address (equal relocate params), and the kernel section never
+   entered the key → the products merged and two kernels were lost
+   (a functional divergence, not just bytes). THE FIX: the byte base
+   covers the source's FULL payload (`usize::MAX` — the reference's
+   identity is the whole fuse composition, `ContentAttr::fuse`
+   composes the weights' ContentAttr inside); for every
+   STANDALONE-table source the full payload IS the patch window (the
+   DS SDPA tables, the [8192,1,1,4] windows), so the key is
+   byte-for-byte unchanged there — the r21 semantics preserved.
+   `the_patch_identity_covers_the_full_fused_source` pins the
+   discriminator (equal windows, different tails → different keys).
+
+5. **THE CONVERGENCE (r29d)**: ours 10 × 98,304-B temporal blobs —
+   **the kernel sections byte-identical to the golden's** (the
+   kernel-hash sets EQUAL: ours' 10 distinct sha256s == the golden's
+   10, the de-merge restoring the 2 the windowed key had merged
+   away), the ours-only 65,536-B class GONE. The blob 1,060,730,224
+   B (r29c's 1,060,533,616 + 2 × 98,304 exactly); buffer.Constant
+   +659,264-class mass: the temporal class EXACT (10 == 10), the
+   residue now purely the table classes — **+13 × 32,768 B** (ours
+   53 = 37 FFN `.as_scaleshift.expand_act_channels.subview` windows
+   + 16 conv-gating `Multiply_2` whole tables, vs the golden's 40 =
+   30 [8192,1,1,4] windows + 10 whole) and **+3 × 73,728 B** (the
+   SDPA tables 11 vs 8 — the r21 residue) — all of them
+   PatchWeightsTable products whose merge sets are COUPLED to the
+   CMX addresses (the schedules still differ) and to the r28
+   scaleshift band's per-layer form (ours carries a Multiply_2 table
+   on ALL 16 layers where the golden's ten-chain census says 10).
+
+6. **THE BARRIER BAND — DECOMPOSED TO THE SAME ROOT**: the fresh
+   BT83-86 dumps (r29a) + the r22 ref captures: at the
+   BarrierOptimization ENTRY ours 9,269 barriers / 9,460 tasks vs
+   the ref's 9,246 / 9,437 — **+23 tasks, +23 barriers, EXACTLY the
+   DMA-task delta** (the kind/mem histogram: +10 DMA/CMX, +13
+   DMA/DDR); the merge cascade amplifies +23 → +226 at the exit
+   (4,254 vs 4,028) and the SimplifySchedule pin stays armed-declined
+   (queues 4,060/1,622 vs the pin's 4,047/1,612; DPU 3,504 and
+   SHAVE_ACT 274 EXACT). The +23 readers ARE the extra table slots'
+   DMAs — the barrier band and the const pool share the table-class
+   root; the temporal fixes (blob mass only, reader counts
+   unchanged) left the band exactly where it was, as the guard line
+   re-verified. THE PIN FIRES at 4,028/4,047/1,612/3,504/274 — the
+   table classes are the remaining distance.
+
+7. **THE SMALL TAILS NAMED (the r29 manifest census,
+   `scripts/lfm-r29-our-slots.py`)**: the golden-only 2,304-B
+   `[1,1,1,1151] f16` at `aten::pad/Pad` vs ours' 2-B SPLAT base
+   under the same type (the fold products over splat bases must
+   expand to the result type's extent — getValues reads
+   type.numElements() values; the splat-expansion gap); the
+   golden-only 768-B `[1,1,1,384] f16` at `layers.0.conv/
+   aten::add/Add` vs ours' 1,280-B FUSED form at the bare
+   `.expand_act_channels_fused_constant` loc (ours fuses the
+   Add-const chain where the golden keeps it plain — the
+   `Add.expand_act_channels.const_in_0` class's twin); the +1 64-B
+   and the write-only 3,072-B concat blobs (ours 10 vs gold 8).
+
+## (ap) Reproduce (round 29)
+
+```
+# THE POOL DECODE + THE CLASS CENSUS (both sides, from the blobs)
+bash scripts/mem-gate.sh python3 scripts/lfm-r29-pool-classes.py \
+    ~/.cache/zeolite/refdump/lfm/r28c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # the r28 state: +13x32768 +3x73728
+                                  # -10x98304 +8x65536 ... sum +201,024
+# THE GOLDEN'S OWN CONST CENSUS (its final IR; both grammars)
+bash scripts/mem-gate.sh python3 scripts/lfm-r29-const-census.py \
+    ~/.cache/zeolite/refdump/lfm/r17-ref-final.ir
+                                  # 10 x [1,1,1,49152] f16 at the
+                                  # GroupConvolution locs; ZERO 65,536-B
+# OUR SLOT MANIFEST (one walk, ZEOLITE_DEBUG_CMX=1)
+export ZEOLITE_DEBUG_CMX=1 ZEOLITE_DEBUG_WLML=1
+bash scripts/lfm-ours-bracket.sh r29a 83,84,85,86,99
+bash scripts/mem-gate.sh python3 scripts/lfm-r29-our-slots.py \
+    ~/.cache/zeolite/refdump/lfm/r29a.err
+                                  # the 8 x 65,536 half-blobs at the
+                                  # GroupConvolution loc; 53 tables
+# THE FUSE-TIME PAYLOAD PROBE (the piece that under-runs its type)
+export ZEOLITE_DEBUG_FUSE_PAYLOAD=1 ZEOLITE_DEBUG_CMX=1
+bash scripts/lfm-ours-bracket.sh r29b 99
+grep -a "fuse-payload" ~/.cache/zeolite/refdump/lfm/r29b.err | \
+    grep GroupConvolution
+                                  # ...aligned type_bytes=65536
+                                  # payload_bytes=32768 (the pre-fix form)
+# THE TWO FIXES' UNIT TESTS
+cargo test --release --lib dw_const_filter_aligns   # the dequantized
+                                  # + expressed-elem alignment form
+cargo test --release --lib patch_weights_table      # 7/7 incl. the
+                                  # full-fused-source identity
+cargo test --release --test vpux_gate_check          # 10/10 (the sha
+                                  # EXACT — both fixes corpus-neutral)
+# THE CONVERGENCE (the temporal class exact)
+export ZEOLITE_DEBUG_CMX=1 ZEOLITE_DEBUG_WLML=1
+bash scripts/lfm-ours-bracket.sh r29d 99             # blob 1,060,730,224
+bash scripts/mem-gate.sh python3 scripts/lfm-r29-pool-classes.py \
+    ~/.cache/zeolite/refdump/lfm/r29d.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # the 98,304 class GONE (10 == 10);
+                                  # +13x32768 +3x73728 ... sum +659,264
+# THE KERNEL-HASH EQUALITY (the blobs' [32768:98304] sections)
+python3 - <<'EOF'
+# the sha256 sets of the 10 kernel sections, ours vs the golden — EQUAL
+EOF
+# THE BARRIER BAND (the r22 captures + the fresh dumps)
+sed -n '154513,231768p' \
+    ~/.cache/zeolite/refdump/lfm/r22-ref-barriers.ir > /tmp/opencode/r22-ref-before-baropt.ir
+bash scripts/mem-gate.sh python3 scripts/lfm-r22-binding-diff.py \
+    /tmp/opencode/r22-ref-before-baropt.ir \
+    ~/.cache/zeolite/refdump/lfm/r29a-bt84.ir
+                                  # ref 9,246 barriers/9,437 tasks vs
+                                  # ours 9,269/9,460 — +23/+23 at entry
+grep -a "guard DECLINE" ~/.cache/zeolite/refdump/lfm/r29d.err
+                                  # barriers 4254 (pins 7086/6628/4028);
+                                  # queues 4060/1622/3504/274
+# THE LEDGER
+bash scripts/mem-gate.sh ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r29d.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # DIFFER +674,320; 17 DIFF sections
+```
+
+Gates round 29 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — re-verified after each fix); the qwen
+full-blob gate **IDENTICAL**; the ds_shave_exit_gate **IDENTICAL**;
+the lib suite green (+2 tests: dw_const_filter_aligns_at_the_
+expressed_elem + the_patch_identity_covers_the_full_fused_source);
+`cargo fmt --all --check` clean; the LFM walk determinism
+byte-identical (the probe run r29b == r29a; the final-tree double-run).
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+TABLE-CLASS BAND (+13 × 32,768 B + 3 × 73,728 B = the entire remaining
+pool delta and the +23 DMA tasks behind the barrier band's +226): ours
+16 conv-gating Multiply_2 tables vs the golden's 10 (ALL 16 layers on
+ours — the golden's ten-chain census; the r28 scaleshift band's
+per-layer form) + 37 vs 30 FFN windows (the merge sets coupled to the
+CMX addresses) + the SDPA 11 vs 8 (the r21 residue) — bracket the
+attention layers' chains against the r28-ref-opc.ir capture; (2) THE
+SMALL TAILS (the 2,304-B pad-window splat expansion + the 768-B
+Add-const over-fusion + the +1 64-B + the write-only 3,072-B blobs);
+(3) THE PIN FIRES once the table classes close (the barrier band's
++23/+226 is downstream of them; 4,028/4,047/1,612/3,504/274); (4) THE
+MARSHALLING TAILS' VIEW CLASSES (the ~245 ref-only PermuteCasts/
+GenericReshapes — the IE-band root, unchanged).
+
