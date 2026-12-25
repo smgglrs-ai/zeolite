@@ -295,6 +295,10 @@ pub fn update_scheduled_ops_resources_for_control_edge(
                     | "SyncDMA"
                     | "PerAxisTileDMA"
                     | "ReadOnlyDMA"
+                    // LFM ROUND 21 (BT3's product): the ExpandDMA is a
+                    // TaskOp-class LayerOp (ops.td:2316) — the control-edge
+                    // resource accounting's LayerOpInterface walk
+                    | "ExpandDMA"
             ))
             || (n.dialect == "VPUIP" && n.op == "SW.Kernel")
             || (n.dialect == "VPUIP" && n.op == "NCEClusterTask");

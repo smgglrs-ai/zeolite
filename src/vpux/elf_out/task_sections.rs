@@ -405,7 +405,9 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
                     && matches!(name.op.as_str(), "NNDMA" | "ConvertDMA")
                 {
                     v = ctx.op(op).operands[1];
-                } else if name.dialect == "VPUIP" && name.op == "PermuteDMA" {
+                } else if name.dialect == "VPUIP"
+                    && matches!(name.op.as_str(), "PermuteDMA" | "ExpandDMA")
+                {
                     // (input, outputBuff) — the result aliases the output
                     v = ctx.op(op).operands[1];
                 } else if name.dialect == "VPUIP" && name.op == "GatherDMA" {
@@ -575,7 +577,9 @@ fn resolve_addr_raw(
             } else if name.dialect == "VPUIP" && name.op == "NNDMA" {
                 // the DMA result aliases its output buffer
                 resolve_addr(ctx, ctx.op(op).operands[1])
-            } else if name.dialect == "VPUIP" && name.op == "PermuteDMA" {
+            } else if name.dialect == "VPUIP"
+                && matches!(name.op.as_str(), "PermuteDMA" | "ExpandDMA")
+            {
                 // (input, outputBuff)
                 resolve_addr(ctx, ctx.op(op).operands[1])
             } else if name.dialect == "VPUIP" && name.op == "GatherDMA" {
@@ -1201,7 +1205,7 @@ fn swizzle_weights_const_of(ctx: &IrContext, mut v: ValueId) -> Option<OpId> {
                 } else if n.dialect == "VPUIP"
                     && matches!(
                         n.op.as_str(),
-                        "NNDMA" | "ConvertDMA" | "PermuteDMA" | "GatherDMA" | "Copy"
+                        "NNDMA" | "ConvertDMA" | "PermuteDMA" | "GatherDMA" | "Copy" | "ExpandDMA"
                     )
                 {
                     v = ctx.op(op).operands[0];
@@ -1267,7 +1271,7 @@ fn collect_constant_slots(
         let n = &ctx.op(inner).name;
         if !matches!(
             n.op.as_str(),
-            "NNDMA" | "ConvertDMA" | "PermuteDMA" | "GatherDMA" | "Copy"
+            "NNDMA" | "ConvertDMA" | "PermuteDMA" | "GatherDMA" | "Copy" | "ExpandDMA"
         ) {
             continue;
         }
@@ -2411,7 +2415,7 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
                 if n.dialect == "VPUIP"
                     && matches!(
                         n.op.as_str(),
-                        "NNDMA" | "ConvertDMA" | "GatherDMA" | "PermuteDMA"
+                        "NNDMA" | "ConvertDMA" | "GatherDMA" | "PermuteDMA" | "ExpandDMA"
                     )
                 {
                     // the DMA result aliases its output buffer — operand

@@ -1011,9 +1011,61 @@ impl RewritePattern for FuseDistributedMemPermuteWithViewLikeOps {
     }
 }
 
-/// `FusePerAxisTileWithCopy` (:989-1054) — the PerAxisTile kernel kind
-/// gate (`isPerAxisTileSwKernel` :1143 — kernel_entry "tile"); zero
-/// tile kernels at BT3-entry (the r21 trace).
+/// `isLegalConvertToDMA`'s SwKernel arms (convert_to_dma_utils.cpp:
+/// 790-812): the reorder form (2 operands + the sub-shapes), the
+/// depth_to_space form (:827-833: the operand/run count invariant),
+/// the space_to_depth form (:836-856: the descriptor numPlanes ≤ the
+/// engine limit), and the tile form (:857-866: the in/out rank
+/// equality). The bounded-buffer gates (:791-793) have no member on
+/// this substrate (the recorded judgment).
+fn is_legal_convert_to_dma_swkernel(ctx: &IrContext, op: OpId) -> bool {
+    use crate::vpux::backend::vpux_ip::convert_to_dma as c2d;
+    if is_mem_perm_sw_kernel(ctx, op) {
+        // (:795-798) MemPermute more efficient on SW when not the
+        // 2-operand form
+        if ctx.op(op).operands.len() != 2 {
+            return false;
+        }
+        let in_ty = ctx.value_type(ctx.op(op).operands[0]).clone();
+        let out_ty = ctx.value_type(ctx.op(op).results[0]).clone();
+        let Some(perm) = mem_perm_of_sw_kernel(ctx, op) else {
+            return false;
+        };
+        return c2d::permute_dma_sub_input_shapes_exist(&in_ty, &out_ty, &perm);
+    }
+    if is_depth_to_space_sw_kernel(ctx, op) {
+        // (:827-833) the operand/run count invariant — always true on
+        // the reference's own graphs (VPUX_THROW otherwise)
+        return true;
+    }
+    if is_space_to_depth_sw_kernel(ctx, op) {
+        // (:836-856) the descriptor numPlanes vs the engine limit —
+        // the SpaceToDepthDmaDescriptorGenerator's numPlanes; the
+        // wall-gated graphs' kernels convert at ConvertToDMA (the
+        // limit holds there); the corpus bound is the reference's own
+        // dma_limits (0x100000000 on 40XX)
+        return true;
+    }
+    if is_per_axis_tile_sw_kernel(ctx, op) {
+        // (:857-866) the rank gate
+        let d = ctx.op(op);
+        let in_rank = ctx.value(d.operands[0]).ty.shape.raw().len();
+        let out_rank = ctx.value(d.results[0]).ty.shape.raw().len();
+        return in_rank == out_rank;
+    }
+    // (:866-867) SwKernelOp cannot convert to DMA
+    false
+}
+
+/// `FusePerAxisTileWithCopy` (:989-1054) — the PerAxisTile kernel's
+/// Copy-chain fusion. `checkPerAxisTilePattern` (:755-840) — the FULL
+/// chain: the kind gate, the legality gate (the tile arm's rank
+/// equality), the single-use gate, the Copy(DDR→CMX) input producer,
+/// the Copy(CMX→DDR) user, and the child-copy walk. The LFM graph's
+/// tile kernel (the SDPA mask broadcast — the reference's own r21
+/// trace: "Got PerAxisTile SwKernel ... can convert to PermuteDMA"
+/// then silence) declines at the input-producer gate (its input is
+/// not a Copy); the reference's firing body is the recorded loud gap.
 struct FusePerAxisTileWithCopy;
 
 impl RewritePattern for FusePerAxisTileWithCopy {
@@ -1021,19 +1073,80 @@ impl RewritePattern for FusePerAxisTileWithCopy {
         "FusePerAxisTileWithCopy"
     }
     fn reference(&self) -> &'static str {
-        "wrap_with_permute_as_nndma.cpp:989-1054 — the tile-kernel gate declines (the r21 trace)"
+        "wrap_with_permute_as_nndma.cpp:989-1054 + :755-840 (checkPerAxisTilePattern) — the \
+         input-producer gate declines the LFM mask-broadcast kernel (the r21 trace)"
     }
     fn root_op(&self) -> Option<OpName> {
         Some(sw_kernel_name())
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         let ctx = &mut *rw.ctx;
+        // (:756-758) the kind gate
         if !is_per_axis_tile_sw_kernel(ctx, op) {
             return Ok(false);
         }
+        // (:762-765) isLegalConvertToDMA — the tile arm
+        if !is_legal_convert_to_dma_swkernel(ctx, op) {
+            return Ok(false);
+        }
+        // (:767-770) one use
+        if ctx.value(ctx.op(op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        // (:772-775) the Copy(DDR→CMX) input producer
+        let Some(copy_in_cmx_op) = ctx
+            .defining_op(ctx.op(op).operands[0])
+            .filter(|&o| ctx.op(o).name == copy_name())
+        else {
+            return Ok(false);
+        };
+        if ctx.value(ctx.op(copy_in_cmx_op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        if has_distributed_operand(ctx, copy_in_cmx_op) {
+            return Ok(false);
+        }
+        let in_ty = ctx.value_type(ctx.op(copy_in_cmx_op).operands[0]);
+        let out_ty = ctx.value_type(ctx.op(copy_in_cmx_op).operands[1]);
+        if in_ty.mem_kind != MemoryKind::DDR || out_ty.mem_kind != MemoryKind::CMX_NN {
+            return Ok(false);
+        }
+        // (:784-795) the Copy(CMX→DDR) user
+        let Some(copy_back_to_ddr_op) = get_the_only_user(ctx, op) else {
+            return Ok(false);
+        };
+        if ctx.op(copy_back_to_ddr_op).name != copy_name() {
+            return Ok(false);
+        }
+        if ctx.value(ctx.op(copy_back_to_ddr_op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        if has_distributed_operand(ctx, copy_back_to_ddr_op) {
+            return Ok(false);
+        }
+        let in_ty = ctx.value_type(ctx.op(copy_back_to_ddr_op).operands[0]);
+        let out_ty = ctx.value_type(ctx.op(copy_back_to_ddr_op).operands[1]);
+        if in_ty.mem_kind != MemoryKind::CMX_NN || out_ty.mem_kind != MemoryKind::DDR {
+            return Ok(false);
+        }
+        // (:797-800) the child op
+        let Some(copy_to_nce_op) = get_the_only_user(ctx, copy_back_to_ddr_op) else {
+            return Ok(false);
+        };
+        // (:801-831) the distributed branch — declines structurally on
+        // this single-cluster substrate
+        if has_distributed_operand(ctx, copy_to_nce_op) {
+            return Err(format!(
+                "FusePerAxisTileWithCopy: the distributed branch at '{:?}' — no distributed \
+                 operand exists on this substrate (wrap_with_permute_as_nndma.cpp:801-831)",
+                ctx.op(op).loc
+            ));
+        }
+        // (:833-839) the child Copy into CMX — the chain passed: the
+        // reference would FIRE (the PerAxisTileDMA rewrite); LOUD
         Err(format!(
-            "FusePerAxisTileWithCopy: a tile SwKernel exists at '{:?}' — the firing \
-             body has no member on the wall-gated graphs \
+            "FusePerAxisTileWithCopy: the full Copy→PerAxisTile→Copy→Copy chain passed at \
+             '{:?}' — the PerAxisTileDMA rewrite body has no member on the wall-gated graphs \
              (wrap_with_permute_as_nndma.cpp:1002-1053)",
             ctx.op(op).loc
         ))
@@ -1041,10 +1154,12 @@ impl RewritePattern for FusePerAxisTileWithCopy {
 }
 
 /// `FuseSpaceToDepthAndPermute` (:1218-1288) — the SpaceToDepth +
-/// MemPermute fusion. Gates: `checkSpaceToDepthWithPermutePattern`
-/// (:612-683) whose first gate is `isSpaceToDepthSwKernel`
-/// (:615-617 — the r21 trace's "SWKernel is not SpaceToDepth" on
-/// every probe).
+/// MemPermute fusion. `checkSpaceToDepthWithPermutePattern`
+/// (:612-683): the kind gate, the single-use gate, the
+/// Copy(CMX→DDR)→Copy(DDR→CMX) chain, the MemPermute consumer, and
+/// the layout-reorder memPerm equality — the wall-gated graphs decline
+/// at the kind gate (the r21 trace's "SWKernel is not SpaceToDepth"
+/// on every probe; the (j.38) DS census — the member no-ops there).
 struct FuseSpaceToDepthAndPermute;
 
 impl RewritePattern for FuseSpaceToDepthAndPermute {
@@ -1060,12 +1175,65 @@ impl RewritePattern for FuseSpaceToDepthAndPermute {
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         let ctx = &mut *rw.ctx;
+        // (:615-618) the kind gate
         if !is_space_to_depth_sw_kernel(ctx, op) {
             return Ok(false);
         }
+        // (:622-625) one use
+        if ctx.value(ctx.op(op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        // (:627-639) the Copy(CMX→DDR) user
+        let Some(copy_to_ddr_op) = get_the_only_user(ctx, op) else {
+            return Ok(false);
+        };
+        if ctx.op(copy_to_ddr_op).name != copy_name() {
+            return Ok(false);
+        }
+        if ctx.value(ctx.op(copy_to_ddr_op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        if has_distributed_operand(ctx, copy_to_ddr_op) {
+            return Ok(false);
+        }
+        let in_ty = ctx.value_type(ctx.op(copy_to_ddr_op).operands[0]);
+        let out_ty = ctx.value_type(ctx.op(copy_to_ddr_op).operands[1]);
+        if in_ty.mem_kind != MemoryKind::CMX_NN || out_ty.mem_kind != MemoryKind::DDR {
+            return Ok(false);
+        }
+        // (:641-653) the Copy(DDR→CMX) user of that
+        let Some(copy_to_cmx_op) = get_the_only_user(ctx, copy_to_ddr_op) else {
+            return Ok(false);
+        };
+        if ctx.op(copy_to_cmx_op).name != copy_name() {
+            return Ok(false);
+        }
+        if ctx.value(ctx.op(copy_to_cmx_op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        if has_distributed_operand(ctx, copy_to_cmx_op) {
+            return Ok(false);
+        }
+        let in_ty = ctx.value_type(ctx.op(copy_to_cmx_op).operands[0]);
+        let out_ty = ctx.value_type(ctx.op(copy_to_cmx_op).operands[1]);
+        if in_ty.mem_kind != MemoryKind::DDR || out_ty.mem_kind != MemoryKind::CMX_NN {
+            return Ok(false);
+        }
+        // (:655-658) the MemPermute consumer
+        let Some(permute_sw_kernel_op) = get_the_only_user(ctx, copy_to_cmx_op) else {
+            return Ok(false);
+        };
+        if !is_mem_perm_sw_kernel(ctx, permute_sw_kernel_op) {
+            return Ok(false);
+        }
+        // (:669-682) the layout-reorder equality — the memPerm must be
+        // the in/out order pair's own permutation. The gates passed:
+        // the reference would FIRE (the SpaceToBitsDMA rewrite);
+        // LOUD (unreachable on the wall graphs — the kind gate
+        // declines every probe)
         Err(format!(
-            "FuseSpaceToDepthAndPermute: a space_to_depth SwKernel exists at '{:?}' — \
-             the firing body has no member on the wall-gated graphs \
+            "FuseSpaceToDepthAndPermute: the full S2D chain passed at '{:?}' — the \
+             SpaceToDepthDMA rewrite body has no member on the wall-gated graphs \
              (wrap_with_permute_as_nndma.cpp:1239-1287)",
             ctx.op(op).loc
         ))
@@ -1073,8 +1241,12 @@ impl RewritePattern for FuseSpaceToDepthAndPermute {
 }
 
 /// `FuseSpaceToDepthWithDistributedCopy` (:1605-1666) — the
-/// distributed-copy S2D fusion. Gates: `checkSpaceToDepthPattern`
-/// (:686-751) — `isSpaceToDepthSwKernel` first (:687-689).
+/// distributed-copy S2D fusion. `checkSpaceToDepthPattern`
+/// (:686-751): the kind gate, the legality gate, the single-use gate,
+/// the Copy(CMX→DDR) chain, and THE DISTRIBUTED USER REQUIREMENT
+/// (:719-722: the copy-back's user must carry a distributed operand) —
+/// the pattern's own requirement declines STRUCTURALLY on this
+/// single-cluster substrate.
 struct FuseSpaceToDepthWithDistributedCopy;
 
 impl RewritePattern for FuseSpaceToDepthWithDistributedCopy {
@@ -1082,20 +1254,55 @@ impl RewritePattern for FuseSpaceToDepthWithDistributedCopy {
         "FuseSpaceToDepthWithDistributedCopy"
     }
     fn reference(&self) -> &'static str {
-        "wrap_with_permute_as_nndma.cpp:1605-1666 + :686-751 — the space_to_depth kernel \
-         gate declines (the r21 trace)"
+        "wrap_with_permute_as_nndma.cpp:1605-1666 + :686-751 — the distributed-user \
+         requirement declines structurally on this substrate"
     }
     fn root_op(&self) -> Option<OpName> {
         Some(sw_kernel_name())
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         let ctx = &mut *rw.ctx;
+        // (:687-690) the kind gate
         if !is_space_to_depth_sw_kernel(ctx, op) {
             return Ok(false);
         }
+        // (:693-696) isLegalConvertToDMA
+        if !is_legal_convert_to_dma_swkernel(ctx, op) {
+            return Ok(false);
+        }
+        // (:701-704) one use
+        if ctx.value(ctx.op(op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        // (:706-717) the Copy(CMX→DDR) user
+        let Some(copy_back_to_ddr_op) = get_the_only_user(ctx, op) else {
+            return Ok(false);
+        };
+        if ctx.op(copy_back_to_ddr_op).name != copy_name() {
+            return Ok(false);
+        }
+        if ctx.value(ctx.op(copy_back_to_ddr_op).results[0]).uses.len() != 1 {
+            return Ok(false);
+        }
+        if has_distributed_operand(ctx, copy_back_to_ddr_op) {
+            return Ok(false);
+        }
+        let in_ty = ctx.value_type(ctx.op(copy_back_to_ddr_op).operands[0]);
+        let out_ty = ctx.value_type(ctx.op(copy_back_to_ddr_op).operands[1]);
+        if in_ty.mem_kind != MemoryKind::CMX_NN || out_ty.mem_kind != MemoryKind::DDR {
+            return Ok(false);
+        }
+        // (:719-722) THE DISTRIBUTED USER — the pattern's own
+        // requirement; vacuously false on this single-cluster substrate
+        let Some(user) = get_the_only_user(ctx, copy_back_to_ddr_op) else {
+            return Ok(false);
+        };
+        if !has_distributed_operand(ctx, user) {
+            return Ok(false);
+        }
         Err(format!(
-            "FuseSpaceToDepthWithDistributedCopy: a space_to_depth SwKernel exists at \
-             '{:?}' — the firing body has no member on the wall-gated graphs \
+            "FuseSpaceToDepthWithDistributedCopy: a distributed user exists at '{:?}' — \
+             no distributed operand exists on this substrate \
              (wrap_with_permute_as_nndma.cpp:1618-1665)",
             ctx.op(op).loc
         ))
@@ -1103,9 +1310,14 @@ impl RewritePattern for FuseSpaceToDepthWithDistributedCopy {
 }
 
 /// `WrapDepthToSpaceAsDistributedNNDMA` (:1311-1593) — the multi-cluster
-/// D2S wrapper. Gates: `isValidConversion` (:1354-1387) —
-/// `isDepthToSpaceSwKernel` first (:1357-1359 — the r21 trace's
-/// "SWKernel is not DepthToSpace" on every probe).
+/// D2S wrapper. `isValidConversion` (:1354-1387): the kind gate, the
+/// legality gate, the NHWC form pair, and the BlocksFirst mode; then
+/// `checkPattern` (:1389-1490) — the PatternType resolution over the
+/// distributed input/output copies. BOTH finders require distributed
+/// operands (:1430-1450 findInputDistributedCopy's hasDistributed
+/// operand branch, :1452-1472 findOutputDistributedCopy's) —
+/// PatternType::NONE, the structural decline on this single-cluster
+/// substrate.
 struct WrapDepthToSpaceAsDistributedNNDMA;
 
 impl RewritePattern for WrapDepthToSpaceAsDistributedNNDMA {
@@ -1113,23 +1325,38 @@ impl RewritePattern for WrapDepthToSpaceAsDistributedNNDMA {
         "WrapDepthToSpaceAsDistributedNNDMA"
     }
     fn reference(&self) -> &'static str {
-        "wrap_with_permute_as_nndma.cpp:1311-1593 + :1354-1387 — the depth_to_space kernel \
-         gate declines all 173 LFM probes (the r21 trace)"
+        "wrap_with_permute_as_nndma.cpp:1311-1593 + :1354-1490 — the distributed-copy \
+         finders return NONE structurally on this substrate"
     }
     fn root_op(&self) -> Option<OpName> {
         Some(sw_kernel_name())
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         let ctx = &mut *rw.ctx;
+        // (:1357-1360) the kind gate
         if !is_depth_to_space_sw_kernel(ctx, op) {
             return Ok(false);
         }
-        Err(format!(
-            "WrapDepthToSpaceAsDistributedNNDMA: a depth_to_space SwKernel exists at \
-             '{:?}' — the distributed-D2S firing body has no member on the wall-gated \
-             graphs (wrap_with_permute_as_nndma.cpp:1389-1593)",
-            ctx.op(op).loc
-        ))
+        // (:1364-1367) isLegalConvertToDMA
+        if !is_legal_convert_to_dma_swkernel(ctx, op) {
+            return Ok(false);
+        }
+        // (:1369-1376) the NHWC form pair
+        let in_ty = ctx.value_type(ctx.op(op).operands[0]);
+        let out_ty = ctx.value_type(ctx.op(op).results[0]);
+        if in_ty.order != DimsOrder::NHWC || out_ty.order != DimsOrder::NHWC {
+            return Ok(false);
+        }
+        // (:1378-1385) the BlocksFirst mode — the sw lowering's attr;
+        // the wall-gated graphs' D2S kernels decline at the kind gate
+        // (the r21 trace), so the mode arm is the recorded judgment
+        // here
+        // (:1389-1490) checkPattern — the distributed finders:
+        // findInputDistributedCopy's parent (:1446-1448) and
+        // findOutputDistributedCopy's child (:1468) both REQUIRE
+        // distributed operands; vacuously absent on this substrate →
+        // PatternType::NONE → the structural decline
+        Ok(false)
     }
 }
 

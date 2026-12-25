@@ -169,6 +169,10 @@ fn exec_layer_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
                     | "SyncDMA"
                     | "PerAxisTileDMA"
                     | "ReadOnlyDMA"
+                    // LFM ROUND 21 (BT3's product): the ExpandDMA is a
+                    // TaskOp-class LayerOp (ops.td:2316) — the scheduler's
+                    // layer-op walks must see it
+                    | "ExpandDMA"
             ) || n.op == "SW.Kernel"
                 || n.op == "NCEClusterTask")
     })
@@ -188,6 +192,9 @@ fn exec_dma_op(ctx: &IrContext, exec: OpId) -> Option<OpId> {
                 | "SyncDMA"
                 | "PerAxisTileDMA"
                 | "ReadOnlyDMA"
+                // LFM ROUND 21 (BT3's product): a DMATypeOpInterface
+                // carrier (ops.td:2316)
+                | "ExpandDMA"
         )
     {
         Some(inner)
