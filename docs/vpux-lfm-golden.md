@@ -2671,7 +2671,7 @@ python3 scripts/r25-trace-diff.py <our-trace> transcript-trace.txt
    scripts/lfm-r26-nndma-shape-diff.py +
    -shape-locs.py, over the round-24 captures: the ref's
    r24-ref-band.ir 'Before WrapIntoAsyncRegions' vs our
-   r24-ours-band-bt37.ir). The BT38-entry per-name
+   r24-ours-band-bt37.ir). The BT38-entry per-name per-name
    deltas: NNDMA +26, memref.alloc −45, VPURT.Alloc +71
    (ref-only — the swizzle-replacement form class:
    swizzling.cpp:415-433 creates a NEW VPURT::Alloc at
@@ -2737,6 +2737,28 @@ python3 scripts/r25-trace-diff.py <our-trace> transcript-trace.txt
    matching position-for-position (the round-24
    finding).
 
+   THE MARSHALLING TAILS (the PermuteCast +10 /
+   GenericReshape +6 rows) UNDER THE BASE-LOC RULE
+   (scripts/lfm-r26-tail-locs.py + -tail-base-locs.py):
+   the raw loc classes are mostly SUFFIX NOISE (ours
+   carries `.fused_with_other`/`.reshape_lhs`/`.
+   slice_source` chains where the ref carries the bare
+   op loc — they cancel pairwise), but the RESIDUAL is
+   real content: the ref has SDPA-class
+   `ScaledDotProductAttention` PermuteCasts (+11/layer,
+   the 6 attention-full layers; +12 on layer 2) and
+   `feed_forward/aten::mul/Multiply` PermuteCasts
+   (+7/LAYER — all 16) that ours LACKS ENTIRELY, while
+   our side carries the scattered composed-name
+   products (`...branches_concat_to_conv_permute_cast_in/
+   out`, `...MatMulconcat_reshape_0reshape_out` — the
+   concat-branch and matmul-reshape marshalling chains)
+   plus 22 BARE-LOC GenericReshapes (the loc-less
+   product class again). The tails are the same
+   BT20-37 marshalling band's fingerprint — more
+   per-layer marshalling ops on the ref, differently
+   stamped.
+
 4. **THE BLOB**: unchanged by construction — the round
    touched the transcript instrument and the analysis
    scripts only. The corpus gate 10/10 re-verified on
@@ -2789,6 +2811,13 @@ bash scripts/mem-gate.sh python3 scripts/lfm-r26-nndma-shape-locs.py \
                                           # (6 layers) vs our bare input-0-CMX;
                                           # SDPA attention_full; Multiply_3 vs
                                           # Multiply_2+Multiply_3
+bash scripts/mem-gate.sh python3 scripts/lfm-r26-tail-base-locs.py \
+    ~/.cache/zeolite/refdump/lfm/r24-ref-band.ir "Before WrapIntoAsyncRegions" \
+    ~/.cache/zeolite/refdump/lfm/r24-ours-band-bt37.ir
+                                          # the PermuteCast/Reshape tails under
+                                          # the base-loc rule: the SDPA +11/layer
+                                          # and Multiply +7/layer ref-only classes
+                                          # vs our composed-name + bare-loc products
 ```
 
 Gates round 26 (the final tree): `vpux_gate_check` 10/10 (the corpus
