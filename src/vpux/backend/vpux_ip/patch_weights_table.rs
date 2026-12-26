@@ -573,9 +573,34 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // addresses made the identities equal while the KERNEL sections
     // differed (the golden's 10 distinct kernel hashes vs ours 8, the
     // two blobs' readers re-pointed at the surviving product).
-    let base_key =
-        crate::vpux::passes::canonicalizer::content_identity_of(ctx, table_const, usize::MAX)
-            .unwrap_or_else(|| Attribute::Opaque(format!("op{}", table_const.0)));
+    //
+    // LFM ROUND 33 (the one-table residue, −32,768 B): the base key
+    // PREFERS the source's RECORDED CHAIN (content_attr_of — the
+    // folder's own ContentAttr-equality key) and falls back to the
+    // byte identity ONLY for chainless sources. The reference's
+    // product identity is the SOURCE'S FULL CONTENTATTR with the
+    // relocate transform appended (patch_weights_table.cpp:145-153),
+    // and the OperationFolder merges products on the FULL-CHAIN
+    // equality — two sources whose PATCHED WINDOWS are byte-equal but
+    // whose chains differ NEVER merge in the reference: the golden's
+    // [2048,1,1,4] population is 40 consts (10 plain conv tables +
+    // 30 FFN SubView products) including the weightsPtr=98304 PAIR —
+    // cst_2946 (the plain [2048] conv table shared by the
+    // {L0.M2, L1.M3, L4.M3, L15.M3} chains) AND cst_2974 (the
+    // layers.15.feed_forward table as SubView<[0,0,0,0],[2048,1,1,4]>
+    // of its [8192,1,1,4] base — same serialized 32,768-B bytes, a
+    // DISTINCT ContentAttr chain). The byte-only key merged the pair
+    // (ours 39 consts, 3,112 pool slots vs the golden's 40/3,113 —
+    // the missing early-copy slot at pool 1,311,232); the chain arm
+    // restores the reference's partition. The chainless arms keep the
+    // recorded behavior: the DS golden's ~26-reader fused table (the
+    // r21 pin — fused sources carry no content_attr) and the LFM
+    // temporal-kernel blobs (r29: the full-payload byte window).
+    let base_key = crate::vpux::passes::canonicalizer::content_attr_of(ctx, table_const)
+        .or_else(|| {
+            crate::vpux::passes::canonicalizer::content_identity_of(ctx, table_const, usize::MAX)
+        })
+        .unwrap_or_else(|| Attribute::Opaque(format!("op{}", table_const.0)));
     // THE SIZE TERM: the reference's `weightsTableSize` param is the
     // STANDALONE table's own extent (getWeightTableSize's unfused arm
     // — the type's total size); this substrate's fused-blob arithmetic

@@ -3834,3 +3834,158 @@ fingerprint; (2) THE ONE-TABLE MERGE-SET RESIDUE (the −32,768: ours
 DOWNSTREAM of (1) through the buffer addresses); (3) THE SIZE-EQUAL
 PID/ADDRESS CASCADE (the 8 content-only sections); (4) the residual
 view-loc classes (unchanged).
+
+## (aw) Round 33 — THE SEVEN PRICES PINNED (BOTH instruments agree; the FA-exit schedule matches the reference POSITION-FOR-POSITION over all 9,143 execs) + THE PROMOTION MECHANISM FOUND (optimizeDataOpsSpills — the candidates ARE observable, as the promoted originals' end−begin) + THE ONE-TABLE ROOT CLOSED (the patch-product CSE identity: the chain form, not the byte window — the blob reaches the GOLDEN'S EXACT SIZE for the first time, 1,060,055,904 B) + THE REMAINING RESIDUE (ONE content class: the SDPA new_group_mul table's 512 CMX ptrs, +0x5C00 — the size-equal pid/address cascade).
+
+1. **THE PROMOTION MECHANISM (the round's first find, cited)**: the
+   seven candidates are NOT unobservable — the spill optimizer
+   REDIRECTS them. optimizeDataOpsSpills
+   (feasible_memory_scheduler_spilling.cpp:720-956) removes a spilled
+   data-op's original entry + the next spill-write and PROMOTES the
+   spill-read entry over the original (:938-956 — `opType_ :=` the
+   original's, the input resources moved), so the ORIGINAL exec
+   (async-deps-index < 9,090, NO spillId, its own cycleCost attr)
+   carries the spill-read's spilledOperationCycleCost-priced duration
+   as (end − begin) — the r33 signature: duration ≠ attr on a
+   const→CMX fetch.
+
+2. **THE PRICES (both instruments)**: (b) the reference's OWN After-FA
+   emission — the five [8,64,1,1,4]si32 SDPA output-matmul
+   weights-table fetches (idx 427/1544/1912/2280/2650 — layers
+   2/8/10/12/14) each dur=83 (attr 1,681); the two [1,8,384,64]f16
+   present-KV stagings (idx 4076/4077 — the "f32" label in the r32
+   tail was a mislabel) dur=21,453 (attr 23,051); the sixth table
+   (idx 985, layer 5) keeps dur==attr (never promoted); (a) THE ORACLE
+   HARNESS — `scripts/lfm-r33-dma-oracle.cpp`, a getDMACost harness
+   over the reference's OWN VPUNN static libs (thirdparty/vpucostmodel
+   @ the pinned checkout — the same libs libopenvino_intel_npu_
+   compiler.so links) + its OWN embedded COST_MODEL_4_0 (888,168 B),
+   replicating spilledOperationCycleCost 1:1 (E#228695's CMX_TO_CMX →
+   the contiguous path → `costModel->DMA(VPU_4_0, t, t, CMX, CMX)`):
+   **ALL NINE CHECKS PASS** — the five r32 classes (29/34/83/251/4045),
+   the two new classes (8,192 B → 83; 393,216 B → 21,453), and the two
+   attr DDR→CMX prices (1,681/23,051 — the +1,598 DRAM penalty, the
+   same delta in both classes). The VPUNN form citations:
+   getVPUNNTensor (cost_model_utils.cpp:38-48) maps rank≥4 shapes to
+   {W,H,C,N} over the LAST FOUR dims (the table's 5th dim DROPS,
+   E#160854/E#217862) and getVPUNNWorkloadElementType
+   (cost_model.cpp:382-398) maps si32 → BFLOAT16 on VPU_4_0 (the
+   legacy weight-table workaround) — so the 8,192-B si32 class prices
+   as the 1,024-B BF16 transfer, the SAME 83 as the [32,16,1,1]f16
+   class. Landed: the two rows in docs/data/census/lfm-spill-costs.tsv
+   (8192→83, 393216→21453) + the `lfm_spill_cost_table_shape` test
+   (5→7 rows).
+
+3. **THE SCHEDULE CONVERGES**: the FA-exit schedule now matches the
+   reference POSITION-FOR-POSITION over ALL 9,143 execs
+   (scripts/lfm-r32-fa-schedule.py: "THE SCHEDULES MATCH" — the r32
+   first divergence at exec[1286] GONE; the miss-lines 7→0; the
+   begins' −82-cycle offsets closed). The SS-entry barriers stay at
+   the pin (4,028). **The blob stayed byte-identical to r32g
+   (1,060,023,136) — PROVING the one-table residue was NOT
+   schedule-downstream** (the r32 hypothesis refuted by evidence).
+
+4. **THE ONE-TABLE ROOT (the −32,768 closed)**: the pool census
+   decomposed the residue to (i) ONE 32,768-B content class ours-1×/
+   gold-2× and (ii) ONE 8,192-B address-differing pair. The golden
+   carries 40 [2048,1,1,4]si32 RelocateWeightsTable consts (10 plain
+   conv + 30 FFN-SubView products) including the weightsPtr=98,304
+   PAIR — `%cst_2946` (the plain [2048] conv table, shared by the
+   {L0.M2, L1.M3, L4.M3, L15.M3} chains) AND `%cst_2974` (the
+   layers.15.feed_forward table as
+   `SubView<[0,0,0,0],[2048,1,1,4]>` of its [8192,1,1,4] base — the
+   SAME serialized 32,768-B bytes, a DISTINCT ContentAttr chain);
+   ours had 39 (the byte-window CSE key merged the pair — our
+   fold_const_subview materializes the window payload, byte-equal to
+   the conv table's). THE FIX (patch_weights_table.rs): the patch
+   product's base key now PREFERS the source's RECORDED CHAIN
+   (`content_attr_of` — the folder's own ContentAttr-equality key,
+   the reference's patch_weights_table.cpp:145-153 composition) and
+   falls back to the byte identity ONLY for chainless sources (the
+   DS r21 fused-table pin and the LFM r29 temporal-kernel blobs keep
+   their recorded behavior). THE CONVERGENCE: the blob
+   1,060,023,136 → **1,060,055,904 B — the golden's EXACT size for
+   the first time**; the pool 3,112 → 3,113 slots == the golden's,
+   slot-for-slot IDENTICAL content classes except one; buffer.Constant
+   SIZE-EXACT (1,054,725,760); all 9 remaining DIFF sections
+   SIZE-EQUAL.
+
+5. **THE REMAINING RESIDUE (ONE content class, named)**: the
+   [8,64,1,1,4]si32 layers.2 SDPA
+   `attention_full.output_matmul.new_group_mul` table (pool offset
+   270,297,664 BOTH sides) — 512 consecutive {ptr, mask, 1.0f, 0}
+   entries wrapping 2,304-B CMX windows: ours spanning
+   [0x5a000..0x179700], the golden [0x54400..0x173b00] — the WHOLE
+   512×2,304 staging chain sits **+0x5C00 (23,552 B)** higher on
+   ours. Everything downstream (task.dpu.invariant/variant,
+   task.dma.0.0, shave.params, MetadataSection, perf.metrics, the two
+   rela.task.dma mirrors) is the size-equal pid/address cascade of
+   that one shift. The next instrument: the mem-kind-aware CMX alloc
+   census (the ZEOLITE_DEBUG_CMX probe currently prints shape+elem
+   only — extend it with the memory kind, then diff the allocation
+   streams against the golden's r17-ref-final.ir DeclareBuffer
+   offsets to name the allocation event whose hole choice differs).
+
+## (ax) Reproduce (round 33)
+
+```
+# THE ORACLE HARNESS (the reference's own VPUNN libs + its embedded 4.0 model)
+B=~/Code/github.com/openvinotoolkit/npu_compiler/build-x86_64/Release/thirdparty/vpucostmodel
+V=~/Code/github.com/openvinotoolkit/npu_compiler/thirdparty/vpucostmodel
+F=~/Code/github.com/openvinotoolkit/npu_compiler/build-x86_64/Release/_deps/flatbuffers-src/include
+g++ -std=c++17 -O2 -DNDEBUG -fsigned-char \
+    -I$V/include -I$B/include -I$F \
+    -I$B/../../src/vpux_compiler/include/vpux/compiler/dialect/VPU/generated \
+    -o /tmp/opencode/lfm-r33-dma-oracle scripts/lfm-r33-dma-oracle.cpp \
+    -Wl,--start-group $B/lib/libnpu_costmodel.a $B/lib/libvpunn_vpu.a \
+    $B/lib/libvpunn_inference.a $B/lib/libvpunn_kernels.a $B/lib/libvpunn_core.a \
+    $B/lib/libblas.a $B/lib/libflatbuffers.a $B/lib/libvpunn_shave.a \
+    $B/lib/libvpunn_optimization.a $B/lib/libvpunn_common_settings.a \
+    $B/lib/libvpunn_http_client.a -Wl,--end-group -lpthread
+bash scripts/mem-gate.sh /tmp/opencode/lfm-r33-dma-oracle
+                                  # ALL NINE CHECKS PASS: 29/34/83/251/4045
+                                  # + 83/21453 + the attr pair 1681/23051
+# THE SCHEDULE MATCH (the seven prices landed)
+bash scripts/mem-gate.sh python3 scripts/lfm-r32-fa-schedule.py \
+    ~/.cache/zeolite/refdump/lfm/ref-after-fa.ir \
+    ~/.cache/zeolite/refdump/lfm/r33d-bt42.ir
+                                  # REF 9143 OURS 9143 — THE SCHEDULES MATCH
+# THE LEDGER (the patch-identity fix landed)
+bash scripts/mem-gate.sh ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r33d.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # DIFFER size-exact: 1,060,055,904 == golden;
+                                  # 9 SIZE-EQUAL content sections
+# THE POOL (slot-for-slot)
+bash scripts/mem-gate.sh python3 scripts/lfm-pool-slots.py \
+    ~/.cache/zeolite/refdump/lfm/r33d.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 3113 == 3113 slots; ONE ours-only class =
+                                  # the new_group_mul table @270,297,664 (the
+                                  # +0x5C00 CMX ptr class)
+# THE GOLDEN'S 40-TABLE CENSUS (the merge pair)
+grep -a "= const.Declare memref<2048x1x1x4xsi32" \
+    ~/.cache/zeolite/refdump/lfm/r17-ref-final.ir | grep -c "#const.SubView"
+                                  # 30 (ours 29 pre-fix) + 10 plain
+```
+
+Gates round 33 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**
+(783.67 s); the ds_shave_exit_gate **IDENTICAL** (822.92 s); the lib
+suite 1,338 passed 0 failed (`lfm_spill_cost_table_shape` 7 rows,
+`patch_weights_table` 7/7); `cargo fmt --all --check` clean; the LFM
+walk determinism byte-identical (the r33d/r33e pair, sha `45faa3d2…`).
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
++0x5C00 CMX SHIFT — the [8,64,1,1,4]si32 new_group_mul table's 512
+wrapped 2,304-B windows sit 23,552 B higher on ours
+([0x5a000..0x179700] vs the golden's [0x54400..0x173b00]): extend the
+ZEOLITE_DEBUG_CMX probe with the memory kind + the defining-op
+identity and diff the allocation streams against the golden's
+r17-ref-final.ir DeclareBuffer offsets — name the allocation event
+whose hole choice differs; (2) THE READER-ASSIGNMENT CLASS (the
+rela.task.dma.0.0 divergence at +5,320 — which copy of a duplicated
+table each task reads); (3) the residual view-loc classes
+(unchanged).
+
+
