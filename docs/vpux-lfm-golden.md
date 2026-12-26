@@ -4139,15 +4139,23 @@ bash scripts/lfm-r34-ref-trace.sh r34-ref-sched 21600
 ```
 
 THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
-READER-ASSIGNMENT ROOT — the duplicated-const copy wiring (the
-[1,1,1,3072]U8 new_group_mul tables at the window head + the
-163,840-B fused blobs' +5 shift): the reader-census diff (both sides'
-DMA const-inputs by list position) names the first task whose operand
-points at a different copy; the candidate mechanism is the CSE/fold
-RAUW direction (which duplicate survives and which uses re-point —
-the OperationFolder's insertion order vs ours); (2) the DPU/rela pid
-cascade closes with it; (3) the residual view-loc classes (the
-[64,1,1,16]U8/[64,1,1,128]I1 mask class + the [512]/[32,16,1,1]
-swizzle-flatness class — form-only).
+READER-ASSIGNMENT ROOT — now SHARPENED by the r34 reader decode: the
+divergence is an ADJACENT TASK-LIST SWAP of two IDENTICAL-RECORD DMA
+tasks (the SDPA table-fetch twins): the task.dma.0.0 records are
+byte-exact on both sides, but the task at record 2,570's src
+(+168) reads slot 358,971,008 on ours where the golden's task 2,570
+reads 358,974,080 — and the golden's task 2,571 (+152) reads
+358,971,008 — OUR pair of reads is shifted by one task; the
+FA-exit exec schedules match position-for-position, so the swap
+enters in the BARRIER BAND's task ordering (BT83-86 —
+BarrierOptimization/SimplifySchedule — or the DMA-list assembly);
+the pool window [489..2535] is its first-read-order cascade; (2)
+the DPU/rela pid cascade (task.dpu.invariant 176 B, task.dpu.variant
+40 B, MetadataSection 692 B, perf.metrics 79 B) closes with it; (3)
+the residual view-loc classes (the [64,1,1,16]U8/[64,1,1,128]I1 mask
+class + the [512]/[32,16,1,1] swizzle-flatness class — form-only).
+THE ORACLE: the reference's own scheduler trace
+(refdump/lfm/r34-ref-sched.log — the feasible-memory-scheduler-
+allocator LOG_TRACE, still capturing under its 6-h timeout).
 
 
