@@ -528,9 +528,13 @@ impl<'a> SchedulerOpModel for IrSchedulerModel<'a> {
     }
     /// spilledOperationCycleCost (cpp:430-460) — getDMACost over the
     /// spilled buffer: the reference prices every spill write/read
-    /// through the closed libvpu_cost_model; the LFM ROUND 32 pin
+    /// through the closed libvpu_cost_model; the LFM ROUND 32 + 33 pin
     /// (docs/data/census/lfm-spill-costs.tsv) carries the reference's
-    /// own observed costs per transferred byte count. The pricing
+    /// own observed costs per transferred byte count — the 53
+    /// FA-inserted spill execs (r32) plus the seven PROMOTED spill
+    /// candidates (r33, optimizeDataOpsSpills spilling.cpp:938-956),
+    /// cross-confirmed by the reference's own VPUNN library
+    /// (scripts/lfm-r33-dma-oracle.cpp). The pricing
     /// direction for non-multi-cluster buffers is the FIXED cheaper
     /// class (cpp:439-449 — only SEGMENTED/OVERLAPPED distributed
     /// buffers take their real direction; this substrate carries
@@ -1536,20 +1540,33 @@ impl Pass for FeasibleAllocationPass {
 mod tests {
     use super::*;
 
-    /// The LFM round-32 spill-cost pin: the table's five byte-classes —
+    /// The LFM round-32/33 spill-cost pin: the table's seven byte-classes —
     /// the reference's own After-FA (end - begin) per spill exec
     /// (spilledOperationCycleCost -> getDMACost, the closed
-    /// libvpu_cost_model). The byte counts are the raw shape×elem
-    /// sizes of the reference's five spill families: [1,1,1,1]f16 /
-    /// [1,1,1,64]f16 (the rotary) / [32,16,1,1]f16 (the SDPA
-    /// scale-const re-staging) / [1,16,16,8]f16 (Add_1) /
-    /// [1,32,1,1152]f16 (the SDPA window products).
+    /// libvpu_cost_model). The round-32 five: the raw shape×elem sizes of
+    /// the reference's five spill families: [1,1,1,1]f16 / [1,1,1,64]f16
+    /// (the rotary) / [32,16,1,1]f16 (the SDPA scale-const re-staging) /
+    /// [1,16,16,8]f16 (Add_1) / [1,32,1,1152]f16 (the SDPA window
+    /// products). The round-33 two: the PROMOTED spill candidates
+    /// (optimizeDataOpsSpills spilling.cpp:938-956 — the [8,64,1,1,4]si32
+    /// SDPA weights tables x5 + the [1,8,384,64]f16 present-KV stagings
+    /// x2), cross-confirmed by both instruments: the ref's After-FA
+    /// (end - begin) and the ref's own VPUNN library
+    /// (scripts/lfm-r33-dma-oracle.cpp).
     #[test]
     fn lfm_spill_cost_table_shape() {
         let table = lfm_spill_cost_table();
         assert_eq!(
             table,
-            vec![(2, 29), (128, 34), (1024, 83), (4096, 251), (73728, 4045)],
+            vec![
+                (2, 29),
+                (128, 34),
+                (1024, 83),
+                (4096, 251),
+                (73728, 4045),
+                (8192, 83),
+                (393216, 21453),
+            ],
             "the pinned LFM spill-DMA costs"
         );
         // the guard's other half: the r30 column is the full 9,090-row
