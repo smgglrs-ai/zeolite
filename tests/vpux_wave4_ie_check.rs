@@ -1356,10 +1356,14 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // chain; the mask-window marshalling root) = 161
     // LFM ROUND 8 (3c41a86): + IE.insert-reorder-between-layer-and-
     // concat (member 209 — the state-ring NHWC marshalling sandwich,
-    // buildAdjustLayoutPipeline's enableForceZMajorConcat site) = 162.
+    // buildAdjustLayoutPipeline's enableForceZMajorConcat site) = 162
+    // LFM ROUND 37: + IE.adapt-odu-permute (the arch40xx
+    // buildFinalTransformationPipeline's FIRST member, :122 — the
+    // LayerWithPermuteInterface outputs' ODU-benefit order stamp + the
+    // restoring PermuteCast; the conv-state MaxPool NWCH class) = 163.
     // NB: the r6/r8 rounds ran only the lib suite + the blob walls, so
-    // this pin went stale until the r36 full-default-suite run.
-    assert_eq!(translated, 162, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // that pin went stale until the r36 full-default-suite run.
+    assert_eq!(translated, 163, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
