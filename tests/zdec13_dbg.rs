@@ -99,7 +99,7 @@ fn zdec13_op_order_per_stage() {
     let xml = std::fs::read(dir.join("zdec2.xml")).expect("xml");
     let bin = std::fs::read(dir.join("zdec2.bin")).expect("bin");
     let model = read_model(&xml, &bin).expect("read_model");
-    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     std::fs::write(

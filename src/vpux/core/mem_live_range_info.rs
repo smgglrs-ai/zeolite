@@ -169,6 +169,18 @@ pub fn get_layer_outputs(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
     }
 }
 
+/// The VPUIP_TaskOp-derived DMA family (ops.td:44-62 — the TaskOp class
+/// attaches `DeclareOpInterfaceMethods<VPUIP_LayerOpInterface>` to every
+/// derived op, so the whole family are LayerOpInterface members the
+/// MemLiveRangeInfo exec arm filters on; the three spellings our
+/// substrate stamps for the Op-suffixed .td mnemonics follow
+/// ops.rs::ASYNC_LAYER_OPS). LFM ROUND 36: the wave-6 list carried only
+/// 8 of the 16 kinds — the missing ExpandDMA made the Convert-spill
+/// read-back exec (an ExpandDMA-only body) invisible to the scan:
+/// its used-buffers entry stayed empty, the driver skipped it, the
+/// spilled [1,1,1,1] buffer's last use never registered, and it held
+/// the DDR frontier tip for the whole walk (+64 over the golden's
+/// entire tail — the r35 (bb) window-reuse pair).
 fn is_dma_task(ctx: &IrContext, op: OpId) -> bool {
     let n = &ctx.op(op).name;
     if n.dialect != "VPUIP" {
@@ -176,13 +188,23 @@ fn is_dma_task(ctx: &IrContext, op: OpId) -> bool {
     }
     matches!(
         n.op.as_str(),
-        "NNDMA"
-            | "PermuteDMA"
-            | "GatherDMA"
-            | "ConvertDMA"
-            | "SyncDMA"
-            | "PerAxisTileDMA"
-            | "ReadOnlyDMA"
+        "NNDMA"              // ops.td:68
+            | "PermuteDMA"   // ops.td:167
+            | "GatherDMA"    // ops.td:232
+            | "ConvertDMA"   // ops.td:329
+            | "DecompressDMA" // ops.td:392 (VPUIP_DecompressDMAOp)
+            | "CompressDMA"  // ops.td:480 (VPUIP_CompressDMAOp)
+            | "SyncDMA"      // ops.td:553
+            | "ReadOnlyDMA"  // ops.td:602
+            | "SpaceToDepthDMA" // ops.td:1319
+            | "PerAxisTileDMA"  // ops.td:1382
+            | "DepthToSpaceDMA" // ops.td:1445
+            | "ExpandDMA"    // ops.td:2316
+            | "UpsamplingDMA" // ops.td:2380 (VPUIP_UpsamplingDMAOp)
+            | "BarProgDMA"   // ops.td:2651
+            | "FetchDMA"     // ops.td:2702
+            | "EnqueueDMA"   // ops.td:2753
+            | "SkipDMA" // ops.td:2804
     )
 }
 

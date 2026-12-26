@@ -40,7 +40,7 @@ fn emit_gqa_ctx_before(stop_at: &str) -> zeolite::vpux::ir::IrContext {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in stages() {
@@ -165,7 +165,7 @@ fn gqa10_wiring_per_tail_pass() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in stages() {

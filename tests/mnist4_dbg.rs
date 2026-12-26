@@ -297,7 +297,7 @@ fn mnist4_nce_operand_chains() {
     let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
     let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages = build_stages_pub();
@@ -376,7 +376,7 @@ fn mnist4_tail_task_order_trace() {
     let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
     let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn zeolite::vpux::passes::Pass>> = vec![
@@ -622,7 +622,7 @@ fn mnist4_compile_perf() {
     for _ in 0..7 {
         let t0 = std::time::Instant::now();
         let model = read_model(&xml, &bin).unwrap();
-        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
         let mut ctx = module.to_substrate();
         let pc = PassContext::default();
         let mut stages = build_stages_pub();

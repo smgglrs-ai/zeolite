@@ -65,7 +65,7 @@ fn run_front_chain(name: &str) -> (IrContext, IeModule<'static>) {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
     let model = read_model(&xml, &bin).expect("read_model");
-    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn Pass>> = vec![
@@ -353,7 +353,7 @@ fn zdec10_gqa_copies_at_parallel_position() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in gqa_stages::stages() {

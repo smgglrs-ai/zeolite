@@ -202,6 +202,18 @@ pub fn run_linear_scan(
         let cycle_begin = get_async_execute_cycle_begin(ctx, exec_op);
         let cycle_end = get_async_execute_cycle_end(ctx, exec_op);
 
+        // LFM r36 (ZEOLITE_PART_TRACE): the exec marker — the scan's
+        // processing position, the schedule attrs, and the loc; every
+        // alloc/free line up to the next marker belongs to this exec's
+        // bucket drain + batch.
+        {
+            let op_index = AsyncDepsInfo::get_index(ctx, exec_op);
+            let loc = ctx.op(exec_op).loc.clone().unwrap_or_default();
+            crate::vpux::core::linear_scan::part_trace(&format!(
+                "exec {op_index} {cycle_begin} {cycle_end} {loc}"
+            ));
+        }
+
         // :165-180 — free the dead-by-cycle buckets (or everything
         // when the current set cannot fit)
         let used_bufs = live_range_info.get_used_buffers(exec_op);
@@ -248,6 +260,23 @@ pub fn run_linear_scan(
         if !buffers.is_empty() {
             free_dead_buffers(&mut scan, &buffers);
         }
+    }
+
+    // LFM r36 (ZEOLITE_PART_TRACE): the scan-end manifest — every
+    // allocated buffer's (ValueId, addr, size, loc, type), joined to the
+    // exec markers above by ValueId. The gold-side comparison surface is
+    // the final-IR DeclareBuffer table (r17-ref-final.ir).
+    for (&val, &addr) in scan.handler().allocated_entries() {
+        let size = scan.handler().get_size(val);
+        let loc = ctx
+            .defining_op(val)
+            .and_then(|d| ctx.op(d).loc.clone())
+            .unwrap_or_default();
+        let ty = ctx.value_type(val);
+        crate::vpux::core::linear_scan::part_trace(&format!(
+            "final v{val:?} {addr} {size} {loc} {:?}x{:?}",
+            ty.shape.0, ty.elem_type
+        ));
     }
 
     (scan.handler().clone(), scheduled_ops_resources)

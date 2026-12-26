@@ -4316,4 +4316,173 @@ pid/ptr cascade (task.dpu.invariant/variant, MetadataSection,
 perf.metrics, the two rela mirrors) closes with it — THE CAMPAIGN'S
 LAST CLASS.
 
+## (bc) Round 36 — THE DDR-SCAN ROOT CLOSED — AND IT WAS `is_dma_task`'S
+MISSING `ExpandDMA`, NOT THE SCAN'S OWN ORDER (the request list, the
+exec order, and the scan itself were already 1:1; the missing
+LayerOpInterface member made the scan DEAF to the spilled buffers' last
+uses): **THE LEDGER 6 → 2 DIFF sections** — rela.task.dma.0.0,
+rela.task.dma.0.1 (+64 × 1,338 GONE, +229,440 × 65 GONE), MetadataSection
+and perf.metrics all closed; task.dpu.invariant/variant collapsed to a
+29-B/11-B residue that is ONE DIFFERENT class (the marshalling-order
+form pair, (bd)).
+
+1. **THE INSTRUMENT** (the round's first move — the r35e trace extended
+   with the ValueId per alloc/free, per-exec markers carrying the
+   schedule attrs + loc, and a scan-end `final v<id> <addr> <size>
+   <loc> <type>` manifest; probe-neutral: the walk stays byte-identical,
+   sha 1e0f9cbf…): the DDR substream (the >4e9 gap-sum events, 172
+   allocs = the [BT 44] −172 memref.alloc census) pinned the pair
+   exactly — our `alloc 14980096 2` (v34350,
+   `layers.0.conv/aten::mul/Convert.converted_to_f16.output-DDR`) at
+   exec cycle 10,871,334 and `alloc 14980160 12288` (v34354, the
+   in_proj staging) at cycle 11,328,913 — **with NO free of v34350
+   between them: the 2-B buffer NEVER DIES in our scan**. The gold's
+   chain (its own FA-exit dump, ref-after-fa.ir): the Convert's
+   write-DMA exec (idx 3323, cycles 10,871,334..10,872,961), its
+   read-back ExpandDMA exec (idx 3324, 10,872,961..10,874,588,
+   pads_end=[0,15,0,0] — the r21 BT3 product), then the staging's
+   first use (idx 3404, cycle 11,328,913) reuses the freed tip. THE
+   GOLD'S [1,1,1,1] AND [1,6144,1] SHARE 14,980,096 BECAUSE THE
+   CONVERT DIES FIRST.
+
+2. **THE ROOT** (mem_live_range_info.rs:172 `is_dma_task`): our
+   LayerOp filter carried 8 of the 16 VPUIP_TaskOp-derived DMA kinds —
+   `ExpandDMA` was missing. The read-back exec's body is an
+   ExpandDMA ONLY: with the filter blind to it the exec has no
+   "layer op", `_opInputBuffersMap` stays empty, the driver skips the
+   exec (`inputBuffers.empty() && outputBuffers.empty()`), and
+   `getFreeBuffers` never runs for it — the Convert's user count never
+   drops to zero, it never enters a free bucket, and it holds the
+   frontier tip for the whole walk (+64 over the entire tail; the
+   never-freed junk also pushed the [1,16x16x1024] w1-staging bases
+   past the 14.75-MB region — the +229,440 class was the SAME root's
+   cascade). The C++ is unambiguous: `VPUIP_TaskOp` (ops.td:44-62)
+   attaches `DeclareOpInterfaceMethods<VPUIP_LayerOpInterface>` to
+   EVERY derived op — NNDMA, PermuteDMA, GatherDMA, ConvertDMA,
+   DecompressDMA, CompressDMA, SyncDMA, ReadOnlyDMA, SpaceToDepthDMA,
+   PerAxisTileDMA, DepthToSpaceDMA, ExpandDMA, UpsamplingDMA,
+   BarProgDMA, FetchDMA, EnqueueDMA, SkipDMA — and the
+   MemLiveRangeInfo exec arm filters on exactly that interface
+   (mem_live_range_info.cpp:62-79). The r21 round already learned this
+   for the FA's own lists (feasible_allocation.rs:185-230 — "the
+   scheduler's layer-op walks must see it"); the DDR scan's copy was
+   the same gap uncaught because no gated graph drove an
+   ExpandDMA-read DDR buffer through StaticAllocationDDR before the
+   LFM. FIXED 1:1 (the full 16-kind table with the ops.td citations;
+   `is_layer_op`/`get_inputs_sanitized`/`get_layer_outputs` all key on
+   it).
+
+3. **THE +229,440 CLASS, DECODED BEFORE THE FIX** (the alloc-table
+   match, the [1x4096x1,1]F16 census): the 1,024 DDR staging windows
+   (the `feed_forward.w12Fov_ext3A3Alinear2FMatMul` per-tile views, 64
+   × 16 layers) are views over 16 [1,16,16,1024]F16 bases (524,288 B).
+   The gold places layer 15's base at 14,750,720 (its own slot, the
+   pre-pair tip) and layers 0-14's at 14,980,096; ours placed ALL 16 at
+   14,980,160 (+64). The gold's 28-slot head region [14,750,720,
+   14,980,096) exists because layer 15's base is allocated EARLY —
+   the interleaved-reuse band the never-freed buffers pushed ours out
+   of. Both relocation classes closed with the one fix.
+
+4. **THE MetadataSection RESIDUE — the buildOVResults snapshot** (the
+   second root, found while decomposing the post-fix residue): the
+   netdesc's OVNode tensor_names for the 10 `cache_params.present.
+   conv.N` outputs carried ours `["270","cache_params.present.conv.0",
+   "new_conv_state.1"]` vs the gold `["cache_params.present.conv.0",
+   "conv_state.1"]` — the xml's OWN names on two different ports (the
+   `aten::copy_/Broadcast` output port 2 = the gold's set; the window
+   Slice's port 5 = ours). The reference reads the names from the
+   buildOVResults PRE-PASS snapshot (IE.cpp:6628-6653 — each Result
+   copied onto a fake Parameter BEFORE `runNGraphPasses`,
+   compiler.cpp:769; addNetworkInfoOp reads the snapshot, IE.cpp:6476),
+   so the nop-eliminated Broadcast's port names survive; ours
+   recomputed the union (the DS-pinned semantics — still right) over
+   the POST-pass producer and picked up the Slice's names. FIXED 1:1:
+   `ie::build_ov_results` (the pre-pass name snapshot, the same union
+   formula frozen at deserialization state) threaded through
+   `import_network` as the `originalResults` parameter at every
+   pass-running call site (vpux-dsie, vpux-walk, vpux-ngraph); the
+   no-pass paths pass None.
+
+5. **THE perf.metrics PIN** (the honest-boundary protocol's LFM arm —
+   the DS/qwen precedent): the LFM2.5-1.2B golden's own ticks
+   ([[1391550;5],[1138541;5],[963380;5],[834930;5],[736703;5]],
+   activity_factor 0x3ccee089; the ELF section at offset
+   1,059,713,328, size 320), keyed on the campaign namespace path
+   token (the qwen form).
+
+6. **THE CONVERGENCE, MEASURED** (r36c/r36d, byte-identical, sha
+   f208f09e…, 198.8 s at 4,122 MB RSS): the blob 1,060,055,904 B (the
+   golden's exact size); **vpux-diff 6 → 2 DIFF sections** — both
+   rela.task.dma queues FULLY IDENTICAL (the reader census: ZERO
+   diverging records on both queues — the (ba) class closed to the
+   byte), MetadataSection IDENTICAL, perf.metrics IDENTICAL; the dpu
+   sections' divergence collapsed 176 → 29 B / 40 → 11 B (the pid/ptr
+   cascade WAS the DDR class).
+
+## (bd) The remaining 2 DIFF sections — ONE class, named and
+instrumented (scripts/lfm-r36-dpu-residue.py — the per-record field
+decode + the task→loc join against the BT99 dump):
+
+1. **THE SDPA SHAPE-FORM TASK** (invariant 2,851 = `layers.14.
+   self_attn/…/ScaledDotProductAttention.attention_full…`): the
+   tensor_size/te_dim fields carry ours (W=288,H=4,C=32) vs the gold
+   (W=1,H=32,C=1152) — THE r32-NAMED RESIDUAL FORM PAIR ([1,32,4,288]
+   ours vs [1,1152,32,1] gold, same 73,728 B) reaching a DPU record.
+   The variant side (record 5,341) carries the matching
+   workload_size/te_end fields. ROOT CLASS: the SDPA q-prep
+   marshalling's dims form — a translation divergence in the
+   marshalling band (NOT the DDR scan; the buffer's byte window and
+   address are IDENTICAL on both sides).
+
+2. **THE to_maxpool ODU PERMUTATION** (invariants 3,056-3,075 = the
+   `conv/aten::cat/Concat.reorder_output.reorder_out.to_maxpool`
+   tasks, 2 per conv layer × 10 layers): odu_cfg byte +99 — the
+   configurePermuteMode bits (27-29): ours NCHW (5) vs the gold
+   NWCH (2). The conv-state READ marshalling's output ORDER differs —
+   the same marshalling-order family as (1).
+
+Both are the MARSHALLING-ORDER/FORM class — the state-ring and SDPA
+bands' dims-form decisions (the r18/r31 marshalling surfaces). THE
+CAMPAIGN'S NEXT (and last) SURFACE: the reorder orders of the
+to_maxpool output band + the SDPA q-prep staging form.
+
+Reproduce (round 36):
+```
+bash scripts/mem-gate.sh python3 scripts/lfm-r36-dpu-residue.py \
+    ~/.cache/zeolite/refdump/lfm/r36c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob \
+    ~/.cache/zeolite/refdump/lfm/r36d
+                                  # THE RESIDUE CENSUS: the two dpu
+                                  # sections' 22 diverging records,
+                                  # field-decoded + loc-joined
+bash scripts/heavy-run.sh 6G ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r36c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 2 DIFF sections (was 6): the dpu
+                                  # invariant/variant residue only
+# THE INSTRUMENT (the exec-marked DDR trace): ZEOLITE_PART_TRACE=<path>
+#   — the alloc/free lines carry v<ValueId>, the driver prints per-exec
+#   markers (deps-index + cycles + loc) and a scan-end final manifest
+#   (r36a-part-trace.txt is the committed-form example)
+# THE EXPANDDMA FIX: src/vpux/core/mem_live_range_info.rs is_dma_task —
+#   the 16-kind VPUIP_TaskOp table (ops.td:44-62)
+# THE SNAPSHOT: src/vpux/frontend/ie.rs build_ov_results (IE.cpp:6628-
+#   6653, compiler.cpp:769)
+```
+
+GATES round 36 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT, run twice — the ExpandDMA table and the
+snapshot are corpus-neutral); the qwen full-blob gate IDENTICAL (1
+passed, 862.50 s — the qwen graph's ExpandDMA-read DDR buffer and its
+nop-eliminated Results were both already benign: the walk's packing and
+names unchanged); the ds_shave_exit_gate IDENTICAL (1 passed, 876.31 s
+— the DS graph has no ExpandDMA and its Results' producers survive the
+passes, so both fixes are structural no-ops there); the full default
+suite green (75 suites — one swz_probe_writes_the_file
+parallel-contention flake on the first full run, the r34/r35-documented
+class: isolated rerun green, the full `--lib` rerun 1,341/0); `cargo
+fmt --all --check` clean; the
+LFM walk determinism r36c == r36d byte-identical (sha `f208f09e…`,
+198.8 s at 4,122 MB RSS — the envelope holds).
+
 

@@ -37,7 +37,7 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).unwrap();
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn Pass>> = vec![

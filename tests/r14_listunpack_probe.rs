@@ -114,6 +114,7 @@ fn listunpack_split_lengths_probe() {
     // const contents (the ends operand should read [0,0,INT64_MAX]).
     let module = zeolite::vpux::frontend::ie::import_network(
         &model,
+        None,
         &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
     )
     .unwrap();
@@ -158,6 +159,9 @@ fn listunpack_split_lengths_probe() {
     zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model2).unwrap();
     let module2 = zeolite::vpux::frontend::ie::import_network(
         &model2,
+        // no buildOVResults snapshot on this probe (the model2 pass
+        // report is the test's subject, not the net-info names)
+        None,
         &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
     )
     .unwrap();

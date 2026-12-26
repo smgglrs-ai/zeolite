@@ -49,15 +49,58 @@ impl Default for ImportNetworkConfig {
     }
 }
 
+/// `vpux::IE::buildOVResults` (IE.cpp:6628-6653) — the PRE-PASS Results
+/// snapshot. The reference freezes each Result's tensor-name set into a
+/// copied node wired onto a fake Parameter (`copy_with_new_inputs`),
+/// taken BEFORE `runNGraphPasses` mutates the graph (compiler.cpp:769),
+/// and `addNetworkInfoOp` reads the names from that snapshot. The
+/// nop-elimination passes bypass identity producers (the LFM
+/// conv-state write-back's `aten::copy_/Broadcast`): a post-pass
+/// producer resolution picks up the bypassed producer's port names
+/// ("270,new_conv_state.1" where the golden carries the Broadcast's
+/// "cache_params.present.conv.0,conv_state.1"), so the snapshot is
+/// load-bearing. The name set frozen here is the deserialized state:
+/// sorted(producer port names ∪ Result output_names) — the
+/// DeepSeek-pinned union semantics (IE.cpp:6388-6397 over the
+/// deserialized ov::Model).
+pub fn build_ov_results(model: &OvModel) -> Vec<Vec<String>> {
+    model
+        .result_idxs
+        .iter()
+        .map(|&ridx| {
+            let result = &model.layers[ridx];
+            let mut tensor_names: Vec<String> = result.output_names.clone().unwrap_or_default();
+            if let Some(Some((from, out_ordinal))) = result.inputs.first().map(|x| *x) {
+                if let Some(p) = model.layers[from].output_ports.get(out_ordinal) {
+                    if let Some(n) = &p.names {
+                        tensor_names.extend(n.iter().cloned());
+                    }
+                }
+            }
+            tensor_names.sort();
+            tensor_names.dedup();
+            tensor_names
+        })
+        .collect()
+}
+
 /// `vpux::IE::importNetwork` (IE.cpp:6544-6603). Returns the module or the
 /// VPUX_THROW message (the error strings are part of the equivalence
 /// contract — the vcl log surface carries them).
+///
+/// `original_result_names`: the `buildOVResults` snapshot taken BEFORE
+/// the nGraph passes (None on the no-pass paths — the post-pass model
+/// IS the original there). `addNetworkInfoOp` reads the tensor names
+/// from the snapshot (IE.cpp:6476-6478) and everything else from the
+/// passed model.
 pub fn import_network<'a>(
     model: &OvModel<'a>,
+    original_result_names: Option<Vec<Vec<String>>>,
     cfg: &ImportNetworkConfig,
 ) -> Result<IeModule<'a>, String> {
     let mut importer = Importer {
         model,
+        original_result_names,
         cfg,
         cur: 0,
         defs: vec![None; model.layers.len()],
@@ -85,6 +128,8 @@ pub fn import_network<'a>(
 
 struct Importer<'m, 'a> {
     model: &'m OvModel<'a>,
+    /// The buildOVResults name snapshot (None on the no-pass paths).
+    original_result_names: Option<Vec<Vec<String>>>,
     #[allow(dead_code)]
     cfg: &'m ImportNetworkConfig,
     /// The layer currently being parsed (the def-map index).
@@ -324,7 +369,7 @@ impl<'m, 'a> Importer<'m, 'a> {
                 tensor_names,
             });
         }
-        for &ridx in &self.model.result_idxs {
+        for (ri, &ridx) in self.model.result_idxs.iter().enumerate() {
             let result = &self.model.layers[ridx];
             // For a Result the primary name is the producing output's name
             // (make_tensor_output_name(node.input_value(0)), IE.cpp:6366-
@@ -358,6 +403,11 @@ impl<'m, 'a> Importer<'m, 'a> {
             // OVResult['447','448','hidden_states.9','present.0.key']
             // = sorted(producer port names ∪ Result output_names),
             // 57/57 results.
+            //
+            // LFM ROUND 36: the names come from the buildOVResults
+            // PRE-PASS snapshot when one was taken (the reference's
+            // addNetworkInfoOp reads the frozen copy — the
+            // nop-eliminated producer's port names must not leak in).
             let mut tensor_names: Vec<String> = result.output_names.clone().unwrap_or_default();
             if let Some(p) = producer.output_ports.get(out_ordinal) {
                 if let Some(n) = &p.names {
@@ -366,6 +416,10 @@ impl<'m, 'a> Importer<'m, 'a> {
             }
             tensor_names.sort();
             tensor_names.dedup();
+            // the snapshot (buildOVResults) wins when present
+            if let Some(snap) = self.original_result_names.as_ref().and_then(|s| s.get(ri)) {
+                tensor_names = snap.clone();
+            }
             self.output_infos.push(DataInfo {
                 primary_name,
                 // IE.cpp:6402-6422 — the DataInfo loc is the RESULT
@@ -2110,7 +2164,7 @@ mod tests {
 
     fn import<'a>(xml: &'a [u8], bin: &'a [u8]) -> IeModule<'a> {
         let model = read_model(xml, bin).unwrap();
-        match import_network(&model, &ImportNetworkConfig::default()) {
+        match import_network(&model, None, &ImportNetworkConfig::default()) {
             Ok(m) => m,
             Err(e) => panic!("import failed: {e}"),
         }
@@ -2256,7 +2310,7 @@ mod tests {
 	</layers>
 	<edges><edge from-layer="0" from-port="0" to-layer="1" to-port="0" /></edges></net>"#;
         let model = read_model(xml, b"").unwrap();
-        let err = match import_network(&model, &ImportNetworkConfig::default()) {
+        let err = match import_network(&model, None, &ImportNetworkConfig::default()) {
             Err(e) => e,
             Ok(_) => panic!("expected the unsupported-op error"),
         };
@@ -2697,7 +2751,7 @@ mod tests {
 	</layers>
 	<edges><edge from-layer="0" from-port="0" to-layer="1" to-port="0" /><edge from-layer="1" from-port="1" to-layer="2" to-port="0" /></edges></net>"#;
         let model = read_model(xml, b"").unwrap();
-        let err = match import_network(&model, &ImportNetworkConfig::default()) {
+        let err = match import_network(&model, None, &ImportNetworkConfig::default()) {
             Err(e) => e,
             Ok(_) => panic!("expected the Power arity error"),
         };

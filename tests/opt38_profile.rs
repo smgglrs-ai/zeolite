@@ -89,7 +89,7 @@ fn opt38_complete_pass_profile() {
             *t = std::time::Instant::now();
         };
         let model = read_model(&xml, &bin).unwrap();
-        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
         mark(&mut out, &mut t, "read_model+import");
         let mut ctx = module.to_substrate();
         mark(&mut out, &mut t, "to_substrate");

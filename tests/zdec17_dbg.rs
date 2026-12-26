@@ -76,7 +76,7 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
     let model = read_model(&xml, &bin).expect("read_model");
-    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn Pass>> = vec![
@@ -392,7 +392,7 @@ fn zdec17_pass_times() {
     for run in 0..3 {
         let t0 = std::time::Instant::now();
         let model = read_model(&xml, &bin).unwrap();
-        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
         let mut ctx = module.to_substrate();
         out.push_str(&format!(
             "run {run}: import {:.4}\n",
@@ -521,7 +521,7 @@ fn zdec17_tail_snapshots() {
     let xml = std::fs::read(dir.join("zdec2.xml")).unwrap();
     let bin = std::fs::read(dir.join("zdec2.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn Pass>> = vec![

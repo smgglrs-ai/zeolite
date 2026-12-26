@@ -223,7 +223,7 @@ fn mnist2_dbg_dump_our_forms() {
     let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
     let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages = build_stages();

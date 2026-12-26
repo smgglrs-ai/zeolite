@@ -80,7 +80,7 @@ fn zdec9_dbg_stage_timing() {
         let model = read_model(&xml, &bin).expect("read_model");
         stamp("read_model", t);
         let t = Instant::now();
-        let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
         stamp("import", t);
         let t = Instant::now();
         let mut ctx = module.to_substrate();

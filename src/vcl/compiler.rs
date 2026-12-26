@@ -223,6 +223,9 @@ impl VpuCompilerL0 {
         };
         match crate::vpux::frontend::ie::import_network(
             &model,
+            // no nGraph passes on this path — the model is the
+            // original; no buildOVResults snapshot needed
+            None,
             &crate::vpux::frontend::ie::ImportNetworkConfig::default(),
         ) {
             Ok(m) => {

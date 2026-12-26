@@ -48,7 +48,7 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).ok()?;
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).ok()?;
     let model = read_model(&xml, &bin).expect("read_model");
-    let m = import_network(&model, &ImportNetworkConfig::default())
+    let m = import_network(&model, None, &ImportNetworkConfig::default())
         .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
     Some(m.to_substrate())
 }
@@ -1351,7 +1351,15 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // + IE.swap-convert-with-reshape-kind-ops (the LowPrecision head —
     // PropagateConvertToFuseConverter fuses the si64->f16 + f16->i8
     // pair into the single si64->i8 head; the DeepSeek carrier) = 160
-    assert_eq!(translated, 160, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // LFM ROUND 6 (8537a81): + IE.upstream-slice (member 205 —
+    // SliceUpstreamWithAffineReshape over the UseUserPrecision restore
+    // chain; the mask-window marshalling root) = 161
+    // LFM ROUND 8 (3c41a86): + IE.insert-reorder-between-layer-and-
+    // concat (member 209 — the state-ring NHWC marshalling sandwich,
+    // buildAdjustLayoutPipeline's enableForceZMajorConcat site) = 162.
+    // NB: the r6/r8 rounds ran only the lib suite + the blob walls, so
+    // this pin went stale until the r36 full-default-suite run.
+    assert_eq!(translated, 162, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

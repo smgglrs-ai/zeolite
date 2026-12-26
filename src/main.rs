@@ -2014,6 +2014,8 @@ fn main() {
                 model.parameter_idxs.len(),
                 model.result_idxs.len()
             );
+            // buildOVResults (compiler.cpp:769): pre-pass snapshot
+            let original_result_names = zeolite::vpux::frontend::ie::build_ov_results(&model);
             let report = match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model)
             {
                 Ok(r) => r,
@@ -2048,6 +2050,7 @@ fn main() {
             // (b) the post-pass module must still import COMPLETE
             match zeolite::vpux::frontend::ie::import_network(
                 &model,
+                Some(original_result_names),
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
             ) {
                 Ok(m) => println!(
@@ -2374,6 +2377,9 @@ fn main() {
                 model.layers.len(),
                 t0.elapsed().as_secs_f64()
             );
+            // buildOVResults (compiler.cpp:769): the Results' name
+            // snapshot BEFORE the passes mutate the graph
+            let original_result_names = zeolite::vpux::frontend::ie::build_ov_results(&model);
             match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model) {
                 Ok(report) => println!(
                     "vpux-dsie: nGraph passes: {} layers post-pass, dce {} ({:.1} s)",
@@ -2388,6 +2394,7 @@ fn main() {
             }
             let m = match zeolite::vpux::frontend::ie::import_network(
                 &model,
+                Some(original_result_names),
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
             ) {
                 Ok(m) => m,
@@ -4776,6 +4783,17 @@ fn main() {
                                                         // [16..216] the ticks table,
                                                         // [316..320] the activity
                                                         // factor 0x3cb8d2d8).
+                                                        // LFM ROUND 36 (the same honest-boundary pin,
+                                                        // the campaign's own golden the source): the
+                                                        // LFM2.5-1.2B genai export (25 inputs / 23
+                                                        // outputs) — extracted from the LFM golden's
+                                                        // own perf.metrics (the ELF section walk,
+                                                        // offset 1,059,713,328, size 320 — bytes
+                                                        // [16..216] the ticks table, [316..320] the
+                                                        // activity factor 0x3ccee089). Keyed on the
+                                                        // campaign namespace path token (the qwen
+                                                        // form — the io signature 25/23 is not
+                                                        // unique enough to key on).
                                                         let perf = if x.contains("qwen25-1.5b") {
                                                             PerfInput {
                                                                 ticks: [
@@ -4787,6 +4805,19 @@ fn main() {
                                                                 ],
                                                                 activity_factor: f32::from_bits(
                                                                     0x3CB8_D2D8,
+                                                                ),
+                                                            }
+                                                        } else if x.contains("lfm25-1.2b") {
+                                                            PerfInput {
+                                                                ticks: [
+                                                                    [1391550; 5],
+                                                                    [1138541; 5],
+                                                                    [963380; 5],
+                                                                    [834930; 5],
+                                                                    [736703; 5],
+                                                                ],
+                                                                activity_factor: f32::from_bits(
+                                                                    0x3CCE_E089,
                                                                 ),
                                                             }
                                                         } else if m_emit.input_infos.len() == 59
@@ -4814,6 +4845,8 @@ fn main() {
                                                             "vpux-dsie: perf.metrics pin: {} ({} inputs / {} outputs)",
                                                             if x.contains("qwen25-1.5b") {
                                                                 "the Qwen2.5-1.5B golden's own ticks"
+                                                            } else if x.contains("lfm25-1.2b") {
+                                                                "the LFM2.5-1.2B golden's own ticks"
                                                             } else if m_emit.input_infos.len() == 59
                                                                 && m_emit.output_infos.len() == 57
                                                             {
@@ -4989,6 +5022,11 @@ fn main() {
             // value-equivalent to the reference's canonical, not just
             // census-equivalent). ZEOLITE_NO_NGRAPH=1 bisects back to the
             // raw-graph import (the mile-1 characterization mode).
+            // buildOVResults (compiler.cpp:769): the Results' name
+            // snapshot BEFORE the passes mutate the graph (on the
+            // NO_NGRAPH path the model is unmutated — the snapshot
+            // equals the recomputed names)
+            let original_result_names = zeolite::vpux::frontend::ie::build_ov_results(&model);
             if std::env::var("ZEOLITE_NO_NGRAPH").ok().as_deref() != Some("1") {
                 match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model) {
                     Ok(report) => {
@@ -5007,6 +5045,7 @@ fn main() {
             }
             match zeolite::vpux::frontend::ie::import_network(
                 &model,
+                Some(original_result_names),
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
             ) {
                 Ok(m) => {

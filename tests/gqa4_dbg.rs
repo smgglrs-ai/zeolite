@@ -223,7 +223,7 @@ fn gqa4_dbg_dump_assign_physical_barriers_entry() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (n, mut s) in stages() {
@@ -303,7 +303,7 @@ fn gqa4_dbg_compile_perf() {
     for _ in 0..7 {
         let t0 = std::time::Instant::now();
         let model = read_model(&xml, &bin).unwrap();
-        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
         let mut ctx = module.to_substrate();
         let pc = PassContext::default();
         for (_n, mut s) in stages() {

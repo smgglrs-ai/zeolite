@@ -130,6 +130,9 @@ def main():
             print(f"      {s!r:44} delta={d!r:>12} count={c:>6} first_rec={firsts[(s, d)]}")
 
         # the twins: dump the neighborhood of the first divergence
+        if not divs:
+            print("   ZERO divergences — the queue is fully identical\n")
+            continue
         first = divs[0]
         lo, hi = max(0, first - 3), min(n, first + 10)
         print(f"   the first-divergence neighborhood [{lo}..{hi}):")

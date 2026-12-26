@@ -49,7 +49,7 @@ fn bufferize_boundary_characterization() {
     // ngraph passes normalize the attr forms the IE pipeline reads
     // (e.g. the Broadcast mode's Enum-printed form)
     zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
 
