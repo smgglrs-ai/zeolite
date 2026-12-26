@@ -1574,6 +1574,11 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
     // assignment ground truth for the weights-table duplication
     // attribution (golden: the 26 per-layer marshalling buffers at ONE
     // offset; ours: a 3-slot rotation).
+    // LFM ROUND 33: the memory kind joins the line — the alloc-stream
+    // diff against the golden's final-IR DeclareBuffer offsets (the
+    // +0x5C00 SDPA staging-chain shift) needs the CMX rows separated
+    // from the DDR ones (the probe prints every DeclareBuffer; the DDR
+    // rows carry their own byte_offset namespace).
     if std::env::var("ZEOLITE_DEBUG_CMX").is_ok() {
         for &o in ctx.walk_block(ctx.module_block()).iter() {
             let od = ctx.op(o);
@@ -1583,7 +1588,10 @@ pub fn emit_task_sections(ctx: &IrContext) -> Result<TaskSections, String> {
                     .and_then(|a| a.as_int())
                     .unwrap_or(-1);
                 let ty = ctx.value(od.results[0]).ty.clone();
-                eprintln!("cmx-buf: off={off} {:?}x{:?}", ty.shape.0, ty.elem_type);
+                eprintln!(
+                    "cmx-buf: off={off} {:?}x{:?} {:?}",
+                    ty.shape.0, ty.elem_type, ty.mem_kind
+                );
             }
         }
     }

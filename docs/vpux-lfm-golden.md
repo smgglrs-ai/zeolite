@@ -3977,15 +3977,22 @@ suite 1,338 passed 0 failed (`lfm_spill_cost_table_shape` 7 rows,
 walk determinism byte-identical (the r33d/r33e pair, sha `45faa3d2…`).
 
 THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
-+0x5C00 CMX SHIFT — the [8,64,1,1,4]si32 new_group_mul table's 512
-wrapped 2,304-B windows sit 23,552 B higher on ours
-([0x5a000..0x179700] vs the golden's [0x54400..0x173b00]): extend the
-ZEOLITE_DEBUG_CMX probe with the memory kind + the defining-op
-identity and diff the allocation streams against the golden's
-r17-ref-final.ir DeclareBuffer offsets — name the allocation event
-whose hole choice differs; (2) THE READER-ASSIGNMENT CLASS (the
-rela.task.dma.0.0 divergence at +5,320 — which copy of a duplicated
-table each task reads); (3) the residual view-loc classes
++0x5C00 CMX ADDRESS ROTATION — decomposed by the r33 alloc-stream
+diff (the mem-kind-aware ZEOLITE_DEBUG_CMX census vs the golden's
+r17-ref-final.ir DeclareBuffer offsets): the buffer POPULATIONS match
+(the [1,1152,1,4]f16 SDPA output_matmul staging class 96 == 96, the
+[32,16,1,1]f16 scale-const class 5 == 5) but the ADDRESSES rotate in
+the [0x4c000, 0x54000) region — ours places three [1,1152,1,4]f16
+buffers at 0x4d800/0x4fc00/0x52000 where the golden places its
+1,024-B ([32,16,1,1]f16/1x64x4x2) and 8,192-B re-staging buffers,
+and the whole 512-entry chain then starts at the golden's 0x54400 vs
+ours 0x5a000 (+0x5C00); the schedules match exactly, so the root is
+the LINEAR SCAN'S HOLE SELECTION at the allocation events (the
+free-interval tie-break), not the live ranges — the instrument: the
+FA-entry sched-input dump + a scan-state trace at the first
+[1,1152,1,4]f16 allocation event; (2) THE READER-ASSIGNMENT CLASS
+(the rela.task.dma.0.0 divergence at +5,320 — which copy of a
+duplicated table each task reads); (3) the residual view-loc classes
 (unchanged).
 
 
