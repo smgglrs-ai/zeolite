@@ -4301,8 +4301,19 @@ divergence (the r30-33 method: the walk under ZEOLITE_PART_TRACE
 captures the SHARED linear_scan's alloc/free event stream — the DDR
 scan's events are the >2-MB addresses; replay them against the gold's
 observable final offsets, the r17-ref-final.ir DeclareBuffer table;
-the first alloc-table divergence at 14,750,720); (2) its pid/ptr
-cascade (task.dpu.invariant/variant, MetadataSection, perf.metrics,
-the two rela mirrors) closes with it — THE CAMPAIGN'S LAST CLASS.
+the first alloc-table divergence at 14,750,720). THE INSTRUMENT IS
+CAPTURED (r35e-part-trace.txt, 35,558 events, the r35e walk
+byte-identical): our scan's events at the +64 boundary are
+`alloc 14980096 2` (the [1,1,1,1] Convert output, at the frontier
+tip) THEN `alloc 14980160 12288` (the [1,6144,1] in_proj staging,
+sequenced +64) — the gold's order at the same frontier is REVERSED
+(the 12,288-B staging takes 14,980,096 and the 2-B Convert output
+reuses its base); the scan DOES reuse bases on both sides (ours:
+`alloc 14980160 196608` reuses the same +64 base), so the root is
+the PROCESSING ORDER of that one pair — the DDR scan's
+scheduled-ops/live-range input at the layers.0 conv band; (2) its
+pid/ptr cascade (task.dpu.invariant/variant, MetadataSection,
+perf.metrics, the two rela mirrors) closes with it — THE CAMPAIGN'S
+LAST CLASS.
 
 
