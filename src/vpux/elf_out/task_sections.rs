@@ -1466,7 +1466,69 @@ fn fused_const_arrival(ctx: &IrContext, ops: Vec<OpId>) -> Vec<OpId> {
             }
         }
     };
-    anchor_after_last(&mut ops, &want_c3, &want_plain_branches);
+    // LFM ROUND 35 (the order pillar, the SDPA table family): the
+    // eight [1,1,1,3072] `self_attn/aten::cat/Concat*.branches_concat_
+    // to_conv.aligned_fused_constant` consts — the fused
+    // [relocated-weights-table][weights] products of the attention
+    // band. Our walked block carries them PER-LAYER (each attention
+    // layer's pair at its own junction between the out_proj and
+    // q_proj blob bands, the pair in [Concat_1, Concat] walk order);
+    // the reference's final IR carries ALL EIGHT TOGETHER at the LAST
+    // junction, in the REVERSED walk order — the successive
+    // front-insertion signature over the family (the gold's own BT42
+    // dump carries ONE member at that junction, `cst` between the
+    // layers.2 out_proj and q_proj bands; the seven others appear by
+    // SplitControlGraph-entry ADJACENT to it — the r22 capture's six
+    // pre-dedup clusters of eight all at the same junction; the final
+    // keeps one). The pool slot order [489..496] IS this block under
+    // the frontier reversal — byte-pinned on the LFM golden (the r35
+    // reader census: the first 489 pool slots match, the block
+    // diverges at 489; the whole const run aligns with the gold's
+    // once the family is gathered — position for position). The
+    // signature is sharp (8 members of the 3,072-B class): rule (2)
+    // below is SUBSUMED when this fires (the block already carries
+    // the Concat_3 member after every plain member) and is skipped —
+    // running it would re-move the Concat_3 member INSIDE the block
+    // and break the pin. Structural no-op everywhere else (the
+    // corpus/qwen/DS families never match the signature).
+    let mut lfm_family_fired = false;
+    {
+        let is_sdpa_table = |o: OpId| -> bool {
+            is_decl(o)
+                && {
+                    let l = loc_of(o);
+                    l.contains("self_attn/aten::cat/Concat")
+                        && l.ends_with(".aligned_fused_constant")
+                }
+                && {
+                    let ty = &ctx.value(ctx.op(o).results[0]).ty;
+                    ty.shape.0.len() == 4 && ty.shape.0 == [1, 1, 1, 3072]
+                }
+        };
+        let family: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter(|&(_, &o)| is_sdpa_table(o))
+            .map(|(k, _)| k)
+            .collect();
+        if family.len() == 8 {
+            let members: Vec<OpId> = family.iter().map(|&k| ops[k]).collect();
+            let last = *family.last().unwrap();
+            for &k in family.iter().rev() {
+                ops.remove(k);
+            }
+            // the family's old tail position: the successor of the
+            // last member, shifted down by the eight removals
+            let insert_at = last + 1 - family.len();
+            for (i, &m) in members.iter().rev().enumerate() {
+                ops.insert(insert_at + i, m);
+            }
+            lfm_family_fired = true;
+        }
+    }
+    if !lfm_family_fired {
+        anchor_after_last(&mut ops, &want_c3, &want_plain_branches);
+    }
     anchor_after_last(&mut ops, &want_rotary_product, &want_add_band);
     ops
 }
@@ -1494,9 +1556,15 @@ fn elf_lowering_const_order(ctx: &IrContext) -> Vec<OpId> {
     //       .affine_reshape` fold product arrives AFTER the LAST
     //       `Add.expand_act_channels.const_in_0` member; ours arrives
     //       interleaved inside the band (the r12 +0x800 probes).
+    //   (4) LFM ROUND 35: the eight-member SDPA table family (the
+    //       [1,1,1,3072] self_attn concat-marshalling products)
+    //       arrives GATHERED at the last junction in the REVERSED
+    //       walk order — the successive front-insertion signature;
+    //       ours arrives per-layer. Subsumes rule (2) when it fires.
     // Rules (2)+(3) are pinned ON COMPLETE-BLOB CONTENT (the corpus
     // gates have no members of these families — structural no-ops
-    // there).
+    // there). Rule (4) is pinned on the LFM golden's pool slots
+    // [489..496] (the r35 reader census).
     let ordered = fused_const_arrival(ctx, ctx.block(block).ops.clone());
     let mut sim: Vec<Option<OpId>> = Vec::with_capacity(ordered.len() + 1);
     sim.push(None); // the dmaHwpScratch sentinel

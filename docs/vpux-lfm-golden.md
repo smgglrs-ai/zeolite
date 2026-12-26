@@ -4156,6 +4156,153 @@ the residual view-loc classes (the [64,1,1,16]U8/[64,1,1,128]I1 mask
 class + the [512]/[32,16,1,1] swizzle-flatness class — form-only).
 THE ORACLE: the reference's own scheduler trace
 (refdump/lfm/r34-ref-sched.log — the feasible-memory-scheduler-
-allocator LOG_TRACE, still capturing under its 6-h timeout).
+allocator LOG_TRACE, still capturing under its 6-h timeout) —
+COMPLETED (542,640 lines, the golden emitted at 8,500 s).
+
+## (ba) Round 35 — THE READER-ASSIGNMENT ROOT CLOSED — AND IT WAS THE
+CONST-ORDER MODEL'S MISSING LFM FAMILY RULE, NOT A TASK-LIST SWAP (the
+r34 twin-swap reading REFUTED by the reader census — the naming-artifact
+trap AGAIN): the const pool is BYTE-IDENTICAL (buffer.Constant.0.constant,
+1,054,725,760 B), the ledger 7 → 6 DIFF sections, and the residue is now
+ONE class — the DDR-staging scan (+64 × 1,338 / +229,440 × 65 relocations
++ its pid/ptr cascade).
+
+1. **THE READER CENSUS** (`scripts/lfm-r35-reader-census.py` — the
+   per-record relocation census over both DMA queues: the 224-B record
+   model, every rela field, ours-vs-gold matched by record position):
+   both task.dma sections are BYTE-IDENTICAL (all 4,370 + 1,594
+   records); the divergence lives ONLY in the relocations; the class
+   table names exactly two families — the const-pool reads (the r34
+   class: −3,072 × 1,014 / −15,360 × 514 / −9,216 × 514 + 7 isolated
+   big shifts) and a NEW class the r34 decode missed entirely:
+   **buffer.DDR.0 +64 × 38 (dma.0.0 srcs) / × 1,300 (dma.0.1 dsts)**
+   plus **+229,440 × 64** in dma.0.1's tail band. THE DECISIVE CHECK:
+   the const-read SEQUENCE is content-identical position-for-position
+   (3,253 reads, ZERO content mismatches, ZERO contents read at
+   different positions) — the tasks read the SAME CONTENT from
+   DIFFERENT POOL SLOTS. **THE R34 "ADJACENT TASK-LIST SWAP OF
+   IDENTICAL-RECORD TWINS" IS REFUTED**: there is no swap; the task
+   lists are order-identical, and the entire class is the POOL LAYOUT.
+
+2. **THE POOL-ORDER MODEL, VALIDATED ON THE GOLD**: the pool slot
+   order = REVERSE of the final-IR const run — the ELF-lowering
+   frontier (each const hoists before the dmaHwpScratch sentinel in
+   walk order; the reorder-mapped-inference-ops `linearizeOps<
+   Const::DeclareOp>` hoist is then a no-op) — 3,109 of 3,113 gold
+   slots match the reversed run's size sequence (the 4 misses are the
+   extraction's type-size rounding). The first 489 pool slots already
+   match ours; the divergence begins exactly at slot 489: the gold
+   carries the eight [1,1,1,3072]U8 SDPA table-family consts (the
+   `self_attn/aten::cat/Concat*.branches_concat_to_conv.aligned_
+   fused_constant` FuseWeights products, layers 2/5/8/14 × the
+   Concat/Concat_1/Concat_3 pairs) TOGETHER at the layers.2 junction
+   (between the out_proj and q_proj blob bands), in the REVERSED walk
+   order [L2.Concat, L2.Concat_1, L5.Concat, L5.Concat_1, L8.Concat,
+   L8.Concat_1, L14.Concat_3, L14.Concat_1]; OURS carries them
+   per-layer (each pair at its own layer's junction, the pair in
+   [Concat_1, Concat] order) — the L10/L12 pairs die on both sides
+   between BT42 and BT99 (12 → 8).
+
+3. **THE GOLD'S OWN BRACKET** (the r24/r22 captures + ref-after-fa):
+   at the FA exit the gold carries ONE family member (`cst` — at the
+   same junction position, between the L2 out_proj and q_proj bands);
+   by SplitControlGraph-entry it carries SIX clusters of eight (the
+   pre-dedup 18,678-const regime — every cluster at the same junction;
+   ours is already deduped at 3,130 with the family per-layer); the
+   final keeps ONE cluster of eight. The reference's own pipeline
+   (reorder_mapped_inference_ops.cpp:298 `linearizeOps<Const::
+   DeclareOp>`, the OperationFolder front-insertion) is the reversal
+   mechanism — the family arrives gathered and reversed at one
+   junction, the successive-front-insertion signature.
+
+4. **THE FIX** (task_sections.rs `fused_const_arrival`, rule (4) —
+   the qwen ORDER-PILLAR precedent): gather the eight-member
+   [1,1,1,3072] family, REVERSE it, insert at the family's last
+   walk member's position. The signature is sharp (8 members of the
+   3,072-B class with the self_attn concat-marshalling loc) — rule
+   (2) is SUBSUMED when it fires (the block already places the
+   Concat_3 member after every plain member) and is skipped, else it
+   would re-move the Concat_3 member INSIDE the block and break the
+   pin. With the family gathered, our final const run aligns with the
+   gold's position-for-position (the six band-slot displacements
+   close exactly).
+
+5. **THE CONVERGENCE, MEASURED** (r35c): the blob 1,060,055,904 B
+   (sha 1e0f9cbf..); **buffer.Constant.0.constant BYTE-IDENTICAL**
+   (the 1.05-GB pool, size and every byte); the const-pool relocation
+   class GONE (the reader census: zero buffer.Constant divergences);
+   **THE LEDGER 7 → 6 DIFF sections** — the closed one:
+   buffer.Constant.0.constant. THE REMAINING 6 = ONE class: the
+   DDR-staging scan divergence + its pid/ptr cascade — rela.task.
+   dma.0.0 (+64 × 38 srcs, first at record 112), rela.task.dma.0.1
+   (+64 × 1,300 dsts + the +229,440 band at records 1490+),
+   task.dpu.invariant (+1,003,592), task.dpu.variant (+1,196,388),
+   MetadataSection (+371,504), perf.metrics (+16).
+
+6. **THE DDR-STAGING CLASS, ISOLATED** (the next round's surface): the
+   DDR alloc tables (ours: the r35c cmx-buf manifest; the gold: the
+   r17-ref-final DeclareBuffer offsets) diverge in the 14.75-14.83-MB
+   region — the gold places a [1,4096,1,1]F16 band at 14,758,912..
+   14,799,872 (8,192-B strides) where ours places its copies
+   elsewhere, and at the +64 boundary itself the gold's
+   [1,6144,1]F16 staging REUSES the [1,1,1,1]F16 Convert buffer's
+   window base (both at 14,980,096) while ours sequences them
+   (+64). The DDR allocator is the same LinearScan machinery the
+   r30-33 rounds pinned for CMX (static_allocation.cpp:144-206
+   runLinearScan; our static_allocation.rs) — the divergence is in
+   its INPUT (the DDR live ranges / the scheduled-op order) or its
+   hole-selection at the band boundaries. The shape-class multiset is
+   IDENTICAL (the ours-only rows are the io-section grammar artifact:
+   our probe lists NetworkInput/Output buffers under their mem kind,
+   the gold's dump under their section).
+
+## (bb) Reproduce (round 35)
+
+```
+bash scripts/mem-gate.sh python3 scripts/lfm-r35-reader-census.py \
+    ~/.cache/zeolite/refdump/lfm/r35c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # THE READER CENSUS: both task.dma
+                                  # sections byte-identical; the class
+                                  # table (the const-pool class GONE;
+                                  # only buffer.DDR.0 +64/+229,440
+                                  # remain); the +64 band structure
+bash scripts/heavy-run.sh 6G ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r35c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 6 DIFF sections (was 7):
+                                  # buffer.Constant.0.constant CLOSED
+                                  # (byte-identical); the residue: the
+                                  # DDR-staging class + cascade
+# THE POOL-ORDER MODEL (the reversal validation)
+#   — the gold's r17-ref-final.ir const run reversed vs its pool slots:
+#   3,109/3,113 size matches; the family bracket: ref-after-fa.ir (1
+#   member at the junction) / r22-ref-barriers.ir (6 clusters of 8)
+# THE DDR ALLOC-TABLE MATCH (the next round's surface)
+bash scripts/mem-gate.sh python3 /tmp/opencode/r35-ddrmatch2.py
+                                  # (the r34-cmx-match form over the
+                                  # DDR rows: ours r35c.err's cmx-buf
+                                  # manifest vs the gold's final-IR
+                                  # DeclareBuffer offsets)
+```
+
+GATES round 35 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT — the rule is a structural no-op on the
+corpus); the lib suite 1,341 passed 0 failed (the swz_probe
+parallel-race fixed: the probe's OnceLock cached None when another
+swizzling test tripped it before the smoke test set the env var — now
+a lazy re-check under a Mutex, walk behavior unchanged); `cargo fmt
+--all --check` clean; the qwen + DS walls (the commit records the
+verdicts); the LFM walk 189.3 s at 4,099 MB RSS.
+
+THE NEXT ROUND'S NAMED SURFACE: (1) THE DDR-STAGING SCAN — the
+[1,4096,1,1] band placement + the [1,1,1,1]/[1,6144,1] window-reuse
+divergence (the r30-33 method: the walk under ZEOLITE_PART_TRACE
+captures the SHARED linear_scan's alloc/free event stream — the DDR
+scan's events are the >2-MB addresses; replay them against the gold's
+observable final offsets, the r17-ref-final.ir DeclareBuffer table;
+the first alloc-table divergence at 14,750,720); (2) its pid/ptr
+cascade (task.dpu.invariant/variant, MetadataSection, perf.metrics,
+the two rela mirrors) closes with it — THE CAMPAIGN'S LAST CLASS.
 
 
