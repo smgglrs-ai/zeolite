@@ -1,0 +1,23 @@
+# The LFM2.5-1.2B spilledOperationCycleCost pin (LFM ROUND 32) — the
+# FA-inserted spill execs' (cycleEnd - cycleBegin) per transferred byte
+# count, extracted from the reference's OWN After-FeasibleAllocation
+# section (scripts/lfm-r32-spill-costs.py over ref-after-fa.ir: the 53
+# execs with async-deps-index >= 9090 — 49 spillId-carrying write/read
+# DMAs + 4 re-staging re-reads).
+#
+# spilledOperationCycleCost (feasible_memory_scheduler.cpp:430-460) ->
+# getDMACost -> libvpu_cost_model: the SAME closed-library honest
+# boundary the round-30 vector pins. The pricing direction for
+# NON-multi-cluster buffers is the FIXED cheaper class (cpp:439-449:
+# only SEGMENTED/OVERLAPPED distributed buffers take their real spill
+# direction; this substrate carries none), so the table keys on the
+# transferred byte count alone — the write and read directions of the
+# same buffer size price identically (the reference's own dump proves
+# it: spillId 6's write AND its four reads all cost 4045).
+#
+# bytes	cost
+2	29
+128	34
+1024	83
+4096	251
+73728	4045

@@ -3689,3 +3689,148 @@ populations are EXACT — the barrier-pid assignment + the pointer
 words); (4) the residual view-loc classes (the ±10 PermuteCast /
 ±6 GenericReshape band — now INCLUDING the balance-domain
 marshalling the fold introduced, if any).
+
+
+## (au) Round 32 — THE SPILL-COST ROOT: THE HONEST BOUNDARY'S SECOND FACE (spilledOperationCycleCost ran at the unit default where the reference prices every spill write/read/re-read through VPUNN; the pinned five-class table + the scatter guard + the run-2 inheritance) + THE PIN FIRES (the SS-entry barriers 4,034 -> 4,028 == the pin; the guard's DECLINE line GONE) + THE LEDGER COLLAPSES (16 -> 9 DIFF sections, −126,800 -> −32,768 B — ONE 32,768-B table slot). THE LEDGER: 9 DIFF sections, **−32,768 B (0.0031%)** (the blob 1,060,023,136 B; the pool delta −32,768: ours 3,112 slots vs the golden's 3,113, the 32,768 class 39 vs 40).
+
+1. **THE EVIDENCE LADDER (dump-first, all fresh)**: the round's
+   first instrument — `scripts/lfm-r32-fa-schedule.py`, the FA-EXIT
+   schedule diff over the per-exec `async-deps-index`/`cycleBegin`/
+   `cycleCost`/`cycleEnd` attrs (both grammars carry them; the ref's
+   ride the exec line, ours the record lines) — showed the schedules
+   MATCHING position-for-position through exec[1,267] (the whole
+   layer-2 SDPA block, to cycle 16,851,365) and diverging at the
+   FIRST FA-inserted exec (idx 9,090, the layer-15 Multiply_1 spill
+   write): the reference's end = begin+29, ours begin+1. Every prior
+   exec identical — the divergence is INSIDE the spill machinery.
+
+2. **THE ROOT (cited)**: `spilledOperationCycleCost`
+   (feasible_memory_scheduler.cpp:430-460) — getDMACost over the
+   spilled buffer, through the closed libvpu_cost_model (the SAME
+   honest boundary CalculateAsyncRegionCycleCost pins, the r30
+   vector). Our `SchedulerOpModel::spill_dma_cycle_cost` carried the
+   trait-default unit cost; the scheduler consumed it at the eviction
+   reservation (:2,179-2,180 — `nextAvailableCycle = queue.cycle +
+   opCycleCost`) and the spill-read scheduling (:692-719), so every
+   spill exec's queue arithmetic ran at +1 where the reference ran
+   the real VPUNN cost. The spill POPULATION was cost-insensitive in
+   run-1 (50 either way); the run-2 reschedule — the one that stamps
+   the final attrs — moved 50 -> 53 == the reference's 53 the moment
+   the costs applied.
+
+3. **THE PIN**: the reference's own After-FA dump carries the 53
+   FA-inserted execs (async-deps-index >= 9,090) with their schedule
+   attrs — the costs observable as end−begin, five byte-classes:
+   2 B -> 29, 128 B -> 34, 1,024 B -> 83, 4,096 B -> 251,
+   73,728 B -> 4,045 (the [1,1,1,1]/[1,1,1,64]-rotary/
+   [32,16,1,1]-re-staging/[1,16,16,8]-Add_1/[1,32,1,1152]-SDPA
+   families). All priced at the FIXED cheaper class — cpp:439-449's
+   E#228695 workaround prices every NON-multi-cluster buffer the
+   same regardless of direction (the reference's own dump proves it:
+   spillId 6's write AND its four reads all cost 4,045) — so the
+   table keys on the transferred byte count alone.
+   `docs/data/census/lfm-spill-costs.tsv` +
+   `scripts/lfm-r32-spill-costs.py` (the extractor) + the
+   `lfm_spill_cost_table_shape` unit test.
+
+4. **THE GUARD (the DS36 all-or-nothing discipline)**: the table is
+   ACTIVE only when every entry exec's (async-deps-index, cycleCost)
+   pair matches the r30 LFM column at that index — a SCATTER match,
+   not positional: the FA reorders the execs into the schedule order
+   between its two scheduler runs and re-indexes them
+   (AsyncDepsInfo::index_exec_ops; the reference's own Before-FA
+   dump carries 0,1,2,... in the entry order while its After-FA dump
+   carries the schedule-order numbering — [0, 1066, 1, 2305, ...]),
+   so the run-2 model cannot re-run the guard; it INHERITS the run-1
+   model's verdict (a property of the graph's FA-entry state — the
+   r30 arm's own apply). A declined r30 arm leaves unit costs, which
+   fail the scatter, which keeps the spill table OFF — no corpus,
+   qwen, or DeepSeek walk can activate it (their exec counts never
+   reach the 9,090 checked rows).
+
+5. **THE CONVERGENCE**: the blob 1,059,929,104 -> 1,060,023,136 B;
+   the ledger 16 -> 9 DIFF sections, **−126,800 -> −32,768 B**; the
+   FA spill population 50 -> 53 == the reference's; the SS-entry
+   barrier count 4,034 -> **4,028 == THE PIN** (the
+   SimplifySchedule guard no longer prints its DECLINE line — the
+   reduce arm applied the pinned simulator costs); the
+   managedBarrier section IDENTICAL (the +4-barrier record delta
+   CLOSED), the task.dma sections SIZE-EQUAL (the −1/−2 records
+   CLOSED), workItem/shave.invocation/mapped_inference and the
+   rela mirrors IDENTICAL. THE REMAINING 9 SECTIONS: buffer.Constant
+   −32,768 (ONE 32,768-B table slot: ours 39 vs the golden's 40) +
+   eight size-equal content classes (MetadataSection/shave.params/
+   task.dpu.invariant/task.dpu.variant/task.dma.0.0/perf.metrics/
+   rela.task.dma.0.0/rela.task.dma.0.1 — the pid/address cascade).
+
+6. **THE REMAINING SCHEDULE RESIDUE (named, priced)**: seven spill-
+   CANDIDATE lookups MISS the pin table — the [8,64,1,1,4]si32 SDPA
+   output-matmul weights tables (8,192 B, 5 candidates) and the
+   [1,8,384,64]f32 class (393,216 B, 2 candidates). The reference
+   prices them real (they shape its queue state) but never
+   materializes them as spills, so their costs are NOT observable in
+   its dump — the first schedule divergence now sits at exec[1,286]
+   (idx 427, the layer-2 output_matmul's weights-table DMA: the
+   reference's end = begin+83, ours begin+1 — the +82-cycle offset
+   and its downstream queue state). The honest instruments for the
+   next round: the prebuilt libvpu_cost_model probe (a direct
+   getDMACost harness over the reference's own .so — the oracle
+   class) or the queue-state reverse-engineering from the ref's
+   After-FA schedule attrs.
+
+## (av) Reproduce (round 32)
+
+```
+# THE SPILL-COST PIN TABLE (the extractor over the ref's own After-FA)
+bash scripts/mem-gate.sh python3 scripts/lfm-r32-spill-costs.py \
+    ~/.cache/zeolite/refdump/lfm/ref-after-fa.ir
+                                  # the 53 FA-inserted execs, five classes:
+                                  # 2->29 128->34 1024->83 4096->251 73728->4045
+# THE FA-SCHEDULE DIFF (the first-divergence instrument)
+bash scripts/mem-gate.sh python3 scripts/lfm-r32-fa-schedule.py \
+    ~/.cache/zeolite/refdump/lfm/ref-after-fa.ir \
+    ~/.cache/zeolite/refdump/lfm/r32g-bt42.ir
+                                  # matches through exec[1285]; the first
+                                  # divergence at [1286] = the unpinned
+                                  # 8,192-B candidate (ref +83, ours +1)
+# THE GUARD'S VERDICT (the r30-style probe)
+export ZEOLITE_DEBUG_COSTVEC=1
+bash scripts/lfm-ours-bracket.sh r32h 42
+grep -a "spill-cost pin" ~/.cache/zeolite/refdump/lfm/r32h.err
+                                  # ARMED (run-1 scatter) + the run-2
+                                  # inheritance; OFF only for non-LFM graphs
+# THE PIN'S STATE (the SS-exit barrier count == 4,028)
+grep -a "AddPlaceholderFetchDMAs" ~/.cache/zeolite/refdump/lfm/r32h.err
+                                  # ... (before 4028, after 4052)
+# THE LEDGER
+bash scripts/mem-gate.sh ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r32g.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # DIFFER -32,768; 9 DIFF sections
+# THE POOL CENSUS (the one-table residue)
+bash scripts/mem-gate.sh python3 scripts/lfm-r29-pool-classes.py \
+    ~/.cache/zeolite/refdump/lfm/r32g.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 32,768 B: ours 39x gold 40x (d=-1)
+```
+
+Gates round 32 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate **IDENTICAL**; the
+ds_shave_exit_gate IDENTICAL (the round's commit message carries the
+runs); the lib suite 1,338 passed 0 failed (+1:
+`lfm_spill_cost_table_shape`); `cargo fmt --all --check` clean; the
+LFM walk determinism byte-identical (the r32g/r32h pair).
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+SEVEN UNPINNED SPILL-CANDIDATE PRICES — the 8,192-B
+[8,64,1,1,4]si32 SDPA weights tables (5) + the 393,216-B
+[1,8,384,64]f32 class (2): unobservable in the reference's dump (it
+prices them but never materializes them); the honest instruments are
+the prebuilt libvpu_cost_model probe (a getDMACost harness over the
+reference's own .so — the oracle class) or the queue-state
+reverse-engineering; the +82-cycle offset at exec[1286] is the
+fingerprint; (2) THE ONE-TABLE MERGE-SET RESIDUE (the −32,768: ours
+39 vs gold 40 — the RelocateWeightsTable address coupling; likely
+DOWNSTREAM of (1) through the buffer addresses); (3) THE SIZE-EQUAL
+PID/ADDRESS CASCADE (the 8 content-only sections); (4) the residual
+view-loc classes (unchanged).

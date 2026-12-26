@@ -413,12 +413,22 @@ fn q5_kind_costs() -> Vec<(&'static str, i64)> {
 fn lfm_kind_costs() -> Vec<(&'static str, i64)> {
     LFM_CYCLE_COSTS
         .lines()
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| {
             let cols: Vec<&str> = l.split('\t').collect();
             (cols[1], cols[2].parse().unwrap())
         })
         .collect()
+}
+
+/// The LFM vector's cost column, standalone (LFM ROUND 32): the FA's
+/// spill-cost arm keys its apply-guard on the r30 arm's own verdict —
+/// the stamped cycleCost attrs (1 for the unstamped cost-1 rows) match
+/// this column position-for-position exactly when the r30 arm applied.
+/// A declined arm (the unit-cost fallback) fails the comparison, so a
+/// drifted graph never gets partial spill costs.
+pub(crate) fn lfm_cost_column() -> Vec<i64> {
+    lfm_kind_costs().into_iter().map(|(_, c)| c).collect()
 }
 
 impl Pass for CalculateAsyncRegionCycleCostPass {
