@@ -1574,10 +1574,24 @@ impl Pass for MovePermutePostEltwisePass {
                 kind: EltwiseKind::AvgPool,
             }));
             set.add(Box::new(PermuteEltwiseDiffLayoutRewriter));
-            drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
-                pass: self.name(),
-                message: e,
-            })?;
+            // LFM r37: the WORKLIST-FOLD-INTERLEAVED driver — the C++
+            // site runs mlir::applyPatternsGreedily (the deprecated
+            // alias of applyPatternsAndFoldGreedily), whose LIFO
+            // worklist fold-tries each rewrite's fresh products before
+            // the older ops are popped. The round-based approximation
+            // kept the conv-rewrite's identity output-side ShapeCast
+            // alive through the mask_add match, so the
+            // isParentOfThisEltwise gate never saw the conv-side
+            // permute as the Add's DIRECT parent and the sixth
+            // attention layer's Add took the SC path where the
+            // reference's bare-PC branch sets the [1,1152,32,1] frame
+            // (the layer-14 DPU record's form pair).
+            drivers::apply_patterns_greedily_fold_interleaved(module, body, set, 10).map_err(
+                |e| PassError {
+                    pass: self.name(),
+                    message: e,
+                },
+            )?;
         }
         Ok(())
     }

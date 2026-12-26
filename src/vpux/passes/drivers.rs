@@ -59,6 +59,62 @@ pub fn apply_patterns(
     Ok(changed)
 }
 
+/// GreedyPatternRewriteDriver.cpp's WORKLIST FOLD INTERLEAVING (the
+/// `applyPatternsAndFoldGreedily` semantics — `applyPatternsGreedily`
+/// is its deprecated alias, the driver MovePermutePostEltwise and every
+/// vpux `applyPatternsGreedily` site calls): the driver pops the
+/// worklist LIFO, so a rewrite's FRESH products get fold-tried BEFORE
+/// the older ops still stacked below it — an identity product (e.g.
+/// the move-permute output-side ShapeCast whose shape equals its
+/// input's) folds away IN TIME for the next op's pattern match to see
+/// the folded chain. The plain round-based `apply_patterns` +
+/// end-of-round fold approximates this only when the fold is not
+/// match-relevant within the round; LFM r37 pinned the divergent site
+/// (the conv-rewrite's identity tail SC kept our mask_add match from
+/// seeing the conv-side permute as the Add's DIRECT parent — the
+/// isParentOfThisEltwise gate — so the sixth Add took the SC path
+/// where the reference's bare-PC path set the [1,1152,32,1] frame that
+/// reaches the layer-14 DPU record). After each successful rewrite the
+/// whole-block try_fold sweep runs — the closest transcription of the
+/// pop-order folds for a snapshot-collected round.
+fn apply_patterns_fold_interleaved(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: &PatternSet,
+    ops: &[OpId],
+) -> Result<bool, String> {
+    let mut changed = false;
+    for &op in ops {
+        if !op_is_live(ctx, op) {
+            continue;
+        }
+        let made_change = {
+            let mut rw = PatternRewriter::new(ctx);
+            let mut c = false;
+            for p in patterns.patterns() {
+                if p.match_and_rewrite(op, &mut rw)? {
+                    c = true;
+                    break;
+                }
+            }
+            c
+        };
+        if made_change {
+            changed = true;
+            // the worklist fold: the fresh products fold before the
+            // older ops are popped (GreedyPatternRewriteDriver
+            // tryToFold on each pop)
+            for f in ctx.walk_block(block) {
+                if ctx.op(f).block.is_none() {
+                    continue;
+                }
+                crate::vpux::passes::canonicalizer::try_fold(ctx, f)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Is `op` still linked in a block (mlir's Operation::isInBlock check the
 /// drivers rely on after a rewrite may have erased it)?
 fn op_is_live(ctx: &IrContext, op: OpId) -> bool {
@@ -232,6 +288,33 @@ pub fn apply_patterns_greedily(
     max_iterations: usize,
 ) -> Result<bool, String> {
     apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false, false)
+}
+
+/// The WORKLIST-FOLD-INTERLEAVED variant — the full
+/// `applyPatternsAndFoldGreedily` pop-order semantics (see
+/// apply_patterns_fold_interleaved). Site-scoped: the vpux pass sites
+/// whose products' mid-round folds are match-relevant run on this
+/// driver (MovePermutePostEltwise — the LFM r37 layer-14 SDPA root);
+/// the round-based variant above remains the default for the sites
+/// whose convergence was proven under the end-of-round fold (the same
+/// site-scoping discipline as the const_cse driver note).
+pub fn apply_patterns_greedily_fold_interleaved(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+) -> Result<bool, String> {
+    let mut changed_any = false;
+    for _round in 0..max_iterations {
+        let relevant = collect_ops_for_patterns(ctx, block, &patterns);
+        let changed = apply_patterns_fold_interleaved(ctx, block, &patterns, &relevant)?;
+        if !changed {
+            break;
+        }
+        changed_any = true;
+        run_local_dce(ctx, block);
+    }
+    Ok(changed_any)
 }
 
 /// The OperationFolder-carrying variant (GreedyPatternRewriteDriver's
