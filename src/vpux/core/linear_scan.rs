@@ -363,11 +363,12 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
         guard.push((new_addr, new_size));
         *out_addr = new_addr;
         let gaps = self.partitioner.gaps();
-        let sig = gaps
-            .iter()
-            .map(|g| g.end - g.begin)
-            .sum::<AddressType>();
-        part_trace(&format!("alloc {new_addr} {new_size} gs {} {}", gaps.len(), sig));
+        let sig = gaps.iter().map(|g| g.end - g.begin).sum::<AddressType>();
+        part_trace(&format!(
+            "alloc {new_addr} {new_size} gs {} {}",
+            gaps.len(),
+            sig
+        ));
         true
     }
 

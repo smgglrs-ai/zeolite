@@ -84,6 +84,32 @@ struct OpSwizzlingFlags {
     weight_input: bool,
 }
 
+/// ZEOLITE_SWZ_PROBE=<path> (LFM r34): the activation gate's decline
+/// reasons — one line per declined swizzle, so a moved frozen-campaign
+/// blob names the gate (the E#99232 SET decline vs the checkCMXUsage
+/// calls vs the phase order).
+fn swz_probe(msg: &str) {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    if std::env::var("ZEOLITE_SWZ_PROBE").is_ok() {
+        eprintln!("swz-probe: {msg}");
+    }
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let f = FILE.get_or_init(|| {
+        let path = std::env::var("ZEOLITE_SWZ_PROBE").ok()?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()?;
+        Some(Mutex::new(f))
+    });
+    if let Some(m) = f {
+        let _ = writeln!(m.lock().unwrap(), "{msg}");
+    }
+}
+
 /// OpsInfo::opsSwizzlingFlagsMap — keyed by the task OpId (the C++
 /// keys by the op pointer; the IR order approximates the arena order).
 type FlagsMap = std::collections::HashMap<OpId, OpSwizzlingFlags>;
@@ -91,11 +117,7 @@ type FlagsMap = std::collections::HashMap<OpId, OpSwizzlingFlags>;
 /// getSwizzledOperandsFromFlagsMap (:543-577) — the task's operand
 /// set the flags map already registers as swizzled (the activation
 /// INPUT/OUTPUT and the weights-reader trio).
-fn swizzled_operands_from_flags(
-    ctx: &IrContext,
-    task: OpId,
-    flags: &FlagsMap,
-) -> Vec<ValueId> {
+fn swizzled_operands_from_flags(ctx: &IrContext, task: OpId, flags: &FlagsMap) -> Vec<ValueId> {
     let Some(f) = flags.get(&task) else {
         return vec![];
     };
@@ -169,6 +191,11 @@ fn can_swizzle_activation(ctx: &IrContext, task: OpId, flags: &mut FlagsMap) -> 
         if seg_slot(ctx, u, 2).is_some() {
             // E#99232: the user reads a storage-element table — the
             // swizzled-input support is not implemented
+            swz_probe(&format!(
+                "decline-set {:?} user={:?}",
+                ctx.op(task).loc,
+                ctx.op(u).loc
+            ));
             return false;
         }
         user_tasks.push(u);
@@ -187,12 +214,18 @@ fn can_swizzle_activation(ctx: &IrContext, task: OpId, flags: &mut FlagsMap) -> 
     }
     // :644-647 — the task's own demand with the NEW swizzle set
     if !check_cmx_usage(ctx, task, &output_buffs, flags) {
+        swz_probe(&format!("decline-cmx-own {:?}", ctx.op(task).loc));
         return false;
     }
     // :648-660 — every user task's demand with the op's results as the
     // new swizzle set
     for &u in &user_tasks {
         if !check_cmx_usage(ctx, u, &nce_results, flags) {
+            swz_probe(&format!(
+                "decline-cmx-user {:?} user={:?}",
+                ctx.op(task).loc,
+                ctx.op(u).loc
+            ));
             return false;
         }
     }
@@ -352,9 +385,10 @@ impl Pass for SwizzlingPass {
                 };
                 let f1 = flag_of(input1_task);
                 let f2 = flag_of(input2_task);
-                let inplace = module
-                    .get_attr(t, "is_inplace")
-                    .is_some();
+                let inplace = matches!(
+                    module.get_attr(t, "is_inplace"),
+                    Some(Attribute::Bool(true))
+                );
                 let fout = if inplace {
                     flags.get(&t).copied().unwrap_or_default().activation_output
                 } else {
@@ -363,6 +397,10 @@ impl Pass for SwizzlingPass {
                 if f1 != f2 || (inplace && (f1 != fout || f2 != fout)) {
                     // the disable priority: input1's producer, then
                     // input2's, then the inplace output
+                    swz_probe(&format!(
+                        "eltwise-disable {:?} f1={f1} f2={f2} fout={fout}",
+                        module.op(t).loc
+                    ));
                     if f1 {
                         if let Some(op) = input1_task {
                             if let Some(f) = flags.get_mut(&op) {
@@ -554,7 +592,11 @@ fn can_swizzle_weights(ctx: &IrContext, task: OpId, flags: &FlagsMap) -> bool {
     .into_iter()
     .flatten()
     .collect();
-    check_cmx_usage(ctx, task, &new_bufs, flags)
+    let ok = check_cmx_usage(ctx, task, &new_bufs, flags);
+    if !ok {
+        swz_probe(&format!("decline-weights-cmx {:?}", ctx.op(task).loc));
+    }
+    ok
 }
 
 /// `checkCMXUsage` (:194-258): the task's operand buffers, dedup by
@@ -569,8 +611,7 @@ fn can_swizzle_weights(ctx: &IrContext, task: OpId, flags: &FlagsMap) -> bool {
 /// the available-memory pin 0x17FC00 minus the trace-pinned effective
 /// CMX 1,471,472 = 100,368), limit cmxSize = 0x17FC00.
 fn check_cmx_usage(ctx: &IrContext, task: OpId, new_bufs: &[ValueId], flags: &FlagsMap) -> bool {
-    const CMX_SIZE: i64 =
-        crate::vpux::backend::vpux_ip::feasible_allocation::CMX_AVAILABLE as i64;
+    const CMX_SIZE: i64 = crate::vpux::backend::vpux_ip::feasible_allocation::CMX_AVAILABLE as i64;
     const TOTAL_CMX_SIZE: i64 = 1_471_472;
     const RESERVED_CMX: i64 = CMX_SIZE - TOTAL_CMX_SIZE;
     let registered = swizzled_operands_from_flags(ctx, task, flags);
@@ -778,6 +819,18 @@ mod tests {
         let _ = (task_b, task_c);
     }
 
+    /// The probe plumbing smoke test — the LFM r34 debugging aid.
+    #[test]
+    fn swz_probe_writes_the_file() {
+        std::env::set_var("ZEOLITE_SWZ_PROBE", "/tmp/opencode/probe-smoke.txt");
+        let _ = std::fs::remove_file("/tmp/opencode/probe-smoke.txt");
+        swz_probe("hello-probe");
+        assert!(
+            std::path::Path::new("/tmp/opencode/probe-smoke.txt").exists(),
+            "the probe file must exist after the first call"
+        );
+    }
+
     /// The LFM round-34 root, form 1: a task whose user reads a
     /// storage-element table (E#99232 — the SDPA qk_matmul users'
     /// [4,1152,1,1,4]si32 SET) DECLINES the activation swizzle — the
@@ -858,9 +911,19 @@ mod tests {
         let (task_a, alloc_a) = {
             let mut b = OpBuilder::new(&mut ctx);
             // 1x16x4x14000 f16 = 1,792,000 B — two roots exceed the CMX
-            let alloc_in = b.create(OpName::new("memref", "alloc"), vec![], vec![big(14000)], body);
+            let alloc_in = b.create(
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![big(14000)],
+                body,
+            );
             let iv = b.ctx().op(alloc_in).results[0];
-            let alloc_a = b.create(OpName::new("memref", "alloc"), vec![], vec![big(14000)], body);
+            let alloc_a = b.create(
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![big(14000)],
+                body,
+            );
             let av = b.ctx().op(alloc_a).results[0];
             let task_a = b.create(
                 OpName::new("VPUIP", "NCEClusterTask"),
@@ -883,7 +946,11 @@ mod tests {
         let seg = vec![
             1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
         ];
-        ctx.set_attr(task_a, "operandSegmentSizes", Attribute::IntArray(seg.clone()));
+        ctx.set_attr(
+            task_a,
+            "operandSegmentSizes",
+            Attribute::IntArray(seg.clone()),
+        );
         let pc = PassContext::default();
         SwizzlingPass.run(&mut ctx, &pc).expect("run");
         assert!(

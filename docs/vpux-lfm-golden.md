@@ -3995,4 +3995,159 @@ FA-entry sched-input dump + a scan-state trace at the first
 duplicated table each task reads); (3) the residual view-loc classes
 (unchanged).
 
+## (ay) Round 34 — THE +0x5C00 ROOT CLOSED (the swizzling activation arm's missing gates — the naming-artifact trap, third proof) + THE CMX TABLE FULLY CONVERGED + THE CONST POOL CONTENT-EXACT + THE READER-ASSIGNMENT SURFACE ISOLATED (2,047 slots permuted, identical multisets — the mission's surface 2, NOT downstream of the addresses).
+
+1. **THE DECOMPOSITION LADDER (all fresh, dump-first)**:
+   (a) `scripts/lfm-r34-cmx-match.py` — the loc-independent
+   (shape, elem-class) alloc-table match over both grammars (the
+   golden's %-names are MLIR-sanitized with the trailing _NNNN SSA id;
+   OUR locs carry the pass-suffix stamps the reference never prints —
+   `as_convolution`/`as_scaleshift`/`avgpool.first_split` = 0 rows in
+   EVERY reference dump — so locs are REPORTED, not matched). The
+   +0x5C00 decomposes to (i) the [8,64,1,1,4]x8,192-B table +
+   8x[64,1,1,4]x1,024-B tables block at OURS 0x40400 vs GOLD 0x52400,
+   (ii) the 8 [1,1152,1,4] tail staging singles each +0x2000, (iii) the
+   [64,1152,1,1]x48 + [8,64,1152,1,1]x6 SDPA weights +0x5C00 — ONE
+   buffer: ours 0x5a000 vs the golden's 0x54400.
+   (b) **THE FA-EXIT POPULATION PROOF** — our bt42 vs the reference's
+   own ref-after-fa.ir: **6,033 == 6,033 buffer rows, ZERO ours-only
+   classes**; the swizzled classes
+   ([1,16,2,128]/[1,16,2,1024]/[1,16,8,128]/[8,1,64,1,4]/[32,1,1,4]si32
+   /[32,16,1,1]) match **offset-for-offset** — the swizzle size/address
+   alignment was ALREADY 1:1. The only population residue is the
+   r32-named 18th [1,32,4,288] vs [1,1152,32,1] shape-form pair (the
+   same 73,728 B, blob-neutral). The +0x5C00 is PURELY the scan's
+   decision sequence.
+   (c) **THE PARTITIONER REPLAY**
+   (`scripts/lfm-r34-partitioner-replay.py` — a 1:1 Python re-derivation
+   of partitioner.cpp over our own ZDEC13_SCHED_TRACE stream, the
+   reserved head [0,0x18000) + the key-5 swizzle classes' 32,768-B
+   address alignment modeled): **817 run-2 allocations replay CLEAN**,
+   then the replay says **926,720 where our Rust said 950,272 —
+   THE GOLDEN'S ADDRESS**. The partitioner itself is faithful; the
+   state it was fed diverges.
+   (d) **THE SMOKING GUN** — the ZEOLITE_SCHED_INPUT dump's BUF rows:
+   `buf#3925<1x32x4x288xf16> align=32768` — the MIDDLE [1,32,4,288]
+   staging buffer of EVERY attention layer carries the swizzle address
+   alignment while its siblings carry align=64.
+
+2. **THE ROOT (cited)**: `Swizzling::canSwizzleActivation`
+   (swizzling.cpp:585-671) — our corpus-scoped translation lacked:
+   - **the E#99232 inputStorageElementTable decline (:623-626)**: every
+     user of the task's result must carry NO storage-element table.
+     The scale_multiply outputs' users are the qk_matmul NCE tasks
+     carrying the [4,1152,1,1,4]si32 SETs — the reference declines the
+     swizzle; ours swizzled all six (layers 2/5/8/10/12/14).
+   - **BOTH checkCMXUsage calls (:644-660)** — the own-task demand and
+     every user task's demand, at the alias-ROOT sizes (:217-221 — the
+     r15 shared view-source dispatch), the 1024-B size alignment and
+     the 32,768-B address alignment, against EVERY permutation
+     (:235-255), from the reserved base = cmxSize − getTotalCMXSize
+     = 100,368 to the 0x17FC00 limit (the 1,471,472-B effective CMX).
+   - the sparsity-map consistency check, the AllocDistributed arm, and
+     the users' activationInput flag-marking (:664-667).
+   The swizzled buffer's address alignment
+   (getAddressAlignmentForSwizzling(5, NPU40XX) = 16384×2,
+   swizzling_utils.cpp:35-51) made the run-2 scan skip the 64-aligned
+   gap start 926,720 (0xe2400 — right after the sibling staging) and
+   place it at the next 32K boundary 950,272 (0xe8000) — **+23,552 B =
+   EXACTLY 0x5C00** — cascading over the whole region.
+   **THE FIVE-PHASE STRUCTURE was also wrong** (the recorded
+   activation-first order): the reference collects the WEIGHTS flags
+   first (:809-815), the ACTIVATION flags second (:817-822 — reading
+   the weights flags through getSwizzledOperandsFromFlagsMap), the
+   multi-user weights consistency third, the ELTWISE matching loop
+   fourth (:851-897 — translated with the is_inplace arm), the stamps
+   LAST (:902-918). `swizzling.rs` now mirrors all five phases.
+
+3. **THE CONVERGENCE**: the blob 1,060,055,904 B (size-exact, sha
+   ad21267e..). **THE LEDGER 9 → 7 DIFF sections** —
+   task.dma.0.0/task.dma.0.1/shave.params CLOSED (the DMA records
+   byte-exact). **THE CMX TABLE FULLY CONVERGED** — zero real address
+   rotations; the [8,64,1152,1,1] at 0x54400 == the golden's; the
+   [64,1152,1,1]x48/[1,32,4,288]x24/[1,1152,1,4]x96/[64,1,1,4]x60
+   multisets IDENTICAL; only the known form classes remain (the
+   [8,1,1152,1,4]/[1,1152,32,1] pair, the [64,1,1,16]U8/[64,1,1,128]I1
+   mask class, the [512]/[32,16,1,1] swizzle-flatness class, the quant
+   spellings). **THE CONST POOL CONTENT-EXACT**: 3,113 == 3,113 slots,
+   shared classes 3,100, ours-only 0, gold-only 0, multiplicity
+   mismatches 0 — the +0x5C00 ptr class GONE.
+
+4. **THE REMAINING 7 SECTIONS = THE READER-ASSIGNMENT CLASS (the
+   mission's surface 2 — it SURVIVED the address convergence, so it is
+   NOT downstream of the addresses)**: the pool's slot window
+   [489..2535] (2,047 slots, ~484 MB) is PERMUTED between the sides
+   with IDENTICAL content multisets — the tasks read the same CONTENT
+   from different SLOTS. The head of the window: the golden's first
+   reads are [our-2535 (the layers.14 Concat_1 table), our-489 (the
+   layers.14 Concat_3 table), our-1523, our-1522, our-1007, our-1006,
+   our-491, our-490] where ours reads [489, 490, 491, ...] — the
+   [1,1,1,3072]U8 new_group_mul table consts' FIRST-READ ORDER
+   differs, then the 163,840-B fused blobs shift +5. The first
+   diverging reader: the task.dma.0.0 task at record offset 0x20548 —
+   ours reads the const at pool slot 490 where the golden reads the
+   same content at its slot 496; 2,051 rela addends differ.
+   task.dpu.invariant (176 B) + task.dpu.variant (40 B) +
+   MetadataSection (692 B) + perf.metrics (79 B) are its pid/ptr
+   cascade. THE NEXT INSTRUMENT: the reader-census diff — both sides'
+   DMA ops matched by list position, their const-input VALUES diffed;
+   the first task whose operand points at a different COPY of the same
+   content names the wiring divergence (the duplicated-const CSE/RAUW
+   direction — the r21 byte-equal-chain-distinct semantics' blind
+   side).
+
+GATES: vpux_gate_check 10/10 (the corpus sha 795525b2…c96 EXACT — the
+swizzle fix is corpus-neutral, first try); the lib suite 1,340 passed
+0 failed (+2: the_set_user_declines_activation_swizzle — the E#99232
+root form; the_cmx_usage_check_declines_oversized_demand — the
+1.79-MB two-root demand vs the 1,471,472-B effective CMX); cargo
+build --release ZERO warnings; the qwen and DS walls run on the final
+tree (the commit records the verdicts).
+
+## (az) Reproduce (round 34)
+
+```
+# THE CMX ALLOC-TABLE MATCH (the +0x5C00 decomposition)
+python3 scripts/lfm-r34-cmx-match.py \
+    ~/.cache/zeolite/refdump/lfm/r33d-bt99.ir \
+    ~/.cache/zeolite/refdump/lfm/r17-ref-final.ir
+# THE FA-EXIT POPULATION (6,033 == 6,033; zero ours-only)
+#   — the lfm-r32-alloc-universe.py form over our bt42 vs ref-after-fa.ir
+# THE PARTITIONER REPLAY (817 clean, then 926,720 vs 950,272)
+python3 scripts/lfm-r34-partitioner-replay.py \
+    ~/.cache/zeolite/refdump/lfm/r34a-sched-trace.txt 0x17FC00
+# THE ALIGNMENT EVIDENCE (the smoking gun in the sched-input dump)
+grep -E "pos=392[25]|pos=3926" ~/.cache/zeolite/refdump/lfm/r34a-sched-input.txt
+# THE WALK UNDER THE FIX + THE LEDGER
+bash scripts/lfm-run.sh r34b
+bash scripts/heavy-run.sh 6G ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r34b.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 7 DIFF sections (was 9): the DMA
+                                  # sections + shave.params CLOSED
+# THE POOL (content-exact)
+bash scripts/heavy-run.sh 6G python3 scripts/lfm-pool-slots.py \
+    ~/.cache/zeolite/refdump/lfm/r34b.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 3113 == 3113 slots; shared 3100;
+                                  # ours-only 0; gold-only 0; delta +0
+# THE READER-ASSIGNMENT WINDOW (the next round's surface)
+#   ours[489..2535] permuted vs gold — the same-content lookup:
+#   ours[489]==gold[490], ours[490]==gold[496], gold[489]==ours[2535]
+# THE REFERENCE'S OWN SCHEDULER TRACE (the event-stream oracle)
+bash scripts/lfm-r34-ref-trace.sh r34-ref-sched 21600
+```
+
+THE NEXT ROUND'S NAMED SURFACE (the ladder, re-ranked): (1) THE
+READER-ASSIGNMENT ROOT — the duplicated-const copy wiring (the
+[1,1,1,3072]U8 new_group_mul tables at the window head + the
+163,840-B fused blobs' +5 shift): the reader-census diff (both sides'
+DMA const-inputs by list position) names the first task whose operand
+points at a different copy; the candidate mechanism is the CSE/fold
+RAUW direction (which duplicate survives and which uses re-point —
+the OperationFolder's insertion order vs ours); (2) the DPU/rela pid
+cascade closes with it; (3) the residual view-loc classes (the
+[64,1,1,16]U8/[64,1,1,128]I1 mask class + the [512]/[32,16,1,1]
+swizzle-flatness class — form-only).
+
 
