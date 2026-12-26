@@ -13,6 +13,32 @@ use std::hash::Hash;
 
 use crate::vpux::core::partitioner::{AddressType, Direction, Partitioner, INVALID_ADDRESS};
 
+/// ZEOLITE_PART_TRACE=<path> (LFM r34): the partitioner-event probe —
+/// every scan alloc/free with the resulting gap-list signature, so the
+/// Rust scan's partitioner state can be diffed against the 1:1 replay
+/// (scripts/lfm-r34-partitioner-replay.py) and the reference's own
+/// trace. Zero output unless the env var is set.
+fn part_trace(msg: &str) {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let f = FILE.get_or_init(|| {
+        let path = std::env::var("ZEOLITE_PART_TRACE").ok()?;
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        Some(Mutex::new(f))
+    });
+    if let Some(m) = f {
+        let _ = writeln!(m.lock().unwrap(), "{msg}");
+    }
+}
+
+use std::fs::OpenOptions;
+
 /// linear_scan.hpp:26-33 — the Handler interface requirements.
 pub trait ScanHandler<LiveRange> {
     fn is_alive(&self, r: &LiveRange) -> bool;
@@ -336,6 +362,12 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
 
         guard.push((new_addr, new_size));
         *out_addr = new_addr;
+        let gaps = self.partitioner.gaps();
+        let sig = gaps
+            .iter()
+            .map(|g| g.end - g.begin)
+            .sum::<AddressType>();
+        part_trace(&format!("alloc {new_addr} {new_size} gs {} {}", gaps.len(), sig));
         true
     }
 
@@ -344,8 +376,12 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
         let range = self.live_ranges[idx].clone();
         let addr = self.handler.get_address(&range);
         let size = self.handler.get_size(&range);
+        part_trace(&format!("free {addr} {size}"));
         self.partitioner.free(addr, size);
         self.handler.freed(&range);
+        let gaps = self.partitioner.gaps();
+        let sig = gaps.iter().map(|g| g.end - g.begin).sum::<AddressType>();
+        part_trace(&format!("gs {} {}", gaps.len(), sig));
         let last = self.live_ranges.len() - 1;
         self.live_ranges[idx] = self.live_ranges[last].clone();
         self.live_ranges.pop();
@@ -358,6 +394,7 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
         let candidate = self.live_ranges[min_idx].clone();
         let spilled_addr = self.handler.get_address(&candidate);
         let spilled_size = self.handler.get_size(&candidate);
+        part_trace(&format!("free {spilled_addr} {spilled_size}"));
         self.partitioner.free(spilled_addr, spilled_size);
         let last = self.live_ranges.len() - 1;
         self.live_ranges[min_idx] = self.live_ranges[last].clone();

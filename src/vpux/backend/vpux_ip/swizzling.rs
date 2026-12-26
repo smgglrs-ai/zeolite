@@ -16,10 +16,16 @@
 //! activationBufferSwizzling :668-745, corpus-scoped):
 //! - a task's output buffer is swizzlable iff EVERY user of the task's
 //!   result is an NCEClusterTask (:609-622 — a view/DMA consumer
-//!   declines), the output buffer is an allocation (:637-645), the
-//!   output rank < 5 (:586-590), and the CMX usage check passes
-//!   (:647-652 — the corpus never comes close to the 1.5 MB CMX, the
-//!   recorded corpus-unreached arm);
+//!   declines), the user carries no inputStorageElementTable
+//!   (:623-626 — the E#99232 SEP decline, THE LFM round-34 root: the
+//!   SDPA qk_matmul users carry the [4,1152,1,1,4]si32 SETs, so the
+//!   reference declines the scale_multiply outputs ours swizzled),
+//!   the output buffer is an allocation (:637-645), the output
+//!   rank < 5 (:586-590), the OWN checkCMXUsage passes (:644-647)
+//!   and EVERY user task's checkCMXUsage passes (:648-660 — the
+//!   check counts the operand ALIAS ROOTS at their aligned sizes
+//!   over every permutation against the effective CMX; the corpus
+//!   never comes close, but the LFM SDPA band does);
 //! - the swizzle key is ALWAYS SWIZZLING_KEY_5 (utils/swizzling_
 //!   utils.hpp:27), the ADDRESS alignment =
 //!   getAddressAlignmentForSwizzling(5, NPU40XX) = 16384 * 2 = 32768
@@ -33,6 +39,17 @@
 //!   the key to the DeclareBuffer — the reference's own
 //!   post-allocation form: `VPURT.DeclareBuffer <CMX_NN> [0] <131072>
 //!   {swizzlingKey = 5 : i64}`).
+//!
+//! THE FIVE-PHASE STRUCTURE (safeRunOnFunc :806-918 — the LFM
+//! round-34 correction, the recorded activation-first order was
+//! WRONG): the WEIGHTS flags collect first (:809-815), the ACTIVATION
+//! flags second (:817-822 — canSwizzleActivation reads the weights
+//! flags through getSwizzledOperandsFromFlagsMap inside checkCMXUsage,
+//! and marks the users' activationInput flags :664-667), the
+//! multi-user weights consistency loop third (:826-848), the ELTWISE
+//! matching loop fourth (:851-897 — until no change), the STAMPS last
+//! (:902-918 — per task, the weights consts then the activation
+//! alloc).
 //!
 //! THE MNIST FORM: conv1/pool1/conv2 outputs swizzle (their only
 //! consumers are the next NCE tasks — the parent_input/output operand
@@ -59,32 +76,134 @@ pub const SWIZZLING_ADDRESS_ALIGNMENT: i64 = 32768;
 /// SWIZZLING_SIZE_ALIGNMENT_VPUX40XX (swizzling_utils.hpp:32).
 pub const SWIZZLING_SIZE_ALIGNMENT: i64 = 1024;
 
-/// canSwizzleActivation (:593-652) — the corpus form: every user of
-/// the task's RESULT must be an NCEClusterTask, the output buffer an
-/// allocation, the rank < 5.
-fn can_swizzle_activation(ctx: &IrContext, task: OpId) -> bool {
+/// swizzling.cpp:67-70 OpSwizzlingFlags.
+#[derive(Clone, Copy, Default, Debug)]
+struct OpSwizzlingFlags {
+    activation_input: bool,
+    activation_output: bool,
+    weight_input: bool,
+}
+
+/// OpsInfo::opsSwizzlingFlagsMap — keyed by the task OpId (the C++
+/// keys by the op pointer; the IR order approximates the arena order).
+type FlagsMap = std::collections::HashMap<OpId, OpSwizzlingFlags>;
+
+/// getSwizzledOperandsFromFlagsMap (:543-577) — the task's operand
+/// set the flags map already registers as swizzled (the activation
+/// INPUT/OUTPUT and the weights-reader trio).
+fn swizzled_operands_from_flags(
+    ctx: &IrContext,
+    task: OpId,
+    flags: &FlagsMap,
+) -> Vec<ValueId> {
+    let Some(f) = flags.get(&task) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    if f.activation_input {
+        out.extend(seg_slot(ctx, task, 0)); // input
+        out.extend(seg_slot(ctx, task, 1)); // input_sparsity_map
+    }
+    if f.weight_input {
+        out.extend(seg_slot(ctx, task, 3)); // weights
+        out.extend(seg_slot(ctx, task, 5)); // weight_table
+        out.extend(seg_slot(ctx, task, 4)); // weights_sparsity_map
+    }
+    if f.activation_output {
+        out.extend(seg_slot(ctx, task, 20)); // output_buff
+        out.extend(seg_slot(ctx, task, 21)); // output_sparsity_map_buff
+    }
+    out
+}
+
+/// The AliasesInfo::getRoots(operand).begin() surrogate — the operand's
+/// buffer ROOT: the view-like defining-op chain's base value (a
+/// non-view operand — an alloc, a block arg — is its own root; the r15
+/// shared view-source dispatch).
+fn alias_root(ctx: &IrContext, v: ValueId) -> ValueId {
+    let mut cur = v;
+    loop {
+        let crate::vpux::ir::ValueDef::OpResult { op, .. } = ctx.value(cur).def else {
+            return cur;
+        };
+        match crate::vpux::backend::vpux_ip::ops::view_like_view_source(ctx, op) {
+            Some(src) if src != cur => cur = src,
+            _ => return cur,
+        }
+    }
+}
+
+/// canSwizzleActivation (:585-671) — the FULL gate chain.
+fn can_swizzle_activation(ctx: &IrContext, task: OpId, flags: &mut FlagsMap) -> bool {
     let result = ctx.op(task).results[0];
     let ty = ctx.value(result).ty.clone();
+    // :587-594 — the 5-d activation decline
     if ty.shape.rank() >= 5 {
         return false;
     }
+    // :596-602 — nceResults/outputBuffs (the sparsity-map arms are the
+    // no-SM form on this graph)
+    let mut nce_results = vec![result];
+    let mut output_buffs = vec![];
+    output_buffs.extend(seg_slot(ctx, task, 20)); // output_buff
+    if output_buffs.is_empty() {
+        return false; // no output buffer — nothing to swizzle
+    }
+    if let Some(&sm) = ctx.op(task).results.get(1) {
+        nce_results.push(sm);
+        output_buffs.extend(seg_slot(ctx, task, 21)); // output_sparsity_map_buff
+    }
+    // :604-630 — every user must be an NCE task, sparsity-consistent,
+    // and carry NO inputStorageElementTable (E#99232)
+    let mut user_tasks: Vec<OpId> = vec![];
     for &u in ctx.users(result).iter() {
         let n = ctx.op(u).name.clone();
         if !(n.dialect == "VPUIP" && n.op == "NCEClusterTask") {
             return false;
         }
+        if ctx.op(task).results.len() > 1 {
+            if seg_slot(ctx, u, 1) != Some(nce_results[1]) {
+                return false;
+            }
+        }
+        if seg_slot(ctx, u, 2).is_some() {
+            // E#99232: the user reads a storage-element table — the
+            // swizzled-input support is not implemented
+            return false;
+        }
+        user_tasks.push(u);
     }
-    // the output buffer (operand slot 20) must be an allocation
-    let Some(output_buff) = output_buff_of(ctx, task) else {
-        return false;
-    };
-    if let crate::vpux::ir::ValueDef::OpResult { op, .. } = ctx.value(output_buff).def {
+    // :632-642 — every output buff must be an allocation
+    for buff in &output_buffs {
+        let crate::vpux::ir::ValueDef::OpResult { op, .. } = ctx.value(*buff).def else {
+            return false;
+        };
         let n = ctx.op(op).name.clone();
-        if n.dialect == "memref" && n.op == "alloc" {
-            return true;
+        if !(n.dialect == "memref" && n.op == "alloc")
+            && !(n.dialect == "VPURT" && n.op == "AllocDistributed")
+        {
+            return false;
         }
     }
-    false
+    // :644-647 — the task's own demand with the NEW swizzle set
+    if !check_cmx_usage(ctx, task, &output_buffs, flags) {
+        return false;
+    }
+    // :648-660 — every user task's demand with the op's results as the
+    // new swizzle set
+    for &u in &user_tasks {
+        if !check_cmx_usage(ctx, u, &nce_results, flags) {
+            return false;
+        }
+    }
+    // :664-667 — mark the users' activationInput (the later tasks'
+    // checkCMXUsage reads it through swizzled_operands_from_flags)
+    for &u in &user_tasks {
+        if let Some(f) = flags.get_mut(&u) {
+            f.activation_input = true;
+        }
+    }
+    true
 }
 
 /// The task's output-buffer operand (operandSegmentSizes slot 20 —
@@ -142,10 +261,6 @@ impl Pass for SwizzlingPass {
         "dialect/VPUIP/transforms/passes/swizzling.cpp (the activation arm + the MILE-35 weights arm :264-416/:808-840 — canSwizzleWeights' non-fused Copy-from-const path, the multi-user consistency loop, constantBufferSwizzling's stamps; the eltwise matching loop stays the corpus-unreached surface)"
     }
     fn run(&mut self, module: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
-        // safeRunOnFunc's activation walk (:813-818): collect the
-        // eligible tasks FIRST (the flags map), then stamp — the
-        // two-phase order the reference keeps so the user-marking
-        // (:648-652) sees the pre-stamp graph
         let tasks: Vec<OpId> = module
             .walk_block(module.module_block())
             .into_iter()
@@ -154,73 +269,155 @@ impl Pass for SwizzlingPass {
                 n.dialect == "VPUIP" && n.op == "NCEClusterTask"
             })
             .collect();
-        let eligible: Vec<OpId> = tasks
+        // PHASE 1 (:809-815) — the weights flags FIRST (the C++'s
+        // iteration order; the activation arm reads them through
+        // checkCMXUsage)
+        let mut flags: FlagsMap = tasks
             .iter()
             .copied()
-            .filter(|&t| can_swizzle_activation(module, t))
+            .map(|t| (t, OpSwizzlingFlags::default()))
             .collect();
-        for t in eligible {
-            let Some(buff) = output_buff_of(module, t) else {
-                continue;
-            };
-            let crate::vpux::ir::ValueDef::OpResult { op: alloc, .. } = module.value(buff).def
-            else {
-                continue;
-            };
-            // activationBufferSwizzling's allocation replacement
-            // (:726-733): the swizzle key + the address alignment ride
-            // the allocation; FeasibleAllocation consumes them
-            stamp_alloc_swizzle(module, alloc);
-        }
-        // MILE-35 — THE WEIGHTS ARM (:807-811 + :815-836): the first
-        // walk collects canSwizzleWeights per task; the consistency
-        // loop then disables a task whose weights value has any NCE
-        // user that does NOT swizzle (the shared-const accuracy rule);
-        // constantBufferSwizzling (:472-540, the non-tiled arm) stamps
-        // the const's type-scheme (our swizzlingKey attr surrogate —
-        // Const.ApplySwizzling materializes the bytes later) and
-        // replaces the Copy's output allocation
-        let mut weight_flags: std::collections::HashMap<OpId, bool> =
-            std::collections::HashMap::new();
         for &t in tasks.iter() {
-            weight_flags.insert(t, can_swizzle_weights(module, t));
+            if can_swizzle_weights(module, t, &flags) {
+                flags.get_mut(&t).unwrap().weight_input = true;
+            }
         }
-        let flagged: Vec<OpId> = weight_flags
-            .iter()
-            .filter(|(_, &f)| f)
-            .map(|(&t, _)| t)
-            .collect();
-        for t in flagged {
-            // :822-834 — every NCE user of the weights value must also
-            // carry the weightInput flag
+        // PHASE 2 (:817-822) — the activation flags (the IR order, so
+        // the user-marking :664-667 propagates along the reference's
+        // own walk)
+        for &t in tasks.iter() {
+            if can_swizzle_activation(module, t, &mut flags) {
+                flags.get_mut(&t).unwrap().activation_output = true;
+            }
+        }
+        // PHASE 3 (:826-848) — the multi-user weights consistency: a
+        // weights value shared with an unflagged NCE user disables the
+        // swizzle (the weights/table must swizzle together)
+        for &t in tasks.iter() {
+            if !flags.get(&t).copied().unwrap_or_default().weight_input {
+                continue;
+            }
             let Some(w) = weights_slot_of(module, t) else {
                 continue;
             };
-            let users: Vec<OpId> = module.users(w);
-            for u in users {
+            for u in module.users(w) {
                 if module.op(u).name.dialect == "VPUIP" && module.op(u).name.op == "NCEClusterTask"
                 {
-                    if !weight_flags.get(&u).copied().unwrap_or(false) {
-                        weight_flags.insert(t, false);
+                    if !flags.get(&u).copied().unwrap_or_default().weight_input {
+                        flags.get_mut(&t).unwrap().weight_input = false;
                     }
                 }
             }
         }
-        for &t in tasks.iter() {
-            if !weight_flags.get(&t).copied().unwrap_or(false) {
-                continue;
+        // PHASE 4 (:851-897) — the eltwise matching loop (until no
+        // change): mismatched input swizzling disables the odd one out
+        loop {
+            let mut any_updated = false;
+            for &t in tasks.iter() {
+                let task_type = module
+                    .get_attr(t, "nce_task_type")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(0);
+                if task_type != 4 {
+                    continue; // ELTWISE
+                }
+                let input1 = seg_slot(module, t, 0);
+                let input2 = seg_slot(module, t, 3);
+                let input1_task = input1.and_then(|v| match module.value(v).def {
+                    crate::vpux::ir::ValueDef::OpResult { op, .. } => {
+                        let n = &module.op(op).name;
+                        if n.dialect == "VPUIP" && n.op == "NCEClusterTask" {
+                            Some(op)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                });
+                let input2_task = input2.and_then(|v| match module.value(v).def {
+                    crate::vpux::ir::ValueDef::OpResult { op, .. } => {
+                        let n = &module.op(op).name;
+                        if n.dialect == "VPUIP" && n.op == "NCEClusterTask" {
+                            Some(op)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                });
+                let flag_of = |op: Option<OpId>| -> bool {
+                    op.and_then(|o| flags.get(&o).copied())
+                        .map(|f| f.activation_output)
+                        .unwrap_or(false)
+                };
+                let f1 = flag_of(input1_task);
+                let f2 = flag_of(input2_task);
+                let inplace = module
+                    .get_attr(t, "is_inplace")
+                    .is_some();
+                let fout = if inplace {
+                    flags.get(&t).copied().unwrap_or_default().activation_output
+                } else {
+                    false
+                };
+                if f1 != f2 || (inplace && (f1 != fout || f2 != fout)) {
+                    // the disable priority: input1's producer, then
+                    // input2's, then the inplace output
+                    if f1 {
+                        if let Some(op) = input1_task {
+                            if let Some(f) = flags.get_mut(&op) {
+                                f.activation_output = false;
+                            }
+                        }
+                        any_updated = true;
+                    } else if f2 {
+                        if let Some(op) = input2_task {
+                            if let Some(f) = flags.get_mut(&op) {
+                                f.activation_output = false;
+                            }
+                        }
+                        any_updated = true;
+                    } else if inplace && fout {
+                        if let Some(f) = flags.get_mut(&t) {
+                            f.activation_output = false;
+                        }
+                        any_updated = true;
+                    }
+                }
             }
-            // constantBufferSwizzling over the weights-reader operands
-            // (:541-553 — weights, weightTable, weightsSparsityMap)
-            for v in [
-                weights_slot_of(module, t),
-                weight_table_slot_of(module, t),
-                weights_sparsity_map_slot_of(module, t),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                constant_buffer_swizzle(module, v);
+            if !any_updated {
+                break;
+            }
+        }
+        // PHASE 5 (:902-918) — the stamps, per task (the weights
+        // consts then the activation alloc, the reference's per-op
+        // interleaving)
+        for &t in tasks.iter() {
+            let f = flags.get(&t).copied().unwrap_or_default();
+            if f.weight_input {
+                for v in [
+                    weights_slot_of(module, t),
+                    weights_sparsity_map_slot_of(module, t),
+                    weight_table_slot_of(module, t),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    constant_buffer_swizzle(module, v);
+                }
+            }
+            if f.activation_output {
+                let Some(buff) = output_buff_of(module, t) else {
+                    continue;
+                };
+                let crate::vpux::ir::ValueDef::OpResult { op: alloc, .. } = module.value(buff).def
+                else {
+                    continue;
+                };
+                // activationBufferSwizzling's allocation replacement
+                // (:726-733): the swizzle key + the address alignment
+                // ride the allocation; FeasibleAllocation consumes them
+                stamp_alloc_swizzle(module, alloc);
             }
         }
         Ok(())
@@ -299,7 +496,7 @@ fn seg_slot(ctx: &IrContext, task: OpId, slot: usize) -> Option<ValueId> {
 ///   must be Copy-of-const (:376-399, checkCopyOfContentForSwizzling)
 /// - checkCMXUsage (:194-258): every permutation of the task's
 ///   operand buffers at their alignments must fit the CMX
-fn can_swizzle_weights(ctx: &IrContext, task: OpId) -> bool {
+fn can_swizzle_weights(ctx: &IrContext, task: OpId, flags: &FlagsMap) -> bool {
     let Some(weights) = weights_slot_of(ctx, task) else {
         return false;
     };
@@ -348,23 +545,8 @@ fn can_swizzle_weights(ctx: &IrContext, task: OpId) -> bool {
             return false;
         }
     }
-    check_cmx_usage(ctx, task)
-}
-
-/// `checkCMXUsage` (:194-258): the task's operand buffers (deduplicated),
-/// the to-swizzle ones at their aligned sizes + the 32768-B address
-/// alignment and the rest at their raw sizes + DEFAULT_CMX_ALIGNMENT,
-/// must fit the CMX workspace in EVERY permutation (the allocation
-/// order is unknown at this stage). The swizzle-set here is the
-/// weights-reader trio (the new bufs) — the activation arm's outputs
-/// are the corpus-scoped recorded arm (the mnist form never comes
-/// close to the limit).
-fn check_cmx_usage(ctx: &IrContext, task: OpId) -> bool {
-    const RESERVED_CMX: i64 = 0x18000;
-    const CMX_SIZE: i64 = 0x18000 + 0x17FC00;
-    let mut bufs: Vec<(i64, i64)> = Vec::new();
-    let mut seen: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
-    let swizzle_set: Vec<ValueId> = [
+    // the new-swizzle set = the weights-reader trio (:404-409)
+    let new_bufs: Vec<ValueId> = [
         weights_slot_of(ctx, task),
         weight_table_slot_of(ctx, task),
         weights_sparsity_map_slot_of(ctx, task),
@@ -372,13 +554,40 @@ fn check_cmx_usage(ctx: &IrContext, task: OpId) -> bool {
     .into_iter()
     .flatten()
     .collect();
+    check_cmx_usage(ctx, task, &new_bufs, flags)
+}
+
+/// `checkCMXUsage` (:194-258): the task's operand buffers, dedup by
+/// ALIAS ROOT (:217-221 — the fused weights/table/sparsity trio shares
+/// one root; a view chain's root is its base buffer), the swizzled
+/// ones (the NEW set ∪ the flags-map-registered set :207-213) at their
+/// 1024-aligned sizes + the 32768-B address alignment and the rest at
+/// their raw sizes + DEFAULT_CMX_ALIGNMENT (:226-232), must fit the
+/// CMX workspace in EVERY permutation (the allocation order is
+/// unknown at this stage; :235-255). The budget: start at
+/// deviceInfo.reservedCMXSize = cmxSize − getTotalCMXSize (:777-778 —
+/// the available-memory pin 0x17FC00 minus the trace-pinned effective
+/// CMX 1,471,472 = 100,368), limit cmxSize = 0x17FC00.
+fn check_cmx_usage(ctx: &IrContext, task: OpId, new_bufs: &[ValueId], flags: &FlagsMap) -> bool {
+    const CMX_SIZE: i64 =
+        crate::vpux::backend::vpux_ip::feasible_allocation::CMX_AVAILABLE as i64;
+    const TOTAL_CMX_SIZE: i64 = 1_471_472;
+    const RESERVED_CMX: i64 = CMX_SIZE - TOTAL_CMX_SIZE;
+    let registered = swizzled_operands_from_flags(ctx, task, flags);
+    let mut bufs: Vec<(i64, i64)> = Vec::new();
+    let mut roots: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
     for v in ctx.op(task).operands.iter().copied() {
-        if !seen.insert(v) {
+        let buffer_swizzled = new_bufs.contains(&v) || registered.contains(&v);
+        let root = alias_root(ctx, v);
+        // :217-221 — dedup by the ROOT (the trio's fused root counts
+        // once)
+        if !roots.insert(root) {
             continue;
         }
-        let ty = &ctx.value(v).ty;
-        let raw = ty.shape.total_size().unwrap_or(0) * (ty.elem_type.bit_width() as i64 + 7) / 8;
-        if swizzle_set.contains(&v) {
+        // :223-224 — the ROOT's getTotalAllocSize (the span form —
+        // r15's total_alloc_size_span)
+        let raw = ctx.value(root).ty.total_alloc_size_span() as i64;
+        if buffer_swizzled {
             bufs.push((
                 (raw + SWIZZLING_SIZE_ALIGNMENT - 1) / SWIZZLING_SIZE_ALIGNMENT
                     * SWIZZLING_SIZE_ALIGNMENT,
@@ -392,7 +601,6 @@ fn check_cmx_usage(ctx: &IrContext, task: OpId) -> bool {
         }
     }
     bufs.sort();
-    bufs.dedup();
     // every permutation must fit (std::next_permutation over the sorted
     // list covers all orderings)
     let mut perm = bufs.clone();
@@ -568,5 +776,119 @@ mod tests {
             "the PermuteCast-consumed output declines"
         );
         let _ = (task_b, task_c);
+    }
+
+    /// The LFM round-34 root, form 1: a task whose user reads a
+    /// storage-element table (E#99232 — the SDPA qk_matmul users'
+    /// [4,1152,1,1,4]si32 SET) DECLINES the activation swizzle — the
+    /// scale_multiply outputs stay unswizzled exactly like the
+    /// reference's (the +0x5C00 CMX rotation's root).
+    #[test]
+    fn the_set_user_declines_activation_swizzle() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (_func, body) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb)
+        };
+        let (task_a, alloc_a, task_b) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let alloc_in = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(4)], body);
+            let iv = b.ctx().op(alloc_in).results[0];
+            let alloc_a = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(4)], body);
+            let av = b.ctx().op(alloc_a).results[0];
+            let task_a = b.create(
+                OpName::new("VPUIP", "NCEClusterTask"),
+                vec![iv, av],
+                vec![ty(4)],
+                body,
+            );
+            let ra = b.ctx().op(task_a).results[0];
+            let set_alloc = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(4)], body);
+            let setv = b.ctx().op(set_alloc).results[0];
+            let alloc_b = b.create(OpName::new("memref", "alloc"), vec![], vec![ty(4)], body);
+            let bv = b.ctx().op(alloc_b).results[0];
+            // the qk_matmul user: input=ra, input_storage_element_table=setv
+            // (slot 2), output_buff=bv (slot 20)
+            let task_b = b.create(
+                OpName::new("VPUIP", "NCEClusterTask"),
+                vec![ra, setv, bv],
+                vec![ty(4)],
+                body,
+            );
+            (task_a, alloc_a, task_b)
+        };
+        let seg_a = vec![
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        ];
+        let seg_b = vec![
+            1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        ];
+        ctx.set_attr(task_a, "operandSegmentSizes", Attribute::IntArray(seg_a));
+        ctx.set_attr(task_b, "operandSegmentSizes", Attribute::IntArray(seg_b));
+        let pc = PassContext::default();
+        SwizzlingPass.run(&mut ctx, &pc).expect("run");
+        assert!(
+            ctx.get_attr(alloc_a, "swizzlingKey").is_none(),
+            "the SET-reading user declines the producer's activation swizzle (E#99232)"
+        );
+    }
+
+    /// The LFM round-34 root, form 2: checkCMXUsage — a task whose own
+    /// operand-root demand (with the swizzle's 1024-B size alignment
+    /// and the 32768-B address alignment) exceeds the effective CMX
+    /// (1,471,472 B from the 100,368-B reserved base) in SOME
+    /// permutation declines the activation swizzle.
+    #[test]
+    fn the_cmx_usage_check_declines_oversized_demand() {
+        let big = |n: i64| {
+            NdType::new(
+                Shape(vec![1, 16, 4, n]),
+                DimsOrder::from_num_dims(4),
+                ElemType::F16,
+                MemoryKind::CMX_NN,
+            )
+        };
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (_func, body) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb)
+        };
+        let (task_a, alloc_a) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            // 1x16x4x14000 f16 = 1,792,000 B — two roots exceed the CMX
+            let alloc_in = b.create(OpName::new("memref", "alloc"), vec![], vec![big(14000)], body);
+            let iv = b.ctx().op(alloc_in).results[0];
+            let alloc_a = b.create(OpName::new("memref", "alloc"), vec![], vec![big(14000)], body);
+            let av = b.ctx().op(alloc_a).results[0];
+            let task_a = b.create(
+                OpName::new("VPUIP", "NCEClusterTask"),
+                vec![iv, av],
+                vec![big(4)],
+                body,
+            );
+            let ra = b.ctx().op(task_a).results[0];
+            // the NCE user (no SET) so only the CMX check can decline
+            let alloc_b = b.create(OpName::new("memref", "alloc"), vec![], vec![big(4)], body);
+            let bv = b.ctx().op(alloc_b).results[0];
+            let _task_b = b.create(
+                OpName::new("VPUIP", "NCEClusterTask"),
+                vec![ra, bv],
+                vec![big(4)],
+                body,
+            );
+            (task_a, alloc_a)
+        };
+        let seg = vec![
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        ];
+        ctx.set_attr(task_a, "operandSegmentSizes", Attribute::IntArray(seg.clone()));
+        let pc = PassContext::default();
+        SwizzlingPass.run(&mut ctx, &pc).expect("run");
+        assert!(
+            ctx.get_attr(alloc_a, "swizzlingKey").is_none(),
+            "the 1.79 MB two-root demand exceeds the 1,471,472-B effective CMX — declines"
+        );
     }
 }
