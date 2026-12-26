@@ -32,6 +32,7 @@
 
 use crate::vpux::ir::{IrContext, OpName};
 
+pub mod adapt_odu_permute;
 pub mod adapt_shapes_for_scale_shift;
 pub mod adjust_convolution_input_shape;
 pub mod adjust_convolution_weights;

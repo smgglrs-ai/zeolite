@@ -2496,9 +2496,27 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.dimension-alignment",
         "dialect/IE/transforms/pipelines.cpp:33-44 (AlignDimensionsForDPU, AdjustInputShape-2nd site, canonicalizer, THE 3RD propagate-affine-reshape site :39, OptimizeSliceExpand, canonicalizer)",
     ));
+    // NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 —
+    // arch40xx::buildFinalTransformationPipeline (after DimensionAlignment,
+    // before the Shave configs / ConvertIEToVPUNCE). LFM ROUND 37: the
+    // FIRST member TRANSLATED — the ODU-permute adaptor that re-stamps
+    // the 1-dim-carrying outputs of the LayerWithPermuteInterface ops
+    // (Convolution/GroupConvolution/TransposedConvolution/MaxPool/
+    // AvgPool/Add/Interpolate — the arch37xx table the 40XX registry
+    // reuses, NPU40XX/interfaces_registry.cpp:45-46) to the ODU's
+    // better-read order + a restoring PermuteCast: the LFM's 20
+    // conv-state MaxPools ([1,2048,3,1] NCHW out, W=1 → NWCH) are the
+    // blob's odu_cfg configurePermuteMode residue class (a) — the r36
+    // round's 2-section remainder. The SDPA MaxPools decline at the
+    // 1-dims gate, the pools/convs/adds at in==out; the corpus chains
+    // never reach this member (their pinned stage lists end at
+    // convert-mem-permute-to-op).
+    v.push(pass(
+        crate::vpux::passes::adapt_odu_permute::AdaptODUPermutePass,
+    )); // buildFinalTransformationPipeline:122
     v.push(gap(
-        "IE.final-transformation",
-        "NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 (adapt-odu-permute, fuse-inefficient-tile-for-add, optimize-identity-pool, propagate-shape-cast/permute-cast)",
+        "IE.final-transformation<rest>",
+        "NPU40XX/dialect/IE/transforms/pipelines.cpp:124-140 (fuse-inefficient-tile-for-add, convert-expand-to-conv, optimize-identity-pool, fuse-D2S-expand-channels, propagate-shape-cast/permute-cast, move-dynamic-dequantize-to-user)",
     ));
     v.push(gap(
         "Shave.apply-external-kernel-configs",

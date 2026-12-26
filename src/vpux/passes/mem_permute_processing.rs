@@ -752,7 +752,7 @@ fn get_nhwc_output_layout(mem_permute: &DimsOrder) -> DimsOrder {
 
 /// utils/permute_utils.cpp:286-301 `inferNewTypeWithMemPerm` (the
 /// non-quant arm — the corpus is f16).
-fn infer_new_type_with_mem_perm(
+pub(crate) fn infer_new_type_with_mem_perm(
     old: &NdType,
     mem_perm: &DimsOrder,
     dst_order: &DimsOrder,
@@ -766,7 +766,7 @@ fn infer_new_type_with_mem_perm(
 /// utils/permute_utils.cpp:305-360 `tryToFindPermutationForPermuteCast`
 /// — a mem permutation P with applyPerm(inMem, P) == outMem, matching
 /// dims by size (unique sizes; equal sizes keep their relative order).
-fn try_to_find_permutation_for_permute_cast(
+pub(crate) fn try_to_find_permutation_for_permute_cast(
     in_ty: &NdType,
     out_order: &DimsOrder,
     out_shape: &[i64],
