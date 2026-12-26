@@ -4485,4 +4485,116 @@ fmt --all --check` clean; the
 LFM walk determinism r36c == r36d byte-identical (sha `f208f09e…`,
 198.8 s at 4,122 MB RSS — the envelope holds).
 
+## (be) Round 37 — THE to_maxpool ODU-PERMUTE CLASS CLOSED —
+`IE.adapt-odu-permute` TRANSLATED 1:1 FROM ITS RECORDED-GAP SLOT (the
+final-transformation pipeline's first member): **THE DPU RESIDUE 21+1
+→ 1+1 RECORDS** — the 20 conv-state MaxPool DPU records now carry the
+golden's NWCH `odu_cfg` configurePermuteMode.
+
+1. **THE ROOT** (NPU40XX/dialect!transforms/pipelines.cpp:122 — the
+   `buildFinalTransformationPipeline`'s FIRST member, our `IE
+   .final-transformation` gap): the reference re-stamps the outputs of
+   the `LayerWithPermuteInterface` ops (Convolution/GroupConvolution/
+   TransposedConvolution/MaxPool/AvgPool/Add/Interpolate — the arch37xx
+   table the 40XX registry reuses) to the ODU's better-read order (the
+   pass td's own table: NHWC/NWHC 32-64 elems/clock, NWCH/NCWH 16,
+   NHCW/NCHW 4) when the output carries a non-batch 1-dim, inserting a
+   restoring PermuteCast.
+
+2. **THE FIRING FORM**: the 20 conv-state identity MaxPools
+   (convert_mem_permute_to_op's products, output NCHW [1,2048,3,1] with
+   W=1) — `returnBestDimOrder` (reshape_utils.cpp:317-366) moves the
+   single W=1 to memory position 1 → NWCH, the BYTE-EQUIVALENT order
+   (N=1, W=1: the physical layout is unchanged — which is why the rest
+   of the blob was already byte-identical); the stamp lands in the DPU
+   record's odu_cfg permute bits. The SDPA MaxPools decline at the
+   1-dims gate ([1,64,8,1152] has none), the AvgPools/convs/Adds at
+   in==out; the fixpoint holds. The `needPermuteCastOnInput` H/W-swap
+   arm is the recorded scoped gap (a loud decline): it needs a shape-1
+   H on the input of an op whose new order ends in H — unreachable on
+   every gated graph.
+
+3. **THE TRANSLATION** (src/vpux/passes/adapt_odu_permute.rs, 8 unit
+   tests): `return_best_dim_order` + `try_to_find_permute_cast_op` +
+   the `AdaptODUPermuteRewriter` + the pass driver, wired at the
+   gap's exact position (after DimensionAlignment, before the Shave
+   configs). The corpus chains never reach the member (their pinned
+   stage lists end at convert-mem-permute-to-op).
+
+## (bf) Round 37 — THE LAYER-14 SDPA FORM CLASS CLOSED — THE
+WORKLIST-FOLD-INTERLEAVED GREEDY DRIVER (site-scoped to
+MovePermutePostEltwise): **THE LEDGER 2 → 0 DIFF SECTIONS — vpux-diff
+IDENTICAL at 1,060,055,904 B. THE CAMPAIGN CLOSED.**
+
+1. **THE FOUR-INSTRUMENT LADDER** (all fresh): (a) the r37-band ref
+   bracket (5 passes × BEFORE/AFTER) pinned the [1,1152,32,1] frame's
+   birth at MovePermutePostEltwise — the LAYER-14 mask branch got the
+   BARE PC (`patternCanAvoidShapeCast`=TRUE) where layers 2-12 got
+   PC+SC; (b) the ref's own LOG_TRACE (r37-mpe-trace.log) confirmed
+   the per-layer order (the scale_multiply GroupConvolution rewrite
+   first, then the mask_add Add) at ALL SIX layers; (c) our MPE audit
+   (`ZEOLITE_DSIE_MPE_AUDIT`, 326 lines) showed our sixth Add also
+   matched but took the SC path — the `isParentOfThisEltwise` gate
+   failing on the conv-side `._permutequantize` whose sole user was an
+   intermediate op, never the Add; (d) the C++ arithmetic: the
+   conv-rewrite's output chain ends in an IDENTITY ShapeCast (the
+   PQ's output type == the conv's eltwiseOutputType — the mem_perm
+   round-trip through the NCHW-labeled PC), and MLIR's greedy driver
+   (`applyPatternsGreedily` = the deprecated alias of
+   `applyPatternsAndFoldGreedily`) FOLDS IT OFF THE LIFO WORKLIST
+   BEFORE THE ADD IS POPPED — making the conv-side PQ the Add's
+   direct parent. Then `isParentOfThisEltwise` passes at layer 14
+   only: the shared mask PQ's five earlier uses were each moved by the
+   five prior Add rewrites, so the SIXTH match sees it single-use →
+   the bare-PC branch → the Add runs in the [1,1152,32,1] frame whose
+   re-chunked window reaches the layer-14 DPU record.
+
+2. **THE FIX** (src/vpux/passes/drivers.rs
+   `apply_patterns_fold_interleaved` +
+   `apply_patterns_greedily_fold_interleaved`): after each successful
+   pattern rewrite the whole-block `try_fold` sweep runs — the closest
+   transcription of the pop-order folds for a snapshot-collected
+   round. SITE-SCOPED to MovePermutePostEltwise (the proven divergence
+   site); the round-based driver remains the default for the sites
+   whose convergence was proven under it — the shared-driver retiming
+   is the recorded follow-up. The 232 member's delta shifted +30 SC →
+   +27 SC (the layer-14 bare branch + its MemPermute output), the
+   pass's cost 2.1 → 14.3 ms, the walk envelope holds (217.4 s at
+   4,114 MB).
+
+3. **THE CONVERGENCE**: the blob 1,060,055,904 B == the golden
+   EXACTLY; the residue census ZERO diverging records (invariant
+   3,504/3,504, variant 6,624/6,624); **vpux-diff IDENTICAL** — the
+   third byte-identical architecture, the first non-Qwen family.
+
+Reproduce (round 37):
+```
+bash scripts/heavy-run.sh 6G ./target/release/zeolite vpux-diff \
+    ~/.cache/zeolite/refdump/lfm/r37c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # IDENTICAL (1060055904 bytes)
+bash scripts/mem-gate.sh python3 scripts/lfm-r36-dpu-residue.py \
+    ~/.cache/zeolite/refdump/lfm/r37c.blob \
+    ~/.cache/zeolite/lfm25-1.2b/genai/lfm-genai.blob
+                                  # 0 diverging records on both dpu
+                                  # sections (the standing census)
+# THE BRACKETS (the round's instruments, all WINDOWED):
+LOG_FILTER=move-permute-post-eltwise bash scripts/lfm-ref-sim-trace.sh \
+    r37-mpe-trace        # the reference's own pattern trace
+LFM_BRACKET_FILTER='MovePermutePostEltwise|LegalizeNDMemPermute|\
+PropagateMemPermuteBeforeOp|PropagateMemPermuteThroughEltwise|\
+AdjustMemPermuteAroundOp' LFM_BRACKET_ORDER=BEFORE_AFTER \
+    bash scripts/lfm-bracket.sh r37-band
+# THE ODU FIX: src/vpux/passes/adapt_odu_permute.rs
+# THE DRIVER FIX: src/vpux/passes/drivers.rs (fold-interleaved)
+# OUR AUDIT: ZEOLITE_DSIE_MPE_AUDIT=1 (the MPE sole-check trace)
+```
+
+GATES round 37 (the final tree): `vpux_gate_check` 10/10 (the corpus
+sha `795525b2…c96` EXACT); the qwen full-blob gate and the
+ds_shave_exit_gate IDENTICAL (the final tree — the site-scoped driver
+change is blob-neutral on both gated graphs); `cargo fmt --all
+--check` clean; the LFM walk determinism r37c == r37d byte-identical
+(217.4 s at 4,114 MB RSS).
+
 
