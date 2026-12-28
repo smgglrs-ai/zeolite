@@ -200,3 +200,48 @@ The honest scope note: this arc makes the NPU execute the blobs and proves
 the execution correct — it does not make the NPU *fast* for LLM decode
 (`benchmarks.md` §7's bandwidth verdict stands; the interesting numbers
 are the prefill/encoder split and the verified-driver seam).
+
+## 7. The results (the rungs as landed, 2026-12-28)
+
+Every gate below is the bit-identity verdict: the same blob bytes, the
+same input bytes, the same NPU — zeolite's stack vs Intel's
+`libze_intel_npu.so.1.39.1` — **all outputs byte-equal**, twice-run
+deterministic.
+
+| rung | target | result |
+|---|---|---|
+| 1 | mnist-12 (86 KB, the first compiled blob through the translated stack) | BIT-IDENTICAL; gate `tests/forward_path_gate.rs` |
+| 2 | the corpus ladder: zattn-m4 (GEMM), zattn-rope (SHAVE RoPE), zattn-gqa-rot (attention DMA, 9 inputs), zdec2 (12-layer decoder) | ALL BIT-IDENTICAL (2 runs each) |
+| 3 | **LFM2.5-1.2B genai** (1.06 GB, 25 in / 23 out, the static-window stateless form) | **ALL 23 OUTPUTS BIT-IDENTICAL** (default-fill and semantic forms); warm p50 **19.7 ms/step ≈ 50.8 tok/s** |
+| 3b | **Qwen2.5-1.5B genai** (1.53 GB, 116 args — the frozen golden sha `9ad746749e…`) | **ALL 56 OUTPUTS BIT-IDENTICAL**; warm p50 **29.65 ms/step ≈ 33.7 tok/s** |
+
+The DeepSeek blob is NOT executed — the 2026-12-08 regulatory halt
+("never run them") is honored; its goldens stay frozen on disk.
+
+**The measured physics** (the §7 prediction confirmed): both transformers
+stream their weights at ~52 GB/s effective (1.06 GB / 19.7 ms, 1.53 GB /
+29.65 ms) — the DMA engine's measured ceiling band. Decode is
+weight-stream-bound exactly as `benchmarks.md` §7 projected; the NPU
+shares the LPDDR with the CPU and offers no decode-bandwidth advantage
+(the tempura CPU's 36 tok/s BitNet sits in the same class). The value is
+the verified-driver seam and the offload, not raw decode speed.
+
+**The structural-correctness evidence** (LFM semantic form): the KV
+append lands at exactly the window's last slot (one nonzero KV position,
+norm ~11, the past zeros preserved), the conv state rolls correctly
+(2048/6144 nonzero — one time-slice), all outputs finite.
+
+**The honest residues** (recorded, not blockers):
+- The OV-CPU free-run logits comparison is NOT a gate (the org's
+  token-agreement law — near-tie argmax trajectories live at the edge of
+  chaos); the CPU arm agrees at the f16-MAC class on mnist-12 (0.0026)
+  and on the transformer's default-fill form (2.46 max) but the
+  semantic-form convention (mask alignment × causal frontier × position)
+  is runtime plumbing that belongs to tempura #26's ppl arm, not to this
+  arc.
+- The gqa-rot chain's full-window semantics (`seqlens_k =
+  total_sequence_length = 8`) is a compiled-constant fact of that blob,
+  now pinned by its fixtures.
+- Cold exec ≈ 56-86 ms includes the deferred section staging; the warm
+  p50 is the per-step number the serving story consumes.
+

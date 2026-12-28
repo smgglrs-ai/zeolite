@@ -702,6 +702,12 @@ fn main() {
                 std::process::exit(1);
             });
             let in_path = args.get(3).cloned();
+            let in_path = match in_path.as_deref() {
+                // "-" = the dtype-aware default fill on every input (the
+                // arm-parity protocol with bench/l0run.c).
+                Some("-") => None,
+                other => other.map(|s| s.to_string()),
+            };
             let out_prefix = args
                 .get(4)
                 .cloned()
@@ -11846,6 +11852,51 @@ fn run_graph_blob(
         if !job.is_success() {
             eprintln!("exec-graph: job status {}", job.get_status());
             return false;
+        }
+
+        // The warm loop (ZEOLITE_FP_ITERS, default 1): repeat execs on
+        // the loaded graph — the per-step latency the serving story and
+        // tempura #26's ppl arm consume. Each iteration re-allocates the
+        // execute command (the JIT re-patching the OV runtime itself
+        // does per step) and re-submits on the same queue.
+        let iters: usize = std::env::var("ZEOLITE_FP_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let mut warm_samples: Vec<f64> = Vec::new();
+        for _ in 1..iters.max(1) {
+            let cmd: Arc<zeolite::vpu::command::inference_execute::VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(None)
+                .expect("createInferenceExecuteCommand failed");
+            let mut wjob = VpuJob::new(ctx.clone());
+            assert!(wjob.append_command(cmd));
+            assert!(wjob.close_commands());
+            assert!(wjob.update_on_submit());
+            let w0 = std::time::Instant::now();
+            if !queue.submit(&mut wjob) {
+                eprintln!("exec-graph: warm queue submit failed");
+                return false;
+            }
+            let wdeadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                wjob.wait_for_completion(wdeadline),
+                "warm waitForCompletion failed"
+            );
+            assert!(
+                wjob.is_success(),
+                "exec-graph: warm job status {}",
+                wjob.get_status()
+            );
+            warm_samples.push(w0.elapsed().as_secs_f64() * 1e3);
+        }
+        if !warm_samples.is_empty() {
+            warm_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = warm_samples[warm_samples.len() / 2];
+            let min = warm_samples[0];
+            println!(
+                "  warm: n={} p50 {p50:.3} ms min {min:.3} ms",
+                warm_samples.len()
+            );
         }
 
         // Read the outputs back and write them out for the arm-A diff.

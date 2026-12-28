@@ -250,7 +250,7 @@ int main(int argc, char **argv) {
         if (!staged)
             fill_default(bufs[in_arg[k]], len, ap.devicePrecision);
     }
-    void *inbuf = bufs[in_arg[0]], *outbuf = bufs[out_arg[0]];
+    void *inbuf = bufs[in_arg[0]];
 
     /* zero every output, then bind every argument */
     for (uint32_t k = 0; k < n_out; k++)
@@ -276,11 +276,19 @@ int main(int argc, char **argv) {
     double ms = (b.tv_sec - a.tv_sec) * 1e3 + (b.tv_nsec - a.tv_nsec) / 1e6;
     printf("exec: %.3f ms (cold)\n", ms);
 
-    FILE *o = fopen(argv[3], "wb");
-    if (!o) { perror("open out-file"); return 1; }
-    if (fwrite(outbuf, 1, out_sizes[0], o) != out_sizes[0]) { fprintf(stderr, "short write\n"); return 1; }
-    fclose(o);
-    printf("wrote %zu B output\n", out_sizes[0]);
+    /* write EVERY output (the arm-B diff set) */
+    for (uint32_t k = 0; k < n_out; k++) {
+        char outpath[512];
+        if (k == 0) snprintf(outpath, sizeof outpath, "%s", argv[3]);
+        else snprintf(outpath, sizeof outpath, "%s.%u", argv[3], k);
+        FILE *o = fopen(outpath, "wb");
+        if (!o) { perror("open out-file"); return 1; }
+        if (fwrite(bufs[out_arg[k]], 1, out_sizes[k], o) != out_sizes[k]) { fprintf(stderr, "short write\n"); return 1; }
+        fclose(o);
+        printf("wrote %zu B output%u\n", out_sizes[k], k);
+    }
+    void *outbuf = bufs[out_arg[0]];
+    (void)outbuf;
 
     /* also dump EVERY input for the zeolite arm to replay exactly */
     for (uint32_t k = 0; k < n_in; k++) {
