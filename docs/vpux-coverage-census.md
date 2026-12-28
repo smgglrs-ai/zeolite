@@ -58,13 +58,15 @@ members appear only as ABSENT below).
 
 ## 4. THE VERDICT — every supply pass classified (533 unique)
 
-> **STAGE54 REFRESH (2026-12-22):** the committed census files are the
-> current machine state — supply-matched translated **168 (31.5%)** (rounds
-> 1-4: two reference builders fully closed — buildAdjustForVU +
-> buildConvertToEfficientOps),
-> translated-emitter 10, proven no-ops 61, **gap 142 (loud)**,
-> ABSENT **150** (the silently-absent class; 53 of those gated-dead →
-> 97 unconditionally reachable). **buildAdjustForVPUPipeline is FULLY
+> **FORWARD-PATH REFRESH (2026-12-28):** the committed census files are the
+> current machine state — supply-matched translated **169 (31.7%)** (the
+> LFM campaign's `IE.adapt-odu-permute` landing from its recorded-gap slot
+> is the mover since the stage54 refresh's 168/31.5%),
+> translated-emitter 10, proven no-ops 61 (39 noop-proven + 19
+> noop-root-absent + 3 noop-analysis), covered-in-some-form **45.8%**,
+> **gap 141 (loud)**,
+> ABSENT **148** (the silently-absent class; the gated-dead split is in
+> `coverage-summary.json`). **buildAdjustForVPUPipeline is FULLY
 > translated** — the first reference builder at complete coverage
 > (rounds 1-3: the pad, resize, transposed-conv, d2s/s2d and
 > groupconv-to-conv families). The stage38 numbers below are the

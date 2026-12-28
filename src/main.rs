@@ -496,7 +496,7 @@ MODES (grouped):
                   | blob-dpu-gen <name> ...
   execution     : exec | exec-dpu | exec-dpu-gen | exec-dpu-zgroup | exec-dpu-mm
                   | exec-shave | exec-shave-act | exec-softmax | exec-attn
-                  | exec-rope
+                  | exec-rope | exec-graph
   model/ONNX    : inspect-model | compile | model | model-real
   LLM layers    : decode | layer | layer-full | layer-prefill | token
                   | token-real | prompt-real | head-real | layer-real
@@ -678,6 +678,46 @@ fn main() {
                 .unwrap_or_else(|| "one-dma.blob".into());
             let blob = std::fs::read(&path).expect("read blob");
             dump_blob(&blob);
+        }
+        "exec-graph" => {
+            // The forward-path gate (zeolite #3, docs/forward-path.md):
+            // execute a COMPILED blob (the vpux pipeline's own product)
+            // through the full translated stack, IO sized from the blob's
+            // own argument metadata — the zeolite arm of the l0diff-class
+            // execution verification (the reference arm is scripts/l0run.c
+            // through Intel's own libze_intel_npu).
+            //   zeolite exec-graph <blob> [in-file] [out-prefix]
+            // in-file stages input[0] (the reference arm's captured replay
+            // bytes); out-prefix names the output files (default
+            // "<blob>.out").
+            let path = match args.get(2) {
+                Some(p) => p.clone(),
+                None => {
+                    eprintln!("usage: zeolite exec-graph <blob> [in-file] [out-prefix]");
+                    std::process::exit(2);
+                }
+            };
+            let blob = std::fs::read(&path).unwrap_or_else(|e| {
+                eprintln!("exec-graph: cannot read '{path}': {e}");
+                std::process::exit(1);
+            });
+            let in_path = args.get(3).cloned();
+            let in_path = match in_path.as_deref() {
+                // "-" = the dtype-aware default fill on every input (the
+                // arm-parity protocol with bench/l0run.c).
+                Some("-") => None,
+                other => other.map(|s| s.to_string()),
+            };
+            let out_prefix = args
+                .get(4)
+                .cloned()
+                .unwrap_or_else(|| format!("{path}.out"));
+            let ctx = open_vpu_context("exec-graph");
+            let ok = run_graph_blob(&ctx, &blob, in_path.as_deref(), &out_prefix);
+            println!("exec-graph: {}", ok_str(ok));
+            if !ok {
+                std::process::exit(1);
+            }
         }
         "exec" => {
             let path = args
@@ -11523,6 +11563,358 @@ fn run_blob(ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>, blob: &[u
         // Teardown: free the user buffers through the context (freeMemAlloc).
         assert!(ctx.free_mem_alloc_by_ptr(input_ptr as *mut c_void));
         assert!(ctx.free_mem_alloc_by_ptr(output_ptr as *mut c_void));
+        true
+    }));
+    match result {
+        Ok(true) => true,
+        Ok(false) | Err(_) => false,
+    }
+}
+
+/// The forward-path harness (zeolite #3 rung 1, docs/forward-path.md):
+/// execute a COMPILED blob — the vpux pipeline's own product, the
+/// byte-identity campaign artifacts — through the full translated stack,
+/// with user IO sized from the blob's own argument metadata. This is the
+/// zeolite arm of the l0diff-class execution verification: the reference
+/// arm (scripts/l0run.c) runs the same blob bytes through Intel's own
+/// libze_intel_npu via the L0 graph extension; both stage the same input
+/// bytes and the output files are byte-diffed.
+///
+/// `in_path` stages input[0] from a file (the reference arm's captured
+/// replay bytes); without it the documented LCG pattern (the same one
+/// l0run fills with) stages every input. Outputs are written to
+/// `<out_prefix>.<n>`.
+fn run_graph_blob(
+    ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
+    blob: &[u8],
+    in_path: Option<&str>,
+    out_prefix: &str,
+) -> bool {
+    use std::os::raw::c_void;
+
+    use zeolite::elf_parser::{
+        GraphArgumentProperties, ZeGraphArgumentPrecision, ZeGraphArgumentType,
+    };
+    use zeolite::vpu::command::job::VpuJob;
+    use zeolite::vpu::command_queue::{self, Priority};
+
+    fn cstr(bytes: &[u8]) -> String {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
+    /// Device-precision element size; sub-byte precisions are a loud
+    /// not-implemented (no gated chain carries them; the LLM rung must
+    /// name its packing first).
+    fn prec_size(p: ZeGraphArgumentPrecision) -> Option<usize> {
+        use ZeGraphArgumentPrecision::*;
+        Some(match p {
+            Fp64 | Uint64 | Int64 => 8,
+            Fp32 | Uint32 | Int32 => 4,
+            Fp16 | Bf16 | Uint16 | Int16 => 2,
+            Uint8 | Int8 => 1,
+            _ => return None,
+        })
+    }
+
+    /// The element count from the declared dims; a zero dim is a dynamic
+    /// shape (the rung-3 note in docs/forward-path.md §5) — refused loud.
+    fn elem_count(prop: &GraphArgumentProperties) -> Option<u64> {
+        let n = prop.dims_count as usize;
+        if n > prop.dims.len() {
+            return None;
+        }
+        let mut elems: u64 = 1;
+        for &d in &prop.dims[..n] {
+            if d == 0 {
+                return None;
+            }
+            elems = elems.checked_mul(d as u64)?;
+        }
+        Some(elems)
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut log = String::new();
+        let mut graph = zeolite::elf_parser::Graph::new(
+            ctx.clone(),
+            zeolite::elf_parser::GraphDesc {
+                format: zeolite::elf_parser::ZeGraphFormat::Native,
+                flags: 0,
+                input: blob.to_vec(),
+            },
+        );
+        let factory: zeolite::elf_parser::HostParsedInferenceFactory =
+            zeolite::vpux_hpi::hpi_factory;
+        graph
+            .initialize(&mut log, &factory)
+            .expect("graph initialize failed");
+
+        // The blob's own IO declaration — sizes come from HERE, never
+        // hardcoded (the run_blob 4096-B fixed buffers are the old gate's).
+        let props: Vec<GraphArgumentProperties> = graph.argument_properties().to_vec();
+        let mut in_idx: Vec<usize> = Vec::new();
+        let mut out_idx: Vec<usize> = Vec::new();
+        let mut sizes: Vec<usize> = Vec::new();
+        for (i, prop) in props.iter().enumerate() {
+            let kind = if prop.type_ == ZeGraphArgumentType::Input {
+                "IN "
+            } else {
+                "OUT"
+            };
+            let elems = elem_count(prop)
+                .unwrap_or_else(|| panic!("arg[{i}] '{}': zero/dynamic dims", cstr(&prop.name)));
+            let psz = prec_size(prop.device_precision).unwrap_or_else(|| {
+                panic!(
+                    "arg[{i}] '{}': unsupported device precision",
+                    cstr(&prop.name)
+                )
+            });
+            let bytes = (elems as usize) * psz;
+            println!(
+                "  arg[{i}] {kind} '{}' dims {:?} net {:?} dev {:?} = {bytes} B",
+                cstr(&prop.name),
+                &prop.dims[..prop.dims_count as usize],
+                prop.network_precision,
+                prop.device_precision
+            );
+            if prop.type_ == ZeGraphArgumentType::Input {
+                in_idx.push(i);
+            } else {
+                out_idx.push(i);
+            }
+            sizes.push(bytes);
+        }
+        if in_idx.is_empty() || out_idx.is_empty() {
+            panic!("blob declares no input or no output");
+        }
+
+        // User IO buffers FIRST (the DMA_MEM ordering constraint — same
+        // doc comment as run_blob), one per argument, sized from metadata.
+        let mut bufs: Vec<*mut c_void> = Vec::with_capacity(props.len());
+        for (i, _prop) in props.iter().enumerate() {
+            let ptr = ctx.create_mem_alloc(
+                sizes[i],
+                zeolite::vpu::buffer_object::BoType::CACHED_DMA,
+                zeolite::vpu::buffer_object::Location::Internal,
+            );
+            assert!(!ptr.is_null(), "user buffer alloc failed for arg[{i}]");
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, sizes[i]) };
+            bufs.push(ptr);
+        }
+
+        // Stage input[0] from the replay file; every other input gets the
+        // dtype-aware default fill — arm parity with bench/l0run.c (the
+        // forward-path protocol: integer tensors are the id/length class
+        // and get 1s — LCG garbage there faults the gather/window on ANY
+        // stack, DEVICE_LOST at sync on Intel's own UMD; float tensors
+        // get the LCG-modulated small-magnitude pattern — finite, spread,
+        // never NaN/Inf).
+        let fill_default = |ptr: *mut c_void, len: usize, prec: ZeGraphArgumentPrecision| unsafe {
+            use ZeGraphArgumentPrecision::*;
+            match prec {
+                Int32 | Uint32 => {
+                    std::ptr::write_bytes(ptr, 0, len);
+                    for i in 0..len / 4 {
+                        *(ptr as *mut u32).add(i) = 1;
+                    }
+                }
+                Int64 | Uint64 => {
+                    std::ptr::write_bytes(ptr, 0, len);
+                    for i in 0..len / 8 {
+                        *(ptr as *mut u32).add(i * 2) = 1;
+                    }
+                }
+                Fp16 | Bf16 => {
+                    let mut st: u32 = 0x2026_1228;
+                    for i in 0..len / 2 {
+                        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *(ptr as *mut u16).add(i) = (0x3800 | (st & 0x03FF) as u16) as u16;
+                    }
+                }
+                _ => {
+                    // f32 (and any other 4-byte float class)
+                    let mut st: u32 = 0x2026_1228;
+                    for i in 0..len / 4 {
+                        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *(ptr as *mut u32).add(i) = 0x3F00_0000 | (st & 0x007F_FFFF);
+                    }
+                }
+            }
+        };
+        match in_path {
+            Some(p) if std::path::Path::new(p).is_dir() => {
+                // The in-DIR protocol: every input[k] reads
+                // <dir>/input<k>.bin (missing files fall back to the
+                // default fill) — the semantically-correct form for
+                // chains whose length/id tensors need real values.
+                for (k, &i) in in_idx.iter().enumerate() {
+                    let path = format!("{p}/input{k}.bin");
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        assert_eq!(
+                            bytes.len(),
+                            sizes[i],
+                            "input file {path} size {} != arg[{i}] declared {}",
+                            bytes.len(),
+                            sizes[i]
+                        );
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                bufs[i] as *mut u8,
+                                bytes.len(),
+                            )
+                        };
+                    } else {
+                        fill_default(bufs[i], sizes[i], props[i].device_precision);
+                    }
+                }
+            }
+            Some(p) => {
+                let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("read input '{p}': {e}"));
+                assert_eq!(
+                    bytes.len(),
+                    sizes[in_idx[0]],
+                    "input file size {} != arg[{}] declared {}",
+                    bytes.len(),
+                    in_idx[0],
+                    sizes[in_idx[0]]
+                );
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        bufs[in_idx[0]] as *mut u8,
+                        bytes.len(),
+                    )
+                };
+                for &i in &in_idx[1..] {
+                    fill_default(bufs[i], sizes[i], props[i].device_precision);
+                }
+            }
+            None => {
+                for &i in &in_idx {
+                    fill_default(bufs[i], sizes[i], props[i].device_precision);
+                }
+            }
+        }
+
+        // zeGraphSetArgumentProperties: the user pointers, per argument.
+        for (i, &ptr) in bufs.iter().enumerate() {
+            graph.set_argument_property(i as u32, ptr as usize);
+        }
+
+        // parserInitialize -> ElfParser::initialize -> HPI load ->
+        // VPUXLoader::load: the sections land in NPU memory here, AFTER
+        // the user buffers exist.
+        graph.parser_initialize().expect("parser initialize failed");
+
+        // createInferenceExecuteCommand: the HPI acquired, section BOs
+        // collected, applyInputOutputs patching the JIT relocations with
+        // the user buffers' VPU addresses.
+        let cmd: Arc<zeolite::vpu::command::inference_execute::VpuInferenceExecute> = graph
+            .allocate_graph_execute_command(None)
+            .expect("createInferenceExecuteCommand failed");
+
+        let mut job = VpuJob::new(ctx.clone());
+        assert!(job.append_command(cmd));
+        assert!(job.close_commands());
+
+        let mut queue = command_queue::create(
+            ctx.as_ref(),
+            Priority::Normal,
+            command_queue::mode_flags::DEFAULT,
+        )
+        .expect("VPUDeviceQueue::create failed");
+
+        let preemption_buffer = if ctx.is_preemption_buffer_supported() {
+            ctx.preemption_cache_acquire()
+        } else {
+            None
+        };
+        assert!(job.update_on_submit());
+        if let Some(preempt) = &preemption_buffer {
+            job.add_preemption_buffer(preempt);
+        }
+
+        let t0 = std::time::Instant::now();
+        if !queue.submit(&mut job) {
+            eprintln!("exec-graph: queue submit failed");
+            return false;
+        }
+        // Synchronize FIRST — queue teardown with an in-flight job makes
+        // the KMD abort it (same constraint as run_blob).
+        let deadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+        assert!(
+            job.wait_for_completion(deadline),
+            "waitForCompletion failed"
+        );
+        let dt = t0.elapsed();
+        if !job.is_success() {
+            eprintln!("exec-graph: job status {}", job.get_status());
+            return false;
+        }
+
+        // The warm loop (ZEOLITE_FP_ITERS, default 1): repeat execs on
+        // the loaded graph — the per-step latency the serving story and
+        // tempura #26's ppl arm consume. Each iteration re-allocates the
+        // execute command (the JIT re-patching the OV runtime itself
+        // does per step) and re-submits on the same queue.
+        let iters: usize = std::env::var("ZEOLITE_FP_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let mut warm_samples: Vec<f64> = Vec::new();
+        for _ in 1..iters.max(1) {
+            let cmd: Arc<zeolite::vpu::command::inference_execute::VpuInferenceExecute> = graph
+                .allocate_graph_execute_command(None)
+                .expect("createInferenceExecuteCommand failed");
+            let mut wjob = VpuJob::new(ctx.clone());
+            assert!(wjob.append_command(cmd));
+            assert!(wjob.close_commands());
+            assert!(wjob.update_on_submit());
+            let w0 = std::time::Instant::now();
+            if !queue.submit(&mut wjob) {
+                eprintln!("exec-graph: warm queue submit failed");
+                return false;
+            }
+            let wdeadline = monotonic_ns() + (TIMEOUT_MS as i64) * 1_000_000;
+            assert!(
+                wjob.wait_for_completion(wdeadline),
+                "warm waitForCompletion failed"
+            );
+            assert!(
+                wjob.is_success(),
+                "exec-graph: warm job status {}",
+                wjob.get_status()
+            );
+            warm_samples.push(w0.elapsed().as_secs_f64() * 1e3);
+        }
+        if !warm_samples.is_empty() {
+            warm_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = warm_samples[warm_samples.len() / 2];
+            let min = warm_samples[0];
+            println!(
+                "  warm: n={} p50 {p50:.3} ms min {min:.3} ms",
+                warm_samples.len()
+            );
+        }
+
+        // Read the outputs back and write them out for the arm-A diff.
+        for (n, &i) in out_idx.iter().enumerate() {
+            let path = format!("{out_prefix}.{n}");
+            let bytes = unsafe { std::slice::from_raw_parts(bufs[i] as *const u8, sizes[i]) };
+            std::fs::write(&path, bytes).unwrap_or_else(|e| panic!("write '{path}': {e}"));
+            println!("  wrote {bytes_len} B to {path}", bytes_len = bytes.len());
+        }
+        println!(
+            "  exec: {dt:?} end-to-end (cold), {} in / {} out",
+            in_idx.len(),
+            out_idx.len()
+        );
+
+        for &ptr in &bufs {
+            assert!(ctx.free_mem_alloc_by_ptr(ptr));
+        }
         true
     }));
     match result {
