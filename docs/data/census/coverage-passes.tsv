@@ -244,7 +244,7 @@ IE.unroll-group-quantize	translated	False	IE::buildOperationConversionPipeline	d
 IE.unroll-reducemin-all-axes	gap	False	IE::buildOperationConversionPipeline	dialect/IE/transforms/pipelines.cpp	455
 IE.unroll-sdpa-pattern	gap	False	IE::buildInitialTransformationsPipeline	dialect/IE/transforms/pipelines.cpp	185
 IE.unroll-tensor-iterator	gap	False	IE::buildInitialTransformationsPipeline	dialect/IE/transforms/pipelines.cpp	171
-IE.upstream-slice	gap	False	IE::buildBatchTransformationPipeline	dialect/IE/transforms/pipelines.cpp	72
+IE.upstream-slice	translated	False	IE::buildBatchTransformationPipeline	dialect/IE/transforms/pipelines.cpp	72
 IE.use-group-quant-correction	ABSENT	True	IE::arch37xx::buildInitialLowPrecisionTransformationsPipeline	NPU37XX/dialect/IE/transforms/pipelines.cpp	22
 IE.use-user-precision	translated	False	IE::buildAdjustPrecisionPipeline	dialect/IE/transforms/pipelines.cpp	366
 Shave.apply-external-kernel-configs	gap	False	IE::arch40xx::buildDefaultHWPipeline	NPU40XX/dialect/IE/transforms/pipelines.cpp	275
