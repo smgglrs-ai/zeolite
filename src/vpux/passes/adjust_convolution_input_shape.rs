@@ -48,7 +48,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{ElemType, NdType};
+use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;
@@ -67,15 +67,15 @@ pub const VPU_DIMENSION_LIMIT: i64 = 8192;
 /// :44 THRESHOLD_FOR_BENEFICIAL.
 const THRESHOLD_FOR_BENEFICIAL: i64 = 3072;
 
-/// The recorded scoped gaps — the registered patterns whose root
-/// classes/forms do not exist on the corpus at this position (the
-/// member-278 live dump: no IE.GroupConvolution, the 4 Adds are
-/// [1,1,8,128]-class, no K>1 convs, no Expand-DW chains).
+/// The remaining registered patterns that stay scoped gaps (root
+/// classes/forms absent on the corpus; the GroupConvolution
+/// instantiation of ReshapeConvInput is now TRANSLATED — the LFM
+/// SDPA scale_multiply convs fire it).
 pub const ADJUST_CONVOLUTION_INPUT_SHAPE_GAPS: &[&str] = &[
-    "ReshapeSingleConstDWConvInput (adjust_convolution_input_shape.cpp:147-247 — no IE.GroupConvolution on the corpus)",
-    "ReshapeAddInput (:253-426 — the zdec2 Adds are [1,1,8,128], declined at :337 H>=4)",
+    "ReshapeSingleConstDWConvInput (adjust_convolution_input_shape.cpp:147-247 — the [1,C,1,1]-style single-const DW convs; the LFM gating convs carry K=1 but non-const-shaped filters)",
+    "ReshapeAddInput (:253-426 — the same-input/const-input Adds)",
     "ReshapeExpandDWConvInput (:1310-1485 — no Expand-DW GroupConv chains)",
-    "ReshapeConv1DInputWithHalo / ReshapeTransposedConv1DInputWithHalo (:806-1305 — no K>1 one-spatial-dim convs; every corpus conv is the 1x1 FC form)",
+    "ReshapeConv1DInputWithHalo / ReshapeTransposedConv1DInputWithHalo (:806-1305 — no K>1 one-spatial-dim convs)",
     "the softmax-connected preferred-alignment override (:583-623 — option-gated: preferredSpatialAlignment == 4 at this position, the dump-proven value)",
     "the tile-divisibility candidate search (:731-752 — numTiles == 1 on the compilation's device desc)",
 ];
@@ -170,6 +170,54 @@ fn clone_convolution(rw: &mut PatternRewriter, op: OpId, input: ValueId, out_ty:
     new
 }
 
+/// The GroupConvolution main-arm clone — `rewriter.clone(*convOp,
+/// mapper)` (:766-767) keeps the op's OWN name, attrs and loc (no
+/// `.aligned` — only `buildCustomOp`, the expandDimToReshape arm,
+/// composes that suffix; the main arm is a plain clone).
+fn clone_group_convolution(
+    rw: &mut PatternRewriter,
+    op: OpId,
+    input: ValueId,
+    out_ty: NdType,
+) -> OpId {
+    clone_group_convolution_impl(rw, op, input, out_ty, false)
+}
+
+/// buildCustomOp(IE::GroupConvolutionOp) (:466-470) — the
+/// expandDimToReshape clone composes ".aligned".
+fn clone_group_convolution_aligned(
+    rw: &mut PatternRewriter,
+    op: OpId,
+    input: ValueId,
+    out_ty: NdType,
+) -> OpId {
+    clone_group_convolution_impl(rw, op, input, out_ty, true)
+}
+
+fn clone_group_convolution_impl(
+    rw: &mut PatternRewriter,
+    op: OpId,
+    input: ValueId,
+    out_ty: NdType,
+    aligned: bool,
+) -> OpId {
+    let mut operands = rw.ctx.op(op).operands.clone();
+    operands[0] = input;
+    let name = rw.ctx.op(op).name.clone();
+    let new = rw.create_before(op, name, operands, vec![out_ty]);
+    for (k, v) in rw.ctx.op(op).attrs.clone() {
+        rw.ctx.set_attr(new, &k, v);
+    }
+    if aligned {
+        let base = rw.ctx.op(op).loc.clone().unwrap_or_default();
+        rw.ctx.op_mut(new).loc = Some(format!("{base}.aligned"));
+    } else {
+        let loc = rw.ctx.op(op).loc.clone();
+        rw.ctx.op_mut(new).loc = loc;
+    }
+    new
+}
+
 /// :464-495 `expandDimToReshape` — Expand → conv → Slice when no factor
 /// divides the dim (the expand pads the dim up to a multiple).
 fn expand_dim_to_reshape(
@@ -177,6 +225,7 @@ fn expand_dim_to_reshape(
     op: OpId,
     dim_to_expand: usize,
     divide: i64,
+    group: bool,
 ) -> OpId {
     let input = rw.ctx.op(op).operands[0];
     let in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
@@ -215,18 +264,31 @@ fn expand_dim_to_reshape(
     let expand_out = rw.ctx.op(expand).results[0];
     // the conv over the expanded input, output retyped to the padded H/W
     // (:489-491 targetOutType = op.getOutput().getType().changeShape —
-    // the order preserved)
+    // the order preserved); buildCustomOp for the GroupConvolution
+    // instantiation appends ".aligned" (:467-470)
     let mut target_out = out_shape.clone();
     target_out[dim_to_expand] = new_size;
-    let conv = clone_convolution(
-        rw,
-        op,
-        expand_out,
-        change_shape(
-            &rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone(),
-            target_out,
-        ),
-    );
+    let conv = if group {
+        clone_group_convolution_aligned(
+            rw,
+            op,
+            expand_out,
+            change_shape(
+                &rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone(),
+                target_out,
+            ),
+        )
+    } else {
+        clone_convolution(
+            rw,
+            op,
+            expand_out,
+            change_shape(
+                &rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone(),
+                target_out,
+            ),
+        )
+    };
     // IE::SliceOp::create — offsets 0, sizes = the ORIGINAL output shape;
     // the result type inferred from the new conv's output
     let conv_out = rw.ctx.op(conv).results[0];
@@ -252,21 +314,44 @@ fn expand_dim_to_reshape(
     conv
 }
 
-/// :498-791 `ReshapeConvInput<IE::ConvolutionOp>` (favorLargerHeight =
-/// TRUE — the Convolution registration, :1514).
-struct ReshapeConvInput;
+/// :498-791 `ReshapeConvInput<ConcreteOp>` — TWO registrations
+/// (:1513-1517): the Convolution instantiation (favorLargerHeight =
+/// TRUE) and the GroupConvolution instantiation (favorLargerHeight =
+/// FALSE — "Disabling reshape with large height for GroupConv",
+/// E147489: [1, C, 1, W] → [1, C, 4, W/4] with alignment = 4, the
+/// reference's SDPA scale_multiply [1,32,1,1152] → [1,32,4,288]
+/// window form; the Convolution form keeps the corpus-validated
+/// max(4, dim/4) height).
+struct ReshapeConvInput {
+    favor_larger_height: bool,
+    group: bool,
+}
 
 impl RewritePattern for ReshapeConvInput {
     fn name(&self) -> &'static str {
-        "ReshapeConvInput (Convolution)"
+        if self.group {
+            "ReshapeConvInput (GroupConvolution)"
+        } else {
+            "ReshapeConvInput (Convolution)"
+        }
     }
     fn reference(&self) -> &'static str {
         "dialect/IE/transforms/passes/adjust_convolution_input_shape.cpp:431-791"
     }
     fn root_op(&self) -> Option<OpName> {
-        Some(ie::CONVOLUTION())
+        if self.group {
+            Some(OpName::new("IE", "GroupConvolution"))
+        } else {
+            Some(ie::CONVOLUTION())
+        }
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        // the root-op dispatch (the C++ OpRewritePattern<ConcreteOp>
+        // match — the driver applies every pattern to every collected
+        // op, so the instance guards its own root)
+        if rw.ctx.op(op).name != self.root_op().unwrap() {
+            return Ok(false);
+        }
         let input = rw.ctx.op(op).operands[0];
         let filter = rw.ctx.op(op).operands[1];
         let in_shape = rw.ctx.value(input).ty.shape.raw().to_vec();
@@ -341,7 +426,13 @@ impl RewritePattern for ReshapeConvInput {
                 if min_size < THRESHOLD_FOR_BENEFICIAL {
                     return Ok(false);
                 }
-                conv_op = expand_dim_to_reshape(rw, op, if align_on_h { 3 } else { 2 }, alignment);
+                conv_op = expand_dim_to_reshape(
+                    rw,
+                    op,
+                    if align_on_h { 3 } else { 2 },
+                    alignment,
+                    self.group,
+                );
             } else {
                 alignment = factor;
             }
@@ -395,15 +486,27 @@ impl RewritePattern for ReshapeConvInput {
                         // are kept, :702), AR back with the out mapping
                         let orig_out_ty = rw.ctx.value(rw.ctx.op(conv_op).results[0]).ty.clone();
                         let oc = rw.ctx.value(rw.ctx.op(conv_op).operands[1]).ty.shape.raw()[0];
-                        let new_conv = clone_convolution(
-                            rw,
-                            conv_op,
-                            reshape_input,
-                            change_shape(
-                                &orig_out_ty,
-                                vec![ri_shape[0], oc, ri_shape[2], ri_shape[3]],
-                            ),
-                        );
+                        let new_conv = if self.group {
+                            clone_group_convolution(
+                                rw,
+                                conv_op,
+                                reshape_input,
+                                change_shape(
+                                    &orig_out_ty,
+                                    vec![ri_shape[0], oc, ri_shape[2], ri_shape[3]],
+                                ),
+                            )
+                        } else {
+                            clone_convolution(
+                                rw,
+                                conv_op,
+                                reshape_input,
+                                change_shape(
+                                    &orig_out_ty,
+                                    vec![ri_shape[0], oc, ri_shape[2], ri_shape[3]],
+                                ),
+                            )
+                        };
                         let new_out = rw.ctx.op(new_conv).results[0];
                         let orig_out_shape = orig_out_ty.shape.raw().to_vec();
                         let ar = rw.create_before(
@@ -433,13 +536,21 @@ impl RewritePattern for ReshapeConvInput {
                 }
             }
         }
-        // :711-727 — getNewHeightAndWidth (favorLargerHeight = TRUE)
-        let (new_height, new_width) = if align_on_h {
-            let height = alignment.max(in_shape[3] / alignment);
-            (height, in_shape[3] / height)
+        // :711-727 — getNewHeightAndWidth: the favorLargerHeight=TRUE
+        // form (the Convolution registration) vs the FALSE form (the
+        // GroupConvolution registration — E147489)
+        let (new_height, new_width) = if self.favor_larger_height {
+            if align_on_h {
+                let height = alignment.max(in_shape[3] / alignment);
+                (height, in_shape[3] / height)
+            } else {
+                let height = alignment.max(in_shape[2] / alignment);
+                (height, in_shape[2] / height)
+            }
+        } else if align_on_h {
+            (alignment, in_shape[3] / alignment)
         } else {
-            let height = alignment.max(in_shape[2] / alignment);
-            (height, in_shape[2] / height)
+            (in_shape[2] / alignment, alignment)
         };
         // :731-752 — the tile-divisibility search: numTiles == 1 on
         // this compilation (the module doc) — skipped
@@ -476,12 +587,21 @@ impl RewritePattern for ReshapeConvInput {
         let orig_out_ty = rw.ctx.value(rw.ctx.op(conv_op).results[0]).ty.clone();
         let out_shape = orig_out_ty.shape.raw().to_vec();
         let oc = rw.ctx.value(rw.ctx.op(conv_op).operands[1]).ty.shape.raw()[0];
-        let new_conv = clone_convolution(
-            rw,
-            conv_op,
-            in_ar_out,
-            change_shape(&orig_out_ty, vec![out_shape[0], oc, new_height, new_width]),
-        );
+        let new_conv = if self.group {
+            clone_group_convolution(
+                rw,
+                conv_op,
+                in_ar_out,
+                change_shape(&orig_out_ty, vec![out_shape[0], oc, new_height, new_width]),
+            )
+        } else {
+            clone_convolution(
+                rw,
+                conv_op,
+                in_ar_out,
+                change_shape(&orig_out_ty, vec![out_shape[0], oc, new_height, new_width]),
+            )
+        };
         let new_out = rw.ctx.op(new_conv).results[0];
         // :783-787 — the output AffineReshape back to the original
         // shape (the type inferred from the new conv's output)
@@ -533,7 +653,17 @@ impl Pass for AdjustConvolutionInputShapePass {
     fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(module) {
             let mut set = PatternSet::new();
-            set.add(Box::new(ReshapeConvInput));
+            // (:1513-1517) the two ReshapeConvInput registrations:
+            // Convolution with favorLargeHeight=TRUE, GroupConvolution
+            // with favorLargeHeight=FALSE (E147489)
+            set.add(Box::new(ReshapeConvInput {
+                favor_larger_height: true,
+                group: false,
+            }));
+            set.add(Box::new(ReshapeConvInput {
+                favor_larger_height: false,
+                group: true,
+            }));
             drivers::collect_ops_and_apply_patterns(module, body, set).map_err(|e| PassError {
                 pass: "IE.adjust-convolution-input-shape",
                 message: e,
@@ -546,6 +676,7 @@ impl Pass for AdjustConvolutionInputShapePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::types::{DimsOrder, MemoryKind, Shape};
     use crate::vpux::ir::{BlockId, OpBuilder};
 
@@ -744,5 +875,112 @@ mod tests {
             .filter(|&&o| ctx.op(o).name.op == "AffineReshape")
             .count();
         assert_eq!(ars, 0, "no wrap when both H and W > 1");
+    }
+
+    /// The GroupConvolution instantiation (favorLargerHeight = FALSE,
+    /// E147489): the LFM SDPA scale_multiply form — [1,32,1,1152] x
+    /// [32,1,1,1] (groups=32) -> in AR [1,32,4,288] with the W->H
+    /// fold mapping [[0],[1],[2],[2,3]], the conv at [1,32,4,288],
+    /// the out AR back to [1,32,1,1152] with [[0],[1],[2,3],[3]] —
+    /// the reference's lfm-ie-exit chain 2416/2417 exactly.
+    #[test]
+    fn groupconv_wrap_fires_flat_window() {
+        let mut ctx = IrContext::default();
+        let body = func_body(&mut ctx);
+        let mut b = OpBuilder::new(&mut ctx);
+        let input = b.create(
+            OpName::new("IE", "Add"),
+            vec![],
+            vec![f16(vec![1, 32, 1, 1152])],
+            body,
+        );
+        let filter = b.create(
+            OpName::new("IE", "Add"),
+            vec![],
+            vec![f16(vec![32, 1, 1, 1])],
+            body,
+        );
+        let iv = b.ctx().op(input).results[0];
+        let fv = b.ctx().op(filter).results[0];
+        let gc = b.create(
+            OpName::new("IE", "GroupConvolution"),
+            vec![iv, fv],
+            vec![f16(vec![1, 32, 1, 1152])],
+            body,
+        );
+        for (k, v) in [
+            ("strides", Attribute::IntArray(vec![1, 1])),
+            ("pads_begin", Attribute::IntArray(vec![0, 0])),
+            ("pads_end", Attribute::IntArray(vec![0, 0])),
+            ("dilations", Attribute::IntArray(vec![1, 1])),
+            (
+                "groups",
+                Attribute::Int {
+                    value: 32,
+                    width: 64,
+                },
+            ),
+        ] {
+            b.ctx().set_attr(gc, k, v);
+        }
+        let gcv = b.ctx().op(gc).results[0];
+        b.create(OpName::new("func", "return"), vec![gcv], vec![], body);
+
+        AdjustConvolutionInputShapePass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<&str> = ops.iter().map(|&o| ctx.op(o).name.op.as_str()).collect();
+        assert_eq!(
+            names,
+            &[
+                "Add",
+                "Add",
+                "AffineReshape",
+                "GroupConvolution",
+                "AffineReshape",
+                "return"
+            ]
+        );
+        let in_ar = ops[2];
+        assert_eq!(
+            ctx.get_attr(in_ar, "shape_value")
+                .and_then(|a| a.as_int_array()),
+            Some(vec![1, 32, 4, 288].as_slice())
+        );
+        // alignOnH: the W dim folds into H — [[0],[1],[2],[2,3]]
+        assert_eq!(
+            ctx.get_attr(in_ar, "dim_mapping"),
+            Some(&Attribute::StrArray(vec![
+                "0".into(),
+                "1".into(),
+                "2".into(),
+                "2,3".into()
+            ]))
+        );
+        let new_conv = ops[3];
+        assert_eq!(
+            ctx.value(ctx.op(new_conv).results[0]).ty.shape.raw(),
+            &[1, 32, 4, 288]
+        );
+        // the groups attr survives the clone
+        assert_eq!(
+            ctx.get_attr(new_conv, "groups").and_then(|a| a.as_int()),
+            Some(32)
+        );
+        let out_ar = ops[4];
+        assert_eq!(
+            ctx.value(ctx.op(out_ar).results[0]).ty.shape.raw(),
+            &[1, 32, 1, 1152]
+        );
+        assert_eq!(
+            ctx.get_attr(out_ar, "dim_mapping"),
+            Some(&Attribute::StrArray(vec![
+                "0".into(),
+                "1".into(),
+                "2,3".into(),
+                "3".into()
+            ]))
+        );
     }
 }

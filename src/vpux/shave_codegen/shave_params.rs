@@ -242,7 +242,7 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
     let outputs = &tensors[n.saturating_sub(1)..];
     let mut dims_offsets = vec![0usize; n];
     let mut strides_offsets = vec![0usize; n];
-    for (group, idxs) in [(inputs, 0..inputs.len()), (outputs, inputs.len()..n)] {
+    for (_group, idxs) in [(inputs, 0..inputs.len()), (outputs, inputs.len()..n)] {
         for i in idxs.clone() {
             let ty = &ctx.value(tensors[i]).ty;
             dims_offsets[i] = data.len();

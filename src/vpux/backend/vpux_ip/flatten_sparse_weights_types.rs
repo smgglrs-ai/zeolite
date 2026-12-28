@@ -32,8 +32,7 @@
 //!   form of the sparse-typed operands) retype to the u8 byte form;
 //!   the NCE weights operand is excluded exactly as :110-119.
 
-use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
-use crate::vpux::ir::IrContext as _;
+use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
 use crate::vpux::ir::{IrContext, OpId, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 

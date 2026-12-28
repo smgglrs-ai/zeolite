@@ -31,8 +31,7 @@ use crate::vpux::dialect::ie_shape::{
 use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::conversion::{
-    ConversionDriver, ConversionPattern, ConversionTarget, Legality, LegalityFn, MatFn,
-    TypeConverter,
+    ConversionDriver, ConversionPattern, ConversionTarget, LegalityFn, MatFn, TypeConverter,
 };
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -545,6 +544,212 @@ impl ConversionPattern for TransposeConverter {
             .raw()
             .to_vec();
         let out_reshape = create_reshape_rw(rw, op, "reshape_out", transpose_out, output_shape);
+        rw.replace_op(op, &[out_reshape]);
+        Ok(true)
+    }
+}
+
+/// StridedSliceConverter (convert_shape_to_4d.cpp:1824-1975): the
+/// rank<4 arm appends trailing 1-dims to the input (a reshape_in /
+/// reshape_out sandwich around the re-masked slice); the >4D arm is a
+/// recorded gap (the leading-1-dims slicing needs the type converter's
+/// materialization interplay — no corpus path).
+pub struct StridedSliceConverter;
+
+impl StridedSliceConverter {
+    /// extractValues (strided_slice.cpp:30-40): the const operand wins,
+    /// the attr is the fallback.
+    fn values(ctx: &IrContext, val: ValueId) -> Option<Vec<i64>> {
+        let def = ctx.defining_op(val)?;
+        if ctx.op(def).name != OpName::new("const", "Declare") {
+            return None;
+        }
+        let bytes = ctx
+            .get_attr(def, "content_bytes")
+            .and_then(|a| a.as_byte_slice())?;
+        let et = ctx.value(val).ty.elem_type;
+        let width: usize = match et {
+            ElemType::I64 | ElemType::U64 => 8,
+            ElemType::I32 | ElemType::U32 => 4,
+            ElemType::I16 | ElemType::U16 => 2,
+            ElemType::I1 | ElemType::I8 | ElemType::U8 => 1,
+            _ => return None,
+        };
+        if bytes.len() % width != 0 {
+            return None;
+        }
+        Some(
+            bytes
+                .chunks_exact(width)
+                .map(|c| match et {
+                    ElemType::I64 => i64::from_le_bytes(c.try_into().unwrap()),
+                    ElemType::I32 => i32::from_le_bytes(c.try_into().unwrap()) as i64,
+                    ElemType::I16 => i16::from_le_bytes(c.try_into().unwrap()) as i64,
+                    ElemType::I8 => c[0] as i8 as i64,
+                    ElemType::U8 => c[0] as i64,
+                    ElemType::U16 => u16::from_le_bytes(c.try_into().unwrap()) as i64,
+                    ElemType::U32 => u32::from_le_bytes(c.try_into().unwrap()) as i64,
+                    ElemType::U64 => u64::from_le_bytes(c.try_into().unwrap()) as i64,
+                    ElemType::I1 => (c[0] != 0) as i64,
+                    _ => unreachable!("the width match gates the decode set"),
+                })
+                .collect(),
+        )
+    }
+
+    fn attr_values(ctx: &IrContext, op: OpId, name: &str) -> Option<Vec<i64>> {
+        ctx.get_attr(op, name)
+            .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+    }
+
+    fn mask(ctx: &IrContext, op: OpId, name: &str) -> Result<Vec<i64>, String> {
+        Self::attr_values(ctx, op, name).ok_or_else(|| format!("IE.StridedSlice without {name}"))
+    }
+}
+
+impl ConversionPattern for StridedSliceConverter {
+    fn name(&self) -> &'static str {
+        "ConvertShapeTo4DPass::StridedSliceConverter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_shape_to_4d.cpp:1824-1975"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::STRIDED_SLICE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut ConversionDriver) -> Result<bool, String> {
+        let (input, in_shape, out_shape, n_operands) = {
+            let od = rw.ctx.op(op);
+            let input = od.operands[0];
+            (
+                input,
+                rw.ctx.value(input).ty.shape.raw().to_vec(),
+                rw.ctx.value(od.results[0]).ty.shape.raw().to_vec(),
+                od.operands.len(),
+            )
+        };
+        let rank = in_shape.len();
+        // extractData (:43-48): the operand wins, the attr is the fallback
+        let mut begins = if n_operands > 1 {
+            Self::values(rw.ctx, rw.ctx.op(op).operands[1]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if begins.is_empty() {
+            begins = Self::attr_values(rw.ctx, op, "begins").unwrap_or_default();
+        }
+        let mut ends = if n_operands > 2 {
+            Self::values(rw.ctx, rw.ctx.op(op).operands[2]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if ends.is_empty() {
+            ends = Self::attr_values(rw.ctx, op, "ends").unwrap_or_default();
+        }
+        let mut strides = if n_operands > 3 {
+            Self::values(rw.ctx, rw.ctx.op(op).operands[3]).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if strides.is_empty() {
+            strides = Self::attr_values(rw.ctx, op, "strides").unwrap_or_default();
+        }
+        if begins.is_empty() || ends.is_empty() || strides.is_empty() {
+            return Err("IE.StridedSlice without foldable begins/ends/strides".to_string());
+        }
+        let loc_dbg = rw.ctx.op(op).loc.clone();
+        let mut begin_mask = Self::mask(rw.ctx, op, "begin_mask")?;
+        let mut end_mask = Self::mask(rw.ctx, op, "end_mask")?;
+        // :1856-1863 — the three extra masks are parsed only when ALL
+        // THREE attrs are set (else they stay empty and the append below
+        // zero-fills them)
+        let extra_set = ["new_axis_mask", "shrink_axis_mask", "ellipsis_mask"]
+            .iter()
+            .all(|&n| {
+                rw.ctx
+                    .get_attr(op, n)
+                    .and_then(|a| a.as_int_array())
+                    .is_some_and(|v| !v.is_empty())
+            });
+        let mut new_axis_mask = if extra_set {
+            Self::mask(rw.ctx, op, "new_axis_mask")?
+        } else {
+            Vec::new()
+        };
+        let mut shrink_axis_mask = if extra_set {
+            Self::mask(rw.ctx, op, "shrink_axis_mask")?
+        } else {
+            Vec::new()
+        };
+        let mut ellipsis_mask = if extra_set {
+            Self::mask(rw.ctx, op, "ellipsis_mask")?
+        } else {
+            Vec::new()
+        };
+        if rank > TARGET_TENSOR_DIM {
+            // The >4D arm (:1868-1928) — the leading dims must be 1 and
+            // the slicing needs the type converter's materializations
+            // (origType.changeShape) — the recorded gap, loud.
+            return Err(format!(
+                "StridedSliceConverter >4D arm (rank {rank}) is a recorded gap \
+                 (convert_shape_to_4d.cpp:1868-1928); loc {loc_dbg:?}"
+            ));
+        }
+        // the <4D arm (:1932-1970): append trailing 1-dims
+        let mut new_input_shape = in_shape.clone();
+        for _ in 0..(TARGET_TENSOR_DIM - rank) {
+            new_input_shape.push(1);
+            begins.push(0);
+            ends.push(1);
+            strides.push(1);
+            begin_mask.push(0);
+            end_mask.push(0);
+            new_axis_mask.push(0);
+            shrink_axis_mask.push(0);
+            ellipsis_mask.push(0);
+        }
+        // inputReshape = createOrFold<IE::ReshapeOp>("reshape_in")
+        let input_reshape = create_reshape_rw(rw, op, "reshape_in", input, new_input_shape);
+        let elem = rw.ctx.value(input).ty.elem_type;
+        let mem = rw.ctx.value(input).ty.mem_kind;
+        // the intermediate output: the original output shape with the
+        // same trailing 1s (the appended dim slices 0..1 of a size-1
+        // dim; the extra masks are all-zero on this arm)
+        let mut inter_shape: Vec<i64> = out_shape.clone();
+        for _ in 0..(TARGET_TENSOR_DIM - rank) {
+            inter_shape.push(1);
+        }
+        let ss = rw.create_before(
+            op,
+            ie::STRIDED_SLICE(),
+            vec![input_reshape],
+            vec![NdType::new(
+                Shape(inter_shape),
+                DimsOrder::from_num_dims(TARGET_TENSOR_DIM),
+                elem,
+                mem,
+            )],
+        );
+        rw.ctx.op_mut(ss).loc = Some(ie::take_op_loc(rw.ctx, op, "as_strided_slice"));
+        rw.ctx.set_attr(ss, "begins", Attribute::IntArray(begins));
+        rw.ctx.set_attr(ss, "ends", Attribute::IntArray(ends));
+        rw.ctx.set_attr(ss, "strides", Attribute::IntArray(strides));
+        rw.ctx
+            .set_attr(ss, "begin_mask", Attribute::IntArray(begin_mask));
+        rw.ctx
+            .set_attr(ss, "end_mask", Attribute::IntArray(end_mask));
+        rw.ctx
+            .set_attr(ss, "new_axis_mask", Attribute::IntArray(new_axis_mask));
+        rw.ctx.set_attr(
+            ss,
+            "shrink_axis_mask",
+            Attribute::IntArray(shrink_axis_mask),
+        );
+        rw.ctx
+            .set_attr(ss, "ellipsis_mask", Attribute::IntArray(ellipsis_mask));
+        let ss_out = rw.ctx.op(ss).results[0];
+        // outReshape = Reshape("reshape_out", the original output shape)
+        let out_reshape = create_reshape_rw(rw, op, "reshape_out", ss_out, out_shape);
         rw.replace_op(op, &[out_reshape]);
         Ok(true)
     }
@@ -1227,6 +1432,27 @@ fn is_4d_legal_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
     in_shape.len() == TARGET_TENSOR_DIM || out_dynamic
 }
 
+fn is_legal_fq_op(ctx: &IrContext, op: OpId, _conv: &TypeConverter) -> bool {
+    // isLegalFqOp (:4292-4305). The FQ preserves shape (the in != out
+    // arm is a verifier throw, not a decline — every FQ this pass sees
+    // has equal input/output shapes); an unbounded shape above 4D
+    // cannot reify its merge axes and is kept unchanged (:4300-4303);
+    // otherwise legal iff the rank is already 4.
+    let od = ctx.op(op);
+    let in_shape = ctx.value(od.operands[0]).ty.shape.raw();
+    let out_shape = ctx.value(od.results[0]).ty.shape.raw();
+    let _ = out_shape;
+    if in_shape.len() > TARGET_TENSOR_DIM
+        && od
+            .operands
+            .iter()
+            .any(|&v| ctx.value(v).ty.shape.is_dynamic())
+    {
+        return true;
+    }
+    in_shape.len() == TARGET_TENSOR_DIM
+}
+
 fn all_operands_are_4d(ctx: &IrContext, op: OpId) -> bool {
     // (:4307-4312)
     ctx.op(op)
@@ -1595,6 +1821,12 @@ impl Pass for ConvertShapeTo4DPass {
                 Box::new(|ctx, op, _c| all_operands_are_4d(ctx, op)),
             );
         }
+        // isLegalFqOp (:4292-4305) — without this entry the IE
+        // dialect-level legality above keeps every FQ legal and the
+        // FakeQuantizeConverter never runs (the weights FQs stay at
+        // their imported rank instead of the 4-D form + the trailing
+        // reshape the reference builds).
+        target.add_dynamic_op(OpName::new("IE", "FakeQuantize"), Box::new(is_legal_fq_op));
         for name in [
             "ReduceL1",
             "ReduceL2",
@@ -1623,6 +1855,17 @@ impl Pass for ConvertShapeTo4DPass {
             OpName::new("IE", "Broadcast"),
             Box::new(is_legal_broadcast_op),
         );
+        // isLegalPadOp (:4670-4674): legal iff all operands are already
+        // 4D OR the output shape is static (the PadOpConverter's dynamic
+        // arm never sees static pads — the LFM mask-pad [1,1152]→[1,2303]
+        // stays legal).
+        target.add_dynamic_op(
+            OpName::new("IE", "Pad"),
+            Box::new(|ctx, op, _c| {
+                all_operands_are_4d(ctx, op)
+                    || !ctx.value(ctx.op(op).results[0]).ty.shape.is_dynamic()
+            }),
+        );
         // The special predicates not yet transcribed — loud (illegal =>
         // the missing converter fails naming the op).
         for name in [
@@ -1636,7 +1879,6 @@ impl Pass for ConvertShapeTo4DPass {
             "NormalizeL2",
             "CumSum",
             "OneHot",
-            "Pad",
             "ScatterElementsUpdate",
             "GatherND",
             "GatherElements",
@@ -1659,6 +1901,7 @@ impl Pass for ConvertShapeTo4DPass {
         }
         patterns.push(Box::new(AttentionDmaConverter));
         patterns.push(Box::new(TransposeConverter));
+        patterns.push(Box::new(StridedSliceConverter));
         patterns.push(Box::new(TileConverter));
         patterns.push(Box::new(SelectConverter));
         patterns.push(Box::new(RmsConverter));

@@ -780,7 +780,7 @@ fn is_maintain_pattern(ctx: &IrContext, reorder: OpId) -> bool {
     let out_order = ctx.value(ctx.op(reorder).results[0]).ty.order;
     let mem_perm = ie::get_permutation_from_orders(&in_order, &out_order);
     let concat_axis_mem_dim = dim_order.dim_pos(concat_axis).unwrap() as i64;
-    let mut mem_perm_vec: Vec<i64> = mem_perm
+    let mem_perm_vec: Vec<i64> = mem_perm
         .into_iter()
         .filter(|&p| p != concat_axis_mem_dim)
         .collect();
@@ -2281,8 +2281,61 @@ fn is_eltwise_group_conv(ctx: &IrContext, conv: OpId, is_const_filter: bool) -> 
                 return false;
             }
         }
+        true
+    } else {
+        // :237-265 — the non-const tail: the bias (when present) and
+        // the filter must be size-1 or broadcast-from-one
+        if ctx.op(conv).operands.len() > 2
+            && !is_size_one_or_broadcast_from_one(ctx, ctx.op(conv).operands[2])
+        {
+            return false;
+        }
+        is_size_one_or_broadcast_from_one(ctx, filter)
     }
-    true
+}
+
+/// convolution_utils.cpp:237-265 `isSizeOneOrBroadCastFromOne` — the
+/// isEltwiseGroupConv tail's producer walk: a size-1 value, or a chain
+/// of IE view-like ops (IE_ViewLikeOpInterface —
+/// AffineReshape/Reshape/ShapeCast/Squeeze/Unsqueeze/QuantizeCast/
+/// LayoutCast/PermuteCast, ops_interfaces.cpp:512-514 + the IE ops
+/// .td membership) or Reorder down to a size-1 Const::Declare (its
+/// OWN result shape), or a Broadcast/Tile of a size-1 operand. ANY
+/// OTHER producer (e.g. the scaleshift filters' VariadicSplit) —
+/// including a multi-element const — declines: the walk's `return
+/// false`, not a decline of the whole walk.
+fn is_size_one_or_broadcast_from_one(ctx: &IrContext, input: ValueId) -> bool {
+    let total = |v: ValueId| ctx.value(v).ty.shape.total_size().unwrap_or(0);
+    if total(input) == 1 {
+        return true;
+    }
+    let mut parent = ctx.defining_op(input);
+    while let Some(op) = parent {
+        let name = ctx.op(op).name.to_string();
+        if name == "const.Declare" {
+            return total(ctx.op(op).results[0]) == 1;
+        }
+        if matches!(
+            name.as_str(),
+            "IE.AffineReshape"
+                | "IE.Reshape"
+                | "IE.ShapeCast"
+                | "IE.Squeeze"
+                | "IE.Unsqueeze"
+                | "IE.QuantizeCast"
+                | "IE.LayoutCast"
+                | "IE.PermuteCast"
+                | "IE.Reorder"
+        ) {
+            parent = ctx.defining_op(ctx.op(op).operands[0]);
+            continue;
+        }
+        if name == "IE.Broadcast" || name == "IE.Tile" {
+            return total(ctx.op(op).operands[0]) == 1;
+        }
+        return false;
+    }
+    false
 }
 
 /// IE::isBaseContentSplat — a splat const (single unique byte window is
@@ -2301,7 +2354,7 @@ fn does_reorder_with_group_conv_pattern_match(ctx: &IrContext, conv: OpId) -> bo
         return false;
     }
     let input = ctx.op(conv).operands[0];
-    let Some(in_reorder) = reorder_def(ctx, input) else {
+    let Some(_in_reorder) = reorder_def(ctx, input) else {
         return false;
     };
     if !single_use(ctx, input) {
@@ -3280,6 +3333,7 @@ mod tests {
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
     use crate::vpux::ir::OpBuilder;
 
+    #[allow(dead_code)]
     fn f16(shape: Vec<i64>) -> NdType {
         let rank = shape.len();
         NdType::new(
@@ -3733,5 +3787,204 @@ mod tests {
             ctx.value(ctx.op(ops[0]).operands[0]).ty.order,
             DimsOrder::NCHW
         );
+    }
+
+    /// convolution_utils.cpp:237-265 — the isEltwiseGroupConv tail: a
+    /// filter whose producer chain leaves the view-like walk (the
+    /// scaleshift filters' VariadicSplit) declines the whole
+    /// ReorderWithGroupConv pattern (the LFM round-17 root: the 42
+    /// .as_scaleshift sites our walk wrongly fired the LayoutCast arm
+    /// on, starving the MemPermute band of the state-window Reorders).
+    #[test]
+    fn reorder_with_group_conv_declines_non_size_one_filter() {
+        use crate::vpux::ir::Attribute;
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let arg = b
+                .ctx()
+                .add_block_arg(body, typed(vec![1, 8, 4, 4], DimsOrder::NCHW));
+            let vs = b.create(
+                OpName::new("IE", "VariadicSplit"),
+                vec![arg],
+                vec![typed(vec![8, 1, 1], DimsOrder::from_num_dims(3))],
+                body,
+            );
+            let vsv = b.ctx().op(vs).results[0];
+            // AffineReshape IS on the walk's view-like list — the chain
+            // continues THROUGH it onto the VariadicSplit and declines
+            let fr = b.create(
+                OpName::new("IE", "AffineReshape"),
+                vec![vsv],
+                vec![typed(vec![8, 1, 1, 1], DimsOrder::NCHW)],
+                body,
+            );
+            b.ctx()
+                .set_attr(fr, "shape_value", Attribute::IntArray(vec![8, 1, 1, 1]));
+            let frv = b.ctx().op(fr).results[0];
+            let r = b.create(
+                OpName::new("IE", "Reorder"),
+                vec![arg],
+                vec![typed(vec![1, 8, 4, 4], DimsOrder::NHWC)],
+                body,
+            );
+            let rv = b.ctx().op(r).results[0];
+            let conv = b.create(
+                OpName::new("IE", "GroupConvolution"),
+                vec![rv, frv],
+                vec![typed(vec![1, 8, 4, 4], DimsOrder::NHWC)],
+                body,
+            );
+            for (k, v) in [
+                (
+                    "groups",
+                    Attribute::Int {
+                        value: 8,
+                        width: 64,
+                    },
+                ),
+                ("strides", Attribute::IntArray(vec![1, 1])),
+                ("dilations", Attribute::IntArray(vec![1, 1])),
+                ("pads_begin", Attribute::IntArray(vec![0, 0])),
+                ("pads_end", Attribute::IntArray(vec![0, 0])),
+            ] {
+                b.ctx().set_attr(conv, k, v);
+            }
+            let cv = b.ctx().op(conv).results[0];
+            b.create(OpName::new("func", "return"), vec![cv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let ops = ctx.walk_block(body);
+        // the pattern declined: the conv still reads the Reorder
+        let conv = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.to_string() == "IE.GroupConvolution")
+            .unwrap();
+        let conv_in = ctx.op(conv).operands[0];
+        assert_eq!(
+            ctx.op(ctx.defining_op(conv_in).unwrap()).name.to_string(),
+            "IE.Reorder",
+            "the non-size-one filter declines ReorderWithGroupConv"
+        );
+        assert_eq!(counts_of(&ctx, body, "IE.LayoutCast"), 0);
+    }
+
+    /// The same walk with a BROADCAST-FROM-ONE filter (the
+    /// Reorder(Tile(size-1 const)) chain — the reference's own
+    /// @ReorderWithGroupConvToPermuteCast lit form) passes the tail's
+    /// walk and fires the PermuteCast arm (:2035-2069): [1,32,1152,96]
+    /// NCHW -> NHWC gives newChannel 96 % origChannel 32 == 0,
+    /// repeatCnt 3 <= 16.
+    #[test]
+    fn reorder_with_group_conv_fires_broadcast_from_one_filter() {
+        use crate::vpux::ir::Attribute;
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let arg = b
+                .ctx()
+                .add_block_arg(body, typed(vec![1, 32, 1152, 96], DimsOrder::NCHW));
+            let one = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![typed(vec![1, 1, 1, 1], DimsOrder::NCHW)],
+                body,
+            );
+            let onev = b.ctx().op(one).results[0];
+            let tile = b.create(
+                OpName::new("IE", "Tile"),
+                vec![onev],
+                vec![typed(vec![32, 1, 1, 1], DimsOrder::NCHW)],
+                body,
+            );
+            b.ctx().set_attr(
+                tile,
+                "repeats_value",
+                Attribute::IntArray(vec![32, 1, 1, 1]),
+            );
+            let tilev = b.ctx().op(tile).results[0];
+            let fr = b.create(
+                OpName::new("IE", "Reorder"),
+                vec![tilev],
+                vec![typed(vec![32, 1, 1, 1], DimsOrder::NHWC)],
+                body,
+            );
+            let frv = b.ctx().op(fr).results[0];
+            let r = b.create(
+                OpName::new("IE", "Reorder"),
+                vec![arg],
+                vec![typed(vec![1, 32, 1152, 96], DimsOrder::NHWC)],
+                body,
+            );
+            let rv = b.ctx().op(r).results[0];
+            let conv = b.create(
+                OpName::new("IE", "GroupConvolution"),
+                vec![rv, frv],
+                vec![typed(vec![1, 32, 1152, 96], DimsOrder::NHWC)],
+                body,
+            );
+            for (k, v) in [
+                (
+                    "groups",
+                    Attribute::Int {
+                        value: 32,
+                        width: 64,
+                    },
+                ),
+                ("strides", Attribute::IntArray(vec![1, 1])),
+                ("dilations", Attribute::IntArray(vec![1, 1])),
+                ("pads_begin", Attribute::IntArray(vec![0, 0])),
+                ("pads_end", Attribute::IntArray(vec![0, 0])),
+            ] {
+                b.ctx().set_attr(conv, k, v);
+            }
+            let cv = b.ctx().op(conv).results[0];
+            b.create(OpName::new("func", "return"), vec![cv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        // the PermuteCast arm fired: the in/out PermuteCast pair and
+        // the retyped conv with groups = newChannel (96) — the lit's
+        // own expected form
+        assert_eq!(counts_of(&ctx, body, "IE.PermuteCast"), 2);
+        // the retyped conv with groups = newChannel (96) — the lit's
+        // own expected form. (The reference's greedy driver then folds
+        // the identity out_reorder — the lit's return reads the out
+        // PermuteCast directly; our driver keeps the out_reorder, a
+        // recorded driver-fold gap beyond this round's gate.)
+        let new_conv = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.to_string() == "IE.GroupConvolution")
+            .find(|&o| ctx.get_attr(o, "groups").and_then(|a| a.as_int()) == Some(96))
+            .expect("the retyped conv with groups=newChannel");
+        let _ = new_conv;
+        // the return chain reaches the out PermuteCast through the
+        // out_reorder (:2067-2069's product)
+        let ret = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| ctx.op(o).name.to_string() == "func.return")
+            .unwrap();
+        let mut v = ctx.op(ret).operands[0];
+        while let Some(def) = ctx.defining_op(v) {
+            if ctx.op(def).name.to_string() == "IE.PermuteCast" {
+                break;
+            }
+            v = ctx.op(def).operands[0];
+        }
+        assert_eq!(
+            ctx.op(ctx.defining_op(v).unwrap()).name.to_string(),
+            "IE.PermuteCast"
+        );
+    }
+
+    fn counts_of(ctx: &IrContext, body: crate::vpux::ir::BlockId, name: &str) -> usize {
+        ctx.walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name.to_string() == name)
+            .count()
     }
 }

@@ -64,6 +64,7 @@ pub(crate) const TOTAL_AVAILABLE_CMX: i64 = 1_473_536;
 
 /// `NCEInvariant::WEIGHT_TABLE_NUM_ELEMENTS_PER_OC` (nce_invariant.rs)
 /// — 4 i32 words per OC entry.
+#[allow(dead_code)]
 const WEIGHT_TABLE_NUM_ELEMENTS_PER_OC: i64 = 4;
 
 /// utils/swizzling_utils.hpp:54 `SWIZZLING_SIZE_ALIGNMENT_VPUX40XX`.
@@ -140,6 +141,7 @@ fn calculate_aligned_buffers_memory_requirement_40xx(buffers: &[i64]) -> Result<
 }
 
 /// The NPU40XX-arm requirement — SHARED with the tiling family.
+#[allow(dead_code)]
 pub(crate) fn aligned_buffers_requirement_40xx(buffers: &[i64]) -> Result<i64, String> {
     calculate_aligned_buffers_memory_requirement_40xx(buffers)
 }

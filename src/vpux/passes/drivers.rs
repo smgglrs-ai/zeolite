@@ -59,6 +59,62 @@ pub fn apply_patterns(
     Ok(changed)
 }
 
+/// GreedyPatternRewriteDriver.cpp's WORKLIST FOLD INTERLEAVING (the
+/// `applyPatternsAndFoldGreedily` semantics — `applyPatternsGreedily`
+/// is its deprecated alias, the driver MovePermutePostEltwise and every
+/// vpux `applyPatternsGreedily` site calls): the driver pops the
+/// worklist LIFO, so a rewrite's FRESH products get fold-tried BEFORE
+/// the older ops still stacked below it — an identity product (e.g.
+/// the move-permute output-side ShapeCast whose shape equals its
+/// input's) folds away IN TIME for the next op's pattern match to see
+/// the folded chain. The plain round-based `apply_patterns` +
+/// end-of-round fold approximates this only when the fold is not
+/// match-relevant within the round; LFM r37 pinned the divergent site
+/// (the conv-rewrite's identity tail SC kept our mask_add match from
+/// seeing the conv-side permute as the Add's DIRECT parent — the
+/// isParentOfThisEltwise gate — so the sixth Add took the SC path
+/// where the reference's bare-PC path set the [1,1152,32,1] frame that
+/// reaches the layer-14 DPU record). After each successful rewrite the
+/// whole-block try_fold sweep runs — the closest transcription of the
+/// pop-order folds for a snapshot-collected round.
+fn apply_patterns_fold_interleaved(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: &PatternSet,
+    ops: &[OpId],
+) -> Result<bool, String> {
+    let mut changed = false;
+    for &op in ops {
+        if !op_is_live(ctx, op) {
+            continue;
+        }
+        let made_change = {
+            let mut rw = PatternRewriter::new(ctx);
+            let mut c = false;
+            for p in patterns.patterns() {
+                if p.match_and_rewrite(op, &mut rw)? {
+                    c = true;
+                    break;
+                }
+            }
+            c
+        };
+        if made_change {
+            changed = true;
+            // the worklist fold: the fresh products fold before the
+            // older ops are popped (GreedyPatternRewriteDriver
+            // tryToFold on each pop)
+            for f in ctx.walk_block(block) {
+                if ctx.op(f).block.is_none() {
+                    continue;
+                }
+                crate::vpux::passes::canonicalizer::try_fold(ctx, f)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Is `op` still linked in a block (mlir's Operation::isInBlock check the
 /// drivers rely on after a rewrite may have erased it)?
 fn op_is_live(ctx: &IrContext, op: OpId) -> bool {
@@ -135,9 +191,21 @@ pub fn run_local_dce(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) {
             "GroupBoundedBuffer",
             "UngroupBoundedBuffer",
         ];
+        // LFM ROUND 20: memref::AllocOp joins the trivially-dead set —
+        // mlir's wouldOpBeTriviallyDeadImpl (SideEffectInterfaces.cpp:
+        // 43-95) drops an op's own-result Allocate effects (and Reads):
+        // a dead memref.alloc IS trivially dead. The reference's BT15
+        // OptimizeConcatViewCopies rewrite orphans the 16 [8192,16,1,1]
+        // DDR staging allocs (the concat + both window copies the
+        // pattern erased were their only users) and the DRIVER's
+        // trivially-dead sweep removes them — the pass's AFTER dump
+        // carries none; keeping them would push dead buffers through
+        // StaticAllocation into DeclareBuffers (a blob population
+        // divergence).
         let dce_able = matches!(od.name.dialect.as_str(), "IE" | "VPU" | "const")
             || (od.name.dialect.as_str() == "VPUIP"
-                && VPUIP_PURE_OPS.contains(&od.name.op.as_str()));
+                && VPUIP_PURE_OPS.contains(&od.name.op.as_str()))
+            || (od.name.dialect.as_str() == "memref" && od.name.op.as_str() == "alloc");
         if !dce_able {
             return false;
         }
@@ -219,7 +287,34 @@ pub fn apply_patterns_greedily(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false, false)
+}
+
+/// The WORKLIST-FOLD-INTERLEAVED variant — the full
+/// `applyPatternsAndFoldGreedily` pop-order semantics (see
+/// apply_patterns_fold_interleaved). Site-scoped: the vpux pass sites
+/// whose products' mid-round folds are match-relevant run on this
+/// driver (MovePermutePostEltwise — the LFM r37 layer-14 SDPA root);
+/// the round-based variant above remains the default for the sites
+/// whose convergence was proven under the end-of-round fold (the same
+/// site-scoping discipline as the const_cse driver note).
+pub fn apply_patterns_greedily_fold_interleaved(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+) -> Result<bool, String> {
+    let mut changed_any = false;
+    for _round in 0..max_iterations {
+        let relevant = collect_ops_for_patterns(ctx, block, &patterns);
+        let changed = apply_patterns_fold_interleaved(ctx, block, &patterns, &relevant)?;
+        if !changed {
+            break;
+        }
+        changed_any = true;
+        run_local_dce(ctx, block);
+    }
+    Ok(changed_any)
 }
 
 /// The OperationFolder-carrying variant (GreedyPatternRewriteDriver's
@@ -233,7 +328,31 @@ pub fn apply_patterns_greedily_cse_consts(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, true)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, true, false)
+}
+
+/// The FULL OperationFolder-population variant (GreedyPatternRewrite
+/// Driver.cpp:834-874): EVERY fixpoint iteration repopulates the
+/// worklist through the folder, which CSEs duplicate constants AND
+/// hoists every registered constant to the block front (FoldUtils.cpp
+/// :113-166 insertKnownConstant — moveBefore(&insertBlock->front())
+/// unless the constant already sits at the block front or directly
+/// behind another folder-uniqued constant; the moves take effect
+/// during the walk). The reference's convert-pad-to-concat runs on
+/// exactly this population: its own lit output pins BOTH behaviors —
+/// the per-tensor quant case reuses ONE const on both sides of the
+/// concat (the CSE), and every multi-axis case's CHECK-DAG const
+/// block completes before the first concat's CHECK (the hoist — a
+/// creation-order print puts the second axis's consts after the
+/// first concat and FileCheck's DAG-set end-of-block cursor rejects
+/// it).
+pub fn apply_patterns_greedily_const_folder(
+    ctx: &mut IrContext,
+    block: crate::vpux::ir::BlockId,
+    patterns: PatternSet,
+    max_iterations: usize,
+) -> Result<bool, String> {
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false, true)
 }
 
 /// MILE-5 DSIE (A): the fold-on-entry variant for rewriter executors
@@ -253,7 +372,7 @@ pub fn apply_patterns_greedily_fold_on_change(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false, false)
+    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false, false, false)
 }
 
 fn apply_patterns_greedily_impl(
@@ -263,6 +382,7 @@ fn apply_patterns_greedily_impl(
     max_iterations: usize,
     fold_on_entry: bool,
     const_cse: bool,
+    const_hoist: bool,
 ) -> Result<bool, String> {
     let mut changed_any = false;
     let debug_rounds = std::env::var("ZEOLITE_DEBUG_GREEDY_ROUNDS").is_ok();
@@ -279,6 +399,14 @@ fn apply_patterns_greedily_impl(
         // reference driver demonstrably merges pass const_cse=true
         if const_cse {
             changed_any |= cse_constants(ctx, block);
+        }
+        // the FULL population behavior (insertKnownConstant's hoist
+        // arm included — FoldUtils.cpp:155-166): also SITE-SCOPED,
+        // pinned by the sites whose reference lit output shows the
+        // hoisted const block (convert-pad-to-concat's multi-axis
+        // CHECK-DAG sets)
+        if const_hoist {
+            changed_any |= const_folder_population(ctx, block);
         }
         let relevant = collect_ops_for_patterns(ctx, block, &patterns);
         let changed = apply_patterns(ctx, &patterns, &relevant)?;
@@ -447,6 +575,69 @@ fn cse_constants(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) -> bool {
         run_local_dce(ctx, block);
     }
     changed
+}
+
+/// OperationFolder::insertKnownConstant over one worklist-population
+/// walk (FoldUtils.cpp:113-166): pre-order; a const.Declare EQUIVALENT
+/// to an already-uniqued one (same content + result type — the CSE key
+/// is dialect/value/type) has its uses replaced with the existing one
+/// and dies; otherwise the const is REGISTERED and — when it does not
+/// already sit at the block front directly behind another registered
+/// constant — MOVED to the block front (the folder's constant-hoist;
+/// mlir's moves take effect immediately, so later walk elements see
+/// the updated order — this walk keeps the pre-move snapshot order
+/// and evaluates each element's position in the CURRENT block).
+fn const_folder_population(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) -> bool {
+    use std::collections::{HashMap, HashSet};
+    let ops = ctx.walk_block(block);
+    let mut uniqued: HashMap<String, OpId> = HashMap::new();
+    let mut registered: HashSet<OpId> = HashSet::new();
+    let mut replaced = false;
+    let mut moved = false;
+    for op in ops {
+        if ctx.op(op).name != OpName::new("const", "Declare") {
+            continue;
+        }
+        if !op_is_live(ctx, op) {
+            continue;
+        }
+        let key = cse_key(ctx, op);
+        if let Some(&first) = uniqued.get(&key) {
+            if ops_equivalent(ctx, first, op) {
+                // FoldUtils.cpp:148-152 — replaceOp(op, folderConstOp's
+                // results); the duplicate dies via the DCE sweep below
+                let pairs: Vec<(crate::vpux::ir::ValueId, crate::vpux::ir::ValueId)> = ctx
+                    .op(op)
+                    .results
+                    .iter()
+                    .zip(ctx.op(first).results.iter())
+                    .map(|(a, b)| (*a, *b))
+                    .collect();
+                for (old, new) in pairs {
+                    ctx.replace_all_uses_with(old, new);
+                }
+                replaced = true;
+                continue;
+            }
+        }
+        uniqued.insert(key, op);
+        registered.insert(op);
+        // FoldUtils.cpp:155-166 — the hoist arm: a registered constant
+        // not at the insertion block's front with a
+        // non-folder-registered predecessor moves to the front
+        let ops_vec = &ctx.blocks[block.0 as usize].ops;
+        if let Some(pos) = ops_vec.iter().position(|&o| o == op) {
+            if pos > 0 && !registered.contains(&ops_vec[pos - 1]) {
+                ctx.blocks[block.0 as usize].ops.remove(pos);
+                ctx.blocks[block.0 as usize].ops.insert(0, op);
+                moved = true;
+            }
+        }
+    }
+    if replaced {
+        run_local_dce(ctx, block);
+    }
+    replaced || moved
 }
 
 /// mlir::CSEPass::runOnOperation for the single-block function body: walk
@@ -650,7 +841,7 @@ mod tests {
             (r1, r2)
         };
         // a user of each so neither ReLU is trivially dead pre-CSE
-        let (_u1, u2v) = {
+        let (_u1, _u2v) = {
             let mut b = OpBuilder::new(&mut ctx);
             let v1 = b.ctx().op(r1).results[0];
             let v2 = b.ctx().op(r2).results[0];
@@ -699,8 +890,15 @@ mod tests {
             .find(|&o| ctx.op(o).name.op == "Sigmoid")
             .unwrap();
         assert_eq!(ctx.op(sig).operands, vec![ctx.op(relu).results[0]]);
-        // and the return's operand chain is intact
-        assert_eq!(ctx.value(u2v).uses.len() >= 0, true);
+        // and the return's operand chain is intact — the return reads
+        // the SURVIVING sigmoid (u2 was deduped away)
+        let ret = ctx
+            .walk_block(body)
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name == OpName::new("func", "return"))
+            .unwrap();
+        assert_eq!(ctx.op(ret).operands, vec![ctx.op(sig).results[0]]);
     }
 
     #[test]

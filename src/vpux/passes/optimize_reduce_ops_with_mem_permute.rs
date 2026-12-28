@@ -23,7 +23,7 @@
 //! at member 207 is the MemPermute pair this pass creates).
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{Dim, DimsOrder, ElemType, NdType};
+use crate::vpux::ir::types::{Dim, DimsOrder, NdType};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
@@ -465,6 +465,7 @@ impl Pass for OptimizeReduceOpsWithMemPermutePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::types::{MemoryKind, Shape};
     use crate::vpux::ir::{OpBuilder, ValueId};
 

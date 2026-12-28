@@ -76,6 +76,7 @@ pub(crate) fn wlml_kind_name(k: ExecutorKind) -> &'static str {
 
 /// barrier_pages_split.cpp:23-31 — numPhysBarriers (16, the NPU40XX
 /// 1-tile platform table) / 2 = the page size.
+#[allow(dead_code)]
 const NUM_AVAILABLE_BARRIERS: usize = 16;
 
 /// The control-map cache the dep checks share
@@ -1186,7 +1187,7 @@ impl PageSplitHandler {
     }
 
     /// legalizeDepsForBoundaryTasks (:1237-1263).
-    fn legalize_deps_for_boundary_tasks(&mut self, ctx: &IrContext, pairs: &[(usize, usize)]) {
+    fn legalize_deps_for_boundary_tasks(&mut self, _ctx: &IrContext, pairs: &[(usize, usize)]) {
         for &(task_src, task_dst) in pairs {
             let mut wait_bars: Vec<usize> = self
                 .barrier_info

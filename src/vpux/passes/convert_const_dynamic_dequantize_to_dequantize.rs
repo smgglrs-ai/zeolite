@@ -30,7 +30,7 @@
 //! semantics are identical.
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{ElemType, NdType, QuantStorage, QuantizedType, QUANT_FLAG_SIGNED};
+use crate::vpux::ir::types::{ElemType, QuantStorage, QuantizedType, QUANT_FLAG_SIGNED};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
@@ -247,6 +247,7 @@ impl RewritePattern for ConvertConstantDynamicDequantizeToDequantize {
     fn root_op(&self) -> Option<OpName> {
         Some(DYNAMIC_DEQUANTIZE())
     }
+    #[allow(unused_assignments)]
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         if rw.ctx.op(op).name != DYNAMIC_DEQUANTIZE() {
             return Ok(false);

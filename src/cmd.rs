@@ -29,6 +29,7 @@ pub const OFF_COMMAND_LIST: usize = 224;
 /// (command_buffer.cpp:133).
 const BB_CMD_OFFSET: u32 = (OFF_COMMAND_LIST - OFF_HEADER) as u32;
 
+#[allow(dead_code)]
 fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
 }

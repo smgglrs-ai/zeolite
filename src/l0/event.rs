@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::l0::context::Context;
 use crate::l0::handles::*;
-use crate::l0::timer::{get_absolute_timeout_nanoseconds, monotonic_ns};
+use crate::l0::timer::get_absolute_timeout_nanoseconds;
 use crate::l0::types::*;
 use crate::log_e;
 use crate::log_m;
@@ -66,7 +66,7 @@ impl Event {
         vpu_addr: u64,
         destroy_action: Option<DestroyAction>,
     ) -> Event {
-        let mut e = Event {
+        let e = Event {
             p_dev_ctx: ctx.clone(),
             associated_jobs: Mutex::new(Vec::new()),
             event_state: ptr,
@@ -624,6 +624,7 @@ pub unsafe extern "C" fn ze_event_get_counter_based_flags(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::l0::timer::monotonic_ns;
     use crate::vpu::command::event_command::JsmEventData;
 
     #[test]

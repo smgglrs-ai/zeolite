@@ -701,7 +701,6 @@ fn generic_optimize_slice_implicit_expand(
             retype_to_input_shape(ctx, implicit_op, elem)?;
             let out_ty = ctx.value(ctx.op(expand).results[0]).ty.clone();
             let loc = ctx.op(expand).loc.clone();
-            drop(ctx);
             let new = rw.create_before(
                 expand,
                 OpName::new("IE", "Expand"),
@@ -724,7 +723,6 @@ fn generic_optimize_slice_implicit_expand(
             // implicit op; erase the expand
             let new_in_ty = ctx.value(source).ty.clone();
             let loc = ctx.op(expand).loc.clone();
-            drop(ctx);
             let new_slice = rw.create_before(
                 implicit_op,
                 OpName::new("IE", "Slice"),
@@ -880,7 +878,9 @@ fn is_slice_and_expand_legal(ctx: &IrContext, slice: OpId, expand: OpId) -> Opti
 }
 
 /// getSingleDiffAxis — the single dim where the shapes differ.
-fn get_single_diff_axis(a: &[i64], b: &[i64]) -> Option<usize> {
+/// pub(crate): optimize_op_slice's TileSlice/ConcatSlice/SliceConcat
+/// rewriters share it.
+pub(crate) fn get_single_diff_axis(a: &[i64], b: &[i64]) -> Option<usize> {
     let mut diff = None;
     for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
         if x == y {
@@ -925,11 +925,11 @@ impl RewritePattern for OptimizeSliceLayoutCastChainExpandPattern {
         }
         // :657-661 — the support-op set
         let is_support_op_type = |name: &OpName| {
-            (name.dialect == "IE"
+            name.dialect == "IE"
                 && matches!(
                     name.op.as_str(),
                     "LayoutCast" | "SoftMax" | "Add" | "Multiply" | "Subtract" | "Divide"
-                ))
+                )
         };
         // :666-695 — walk backward from the Expand collecting the
         // single-non-const-input chain until the front Slice

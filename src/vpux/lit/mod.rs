@@ -30,7 +30,6 @@
 pub mod filecheck;
 pub mod mlir;
 
-use crate::vpux::ir::IrContext;
 use crate::vpux::passes::{Pass, PassContext};
 
 /// One test case's outcome.
@@ -119,20 +118,47 @@ pub fn run_file_chain(
     text: &str,
     passes: &mut [&mut dyn Pass],
 ) -> Vec<LitCaseResult> {
+    run_file_chain_opts(file_name, text, passes, &[])
+}
+
+/// run_file_chain with the `--init-compiler="... K=V"` stamp: the RUN
+/// lines that set pipeline options on the CLI (e.g. the sep-enabled
+/// files' `enable-experimental-se-ptrs-operations=true`) reach the
+/// passes through the module's config.PipelineOptions — the stamp
+/// vpux-opt's SetupPipelineOptionsPass creates
+/// (VPU/transforms/passes/setup_pipeline_options.cpp:73-89) and the
+/// config readers see (config/utils/config_option_utils.cpp). The
+/// stamped op carries no lit_verbatim print form (the reference's own
+/// CHECK lines never reference it).
+pub fn run_file_chain_opts(
+    file_name: &str,
+    text: &str,
+    passes: &mut [&mut dyn Pass],
+    init_options: &[(&str, &str)],
+) -> Vec<LitCaseResult> {
+    let empty: Vec<(&str, &str)> = Vec::new();
+    let init_options = if init_options.is_empty() {
+        &empty
+    } else {
+        init_options
+    };
     let mut results = Vec::new();
     for (i, split_text) in split_input(text).into_iter().enumerate() {
         let directives = filecheck::extract_directives(&split_text);
         if directives.is_empty() {
             continue; // not a test split (e.g. the license header)
         }
-        let parsed = mlir::parse_split(&split_text);
+        let mut parsed = mlir::parse_split(&split_text);
         let label = parsed.as_ref().ok().map(split_label);
         let status = match parsed {
-            Err(e) => match e {
-                mlir::LitError::Unsupported(what) => LitStatus::ParseUnsupported(what),
-                mlir::LitError::Malformed(what) => LitStatus::ParseMalformed(what),
+            Err(ref e) => match e {
+                mlir::LitError::Unsupported(what) => LitStatus::ParseUnsupported(what.clone()),
+                mlir::LitError::Malformed(what) => LitStatus::ParseMalformed(what.clone()),
             },
-            Ok(mut split) => {
+            Ok(ref mut split) => {
+                if !init_options.is_empty() {
+                    stamp_init_options(&mut split.ctx, init_options);
+                }
                 let mut err = None;
                 for pass in passes.iter_mut() {
                     if let Err(e) = pass.run(&mut split.ctx, &PassContext::default()) {
@@ -143,7 +169,10 @@ pub fn run_file_chain(
                 match err {
                     Some(e) => LitStatus::PassError(e),
                     None => {
-                        let out = mlir::print_split(&split);
+                        let out = mlir::print_split(split);
+                        if std::env::var("ZEOLITE_LIT_DUMP").is_ok() {
+                            eprintln!("== {file_name} split {} output ==\n{out}", i + 1);
+                        }
                         match filecheck::check(&out, &directives) {
                             Ok(()) => LitStatus::Pass,
                             Err(fails) => {
@@ -154,14 +183,61 @@ pub fn run_file_chain(
                 }
             }
         };
-        results.push(LitCaseResult {
-            file: file_name.to_string(),
-            label: label.unwrap_or_else(|| format!("split#{i}")),
-            split_index: i + 1,
-            status,
-        });
+        // one result per FUNC in the split — the multi-func splits the
+        // reference files carry (a split without `// -----` markers
+        // between its funcs, checked as one unit against the whole
+        // split's directives) keep the per-case census keys per func
+        let mut labels = vec![label.unwrap_or_else(|| format!("split#{i}"))];
+        if let Ok(split) = &parsed {
+            let funcs = split
+                .ctx
+                .get_ops_by_name(split.ctx.module_block(), "func", "func");
+            if funcs.len() > 1 {
+                labels = funcs
+                    .into_iter()
+                    .map(|f| match split.ctx.get_attr(f, "sym_name") {
+                        Some(crate::vpux::ir::Attribute::Str(s)) => s.clone(),
+                        _ => format!("split{}", f.0),
+                    })
+                    .collect();
+            }
+        }
+        for label in labels {
+            results.push(LitCaseResult {
+                file: file_name.to_string(),
+                label,
+                split_index: i + 1,
+                status: status.clone(),
+            });
+        }
     }
     results
+}
+
+/// The init-compiler stamp: the config.PipelineOptions op carrying
+/// each RUN-line option as an attr (the config.Option the reference's
+/// SetupPipelineOptionsPass creates from the CLI flags).
+fn stamp_init_options(ctx: &mut crate::vpux::ir::IrContext, options: &[(&str, &str)]) {
+    use crate::vpux::ir::{Attribute, OpBuilder, OpName};
+    let mb = ctx.module_block();
+    let op = {
+        let mut b = OpBuilder::new(ctx);
+        b.create(OpName::new("config", "PipelineOptions"), vec![], vec![], mb)
+    };
+    for (k, v) in options {
+        let attr = match *v {
+            "true" => Attribute::Bool(true),
+            "false" => Attribute::Bool(false),
+            other => match other.parse::<i64>() {
+                Ok(n) => Attribute::Int {
+                    value: n,
+                    width: 64,
+                },
+                Err(_) => Attribute::Str((*other).to_string()),
+            },
+        };
+        ctx.set_attr(op, k, attr);
+    }
 }
 
 #[cfg(test)]

@@ -176,6 +176,81 @@ impl RewritePattern for FuseQuantizeCasts {
     }
 }
 
+/// mlir's commutative-operand sort (llvm mlir/lib/Transforms/Utils/
+/// CommutativityUtils.cpp — the canonicalization pattern the
+/// canonicalizer driver auto-registers for every op carrying the
+/// `Commutative` trait): a CONSTANT operand (defined by an op with no
+/// operands — const.Declare on this substrate) sinks to the LAST
+/// position; everything else keeps its relative order. On this
+/// substrate the Commutative IE ops are Add and Multiply (eltwise.td
+/// :21 / the IE_MultiplyOp trait list) — the convert-subtract-to-add
+/// lit output rides the reorder (`IE.Add(const, conv)` canonicalizes
+/// to `IE.Add(conv, const)`). One ROOTED pattern per op (the drivers'
+/// root filter stays intact — a root-less pattern disables it for the
+/// whole set).
+struct SortCommutativeOperands {
+    op: OpName,
+}
+
+impl SortCommutativeOperands {
+    fn add() -> Self {
+        SortCommutativeOperands {
+            op: OpName::new("IE", "Add"),
+        }
+    }
+    fn multiply() -> Self {
+        SortCommutativeOperands {
+            op: OpName::new("IE", "Multiply"),
+        }
+    }
+}
+
+impl RewritePattern for SortCommutativeOperands {
+    fn name(&self) -> &'static str {
+        "SortCommutativeOperands"
+    }
+    fn reference(&self) -> &'static str {
+        "llvm mlir/lib/Transforms/Utils/CommutativityUtils.cpp (the Commutative-trait canonicalization)"
+    }
+    fn benefit(&self) -> u32 {
+        0
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(self.op.clone())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != self.op {
+            return Ok(false);
+        }
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() != 2 {
+            return Ok(false);
+        }
+        let is_const_defined = |v: crate::vpux::ir::ValueId| -> bool {
+            rw.ctx
+                .defining_op(v)
+                .map(|d| {
+                    rw.ctx.op(d).name == OpName::new("const", "Declare")
+                        && rw.ctx.op(d).operands.is_empty()
+                })
+                .unwrap_or(false)
+        };
+        // the constant sinks; a non-const first operand is already
+        // sorted (block args and op-defined values both key below a
+        // constant in mlir's sort)
+        if !is_const_defined(operands[0]) || is_const_defined(operands[1]) {
+            return Ok(false);
+        }
+        // the swap through set_operand keeps the use lists' operand
+        // indices coherent (two sequential sets would drop the second
+        // value's use entry — hold the first operand in a temp)
+        let tmp = operands[0];
+        rw.ctx.set_operand(op, 0, operands[1]);
+        rw.ctx.set_operand(op, 1, tmp);
+        Ok(true)
+    }
+}
+
 struct ConvertConstToAttr;
 
 impl RewritePattern for ConvertConstToAttr {
@@ -252,11 +327,13 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         Multiply,
         ConvertLike,
         Slice,
+        StridedSlice,
         ShapeCast,
         VpuShapeCast,
         QuantizeCast,
         LayoutCast,
         IeSwish,
+        FakeQuantize,
         VpuCopy,
         Other,
     }
@@ -276,6 +353,12 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("IE", "Multiply") => FoldKind::Multiply,
             ("IE", "ConvertLike") => FoldKind::ConvertLike,
             ("IE", "Slice") => FoldKind::Slice,
+            // strided_slice.cpp:131-144 — StridedSliceOp::fold: the
+            // identity window (in type == out type) with no negative
+            // stride folds to the input; the strides ATTR must be
+            // present (the operand form declines — ConvertConstToAttr
+            // stamps it first)
+            ("IE", "StridedSlice") => FoldKind::StridedSlice,
             // VPU::SliceOp::fold (VPU/IR/ops/slice.cpp:149-161) — the
             // same two arms as the IE twin (identity + the
             // #const.SubView const half). MILE-24: the tiling band's
@@ -296,6 +379,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             // stamps beta_value = 1.0 (the dump pin: every builtin_Swish
             // run carries attrs = [1.000000e+00], ds27-bufferize.ir)
             ("IE", "Swish") => FoldKind::IeSwish,
+            ("IE", "FakeQuantize") => FoldKind::FakeQuantize,
             // VPU::CopyOp::fold (VPU/IR/ops/copy.cpp:155-161) — the
             // identity fold; the FuseCopies/EliminateCopyPairs
             // canonicalization patterns are registered in the pattern
@@ -580,6 +664,27 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             // reorder rides the stamp)
             if let Some(folded) = fold_const_slice(ctx, op) {
                 ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // strided_slice.cpp:131-144 — StridedSliceOp::fold: the strides
+        // attr must exist and carry no negative stride (a reverse is not
+        // foldable); an in-type == out-type window folds to the input.
+        FoldKind::StridedSlice => {
+            let Some(strides) = ctx
+                .get_attr(op, "strides")
+                .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+            else {
+                return Ok(false);
+            };
+            if strides.iter().any(|&s| s < 0) {
+                return Ok(false);
+            }
+            let input = ctx.op(op).operands[0];
+            if ctx.value(input).ty == ctx.value(results[0]).ty {
+                ctx.replace_all_uses_with(results[0], input);
                 ctx.erase_op(op);
                 return Ok(true);
             }
@@ -883,6 +988,41 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             }
             Ok(false)
         }
+        // fake_quantize.cpp:81-97 FakeQuantizeOp::fold — an FQ over
+        // another FQ with the SAME low/high bounds folds to the inner
+        // FQ's result (the bilinear V2 cmx arm's double wrap — the
+        // lambda's fq_{suffix}_out wrap under the block's fq_w0/fq_w1
+        // wrap — collapses to the lambda's form, the reference's own
+        // lit CHECK pins the single wrap)
+        FoldKind::FakeQuantize => {
+            if ctx.op(op).operands.is_empty() {
+                return Ok(false);
+            }
+            let input = ctx.op(op).operands[0];
+            let Some(inner) = ctx.defining_op(input) else {
+                return Ok(false);
+            };
+            // the five-operand form is the verifier-guaranteed FQ (the
+            // operand-less fixture sources decline)
+            if ctx.op(inner).name != OpName::new("IE", "FakeQuantize")
+                || ctx.op(op).operands.len() < 5
+                || ctx.op(inner).operands.len() < 5
+            {
+                return Ok(false);
+            }
+            let od = ctx.op(op);
+            let id = ctx.op(inner);
+            if od.operands[1] == id.operands[1]
+                && od.operands[2] == id.operands[2]
+                && od.operands[3] == id.operands[3]
+                && od.operands[4] == id.operands[4]
+            {
+                ctx.replace_all_uses_with(results[0], input);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
         FoldKind::Other => Ok(false),
     }
 }
@@ -1121,6 +1261,43 @@ pub(crate) fn derived_content_attr(
     Attribute::Opaque(format!("{base_key:?}|{transform}"))
 }
 
+/// The patch product's BASE identity (LFM ROUND 21): the fnv over the
+/// FIRST `window_bytes` of the source's payload — the TABLE WINDOW
+/// the patch actually reads — the reference's own base semantics:
+/// the reference patches the STANDALONE table const whose ContentAttr
+/// is its DENSE content (`createWeightsTableData`'s pristine words —
+/// the ramp + the per-OC scale/bias words), so two sources whose
+/// table windows are byte-equal are the SAME base in the reference's
+/// chain composition — the DS golden's ONE 4,096-B SDPA slot fetched
+/// by BOTH layers' DMAs (layers 0+27: byte-equal pristine windows,
+/// per-layer-distinct fused-blob tails and fold-stamped
+/// `content_attr` chains on this substrate). The chain form is
+/// deliberately NOT consulted at the patch boundary: the fold-stamped
+/// chain keys are the fold-CSE device (gqa13's discipline), finer
+/// than the reference's dense base here.
+pub(crate) fn content_identity_of(
+    ctx: &mut IrContext,
+    op: OpId,
+    window_bytes: usize,
+) -> Option<Attribute> {
+    let bytes = ctx
+        .op(op)
+        .attrs
+        .get("content_bytes")
+        .and_then(|a| a.as_byte_arc())
+        .or_else(|| {
+            ctx.op(op)
+                .attrs
+                .get("content")
+                .and_then(|a| a.as_byte_arc())
+        })?;
+    let n = window_bytes.min(bytes.len());
+    Some(Attribute::Int {
+        value: fnv1a(&bytes[..n]) as i64,
+        width: 64,
+    })
+}
+
 /// VPUIP::PermuteCastOp::fold's SPLAT const arm (permute_cast.cpp:
 /// 447-479): every reference arm leaves a splat's bytes unchanged —
 /// the folded const is the result type (the order change) over the
@@ -1207,7 +1384,23 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         return None;
     }
     let content = ctx.op(def).attrs.get("content").cloned();
-    let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned();
+    // LFM ROUND 20: the base's payload attr — `content_bytes` OR
+    // `content` (the r19 DENSE-identity pad consts carry their payload
+    // under `content` alone; the emitter's own reader
+    // (const_bytes_at_type) reads the same precedence). Without this
+    // fallback the windowed const inherited the base's FULL payload
+    // bytes as its own (a [2048,15,1,1] const emitting its
+    // [8192,15,1,1] base's 245,760 B — the 2->5 windowing's
+    // four-fold pool excess, r20-ours vs the golden's 61,440-B windows).
+    let content_bytes = ctx.op(def).attrs.get("content_bytes").cloned().or_else(|| {
+        let c = ctx.op(def).attrs.get("content")?.clone();
+        match c {
+            crate::vpux::ir::Attribute::Bytes(_) | crate::vpux::ir::Attribute::Window { .. } => {
+                Some(c)
+            }
+            _ => None,
+        }
+    });
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
     let new = crate::vpux::ir::create_op_at(
         ctx,
@@ -1225,7 +1418,7 @@ fn fold_const_subview(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         // Composition: a Window base folds into the SHIFTED range of
         // the same base Arc (slice-of-slice chains never copy).
         // ZEOLITE_NO_LAZY_WINDOW=1 restores the materializing form.
-        let elem_bytes = (elem_bits / 8) as usize;
+        let elem_bytes = (elem_bits / 8).max(1) as usize;
         let start = (linear as usize) * elem_bytes;
         let end = start + (count as usize) * elem_bytes;
         let lazy = if std::env::var("ZEOLITE_NO_LAZY_WINDOW").is_err() {
@@ -1517,7 +1710,9 @@ fn lit_add_biases(transforms: &Attribute) -> Vec<f64> {
 // through the reshape.
 // ---------------------------------------------------------------------------
 
-mod swap_ar_subview {
+// pub(crate): the const_transforms compose engine's AffineReshape
+// swap arm (prepareAffineReshapeSwap) is this same algorithm.
+pub(crate) mod swap_ar_subview {
     /// affine_reshape.cpp:204-207 sub2ind (row-major linear index).
     fn sub2ind(shape: &[i64], sub: &[i64]) -> i64 {
         let mut idx = 0i64;
@@ -2499,7 +2694,7 @@ pub(crate) fn infer_elem_type_affine_reshape(
     mapping: &[Vec<i64>],
     out_shape: &[i64],
 ) -> Option<crate::vpux::ir::types::QuantizedType> {
-    use crate::vpux::ir::types::{QuantStorage, QuantizedType};
+    use crate::vpux::ir::types::QuantizedType;
     let q = in_ty.quant.as_deref()?;
     let QuantizedType::UniformPerAxis {
         flags,
@@ -2594,20 +2789,34 @@ fn fold_const_affine_reshape(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         }
     }
     let mut out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
-    // MILE-7 (the quant surface): the ContentAttr chain's final TYPE
-    // keeps the input const's element type (the per-axis quant dim
-    // remap lands in the CastElemType TRANSFORM arg — the reference's
-    // own ConstFoldQuant CHECK pins this split: the folded const's
-    // type prints the input's !qElemType while the transform carries
-    // the remapped !qElemType1). inferElemTypeAffineReshape computes
-    // the remap (const/utils/affine_reshape.cpp:14-55).
+    // The product const's TYPE is the AR OP's own result type — the
+    // fold materializes at `op->getResultTypes()`
+    // (GreedyPatternRewriteDriver.cpp:529-531 materializeConstant),
+    // and the AR's inferReturnTypeComponents already carries the
+    // REMAPPED per-axis quant (IE/IR/ops/affine_reshape.cpp:53-61 —
+    // inferElemTypeAffineReshape, remap on success / the input elem on
+    // nullopt). The transform chain keeps the existing CastElemType
+    // args UNTOUCHED — the reference appends the AffineReshape and
+    // never rewrites them (the ConstFoldQuant fixture's
+    // `type !qElemType / transform !qElemType1` print split is the
+    // ALIAS REGENERATOR at work: the output's first-visited alias name
+    // lands on the result type, the second on the chain arg — both
+    // this form and the inverted one print identically, so the bytes
+    // never discriminated them; the downstream consumers
+    // (convert-to-palletization-lut's quantized_dim, the
+    // convert-to-mixed-precision axes gate) read the TYPE and do).
+    // MILE-55 (round 9): the previous `out_ty.quant = in_ty.quant`
+    // clobber kept the UNREMAPPED dim on the folded const and
+    // declined the whole [184]/[185] weights chain (the F16
+    // materialization at dequantize-const).
     let in_ty = ctx.value(input).ty.clone();
-    let mut quant_remap: Option<crate::vpux::ir::types::QuantizedType> = None;
     if in_ty.quant.is_some() {
         let ar_out_shape = out_ty.shape.raw().to_vec();
-        quant_remap = infer_elem_type_affine_reshape(&in_ty, &mapping, &ar_out_shape);
+        let remapped = infer_elem_type_affine_reshape(&in_ty, &mapping, &ar_out_shape);
         out_ty.elem_type = in_ty.elem_type;
-        out_ty.quant = in_ty.quant.clone();
+        out_ty.quant = Some(std::rc::Rc::new(
+            remapped.unwrap_or_else(|| in_ty.quant.as_deref().unwrap().clone()),
+        ));
     }
     let bytes = ctx
         .get_attr(def, "content_bytes")
@@ -2655,36 +2864,6 @@ fn fold_const_affine_reshape(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         def,
         format!("#const.AffineReshape<[{mapping_text}], [{shape_text}]>"),
     );
-    // the remapped quant type replaces the LAST CastElemType's type
-    // argument in the carried chain (the transformations.cpp
-    // composition pushes the reshape's elem remap into the cast —
-    // :418-505's changeAxis site; the fixture's own
-    // `#const.CastElemType<!qElemType1>` form)
-    if let Some(new_q) = quant_remap {
-        if new_q != *in_ty.quant.as_deref().unwrap() {
-            if let Some(crate::vpux::ir::Attribute::Opaque(t)) =
-                ctx.get_attr(new, "lit_transforms").cloned()
-            {
-                if let Some(pos) = t.rfind("#const.CastElemType<") {
-                    let arg_start = pos + "#const.CastElemType<".len();
-                    if let Some(rel) = t[arg_start..].find('>') {
-                        let arg_end = arg_start + rel;
-                        let rewritten = format!(
-                            "{}{}{}",
-                            &t[..arg_start],
-                            new_q.to_mlir_string(),
-                            &t[arg_end..]
-                        );
-                        ctx.set_attr(
-                            new,
-                            "lit_transforms",
-                            crate::vpux::ir::Attribute::Opaque(rewritten),
-                        );
-                    }
-                }
-            }
-        }
-    }
     Some(ctx.op(new).results[0])
 }
 
@@ -3163,6 +3342,16 @@ pub fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<V
         if is_dynamic(dim) {
             return if is_dynamic(quotient) { Some(1) } else { None };
         }
+        if dim == 0 {
+            // PROBE: the reference's C++ `% 0` is UB it never reaches —
+            // a 0-dim here means OUR graph diverged upstream. Print the
+            // pair and decline (the reference's SIGFPE equivalent would
+            // crash; we name the divergence loudly instead).
+            eprintln!(
+                "create_reassociation_map: divideDim({quotient}, {dim}) — in={in_shape:?} out={out_shape:?}",
+            );
+            return None;
+        }
         if is_dynamic(quotient) || quotient % dim != 0 {
             return None;
         }
@@ -3183,7 +3372,7 @@ pub fn create_reassociation_map(in_shape: &[i64], out_shape: &[i64]) -> Option<V
             || (in_shape[in_idx] == out_shape[out_idx] && next_dim_is_one(in_shape, in_idx));
         // the MinDimension: which index advances + its shape + the large
         // dim quotient
-        let (mut in_side, shape, mut large) = if is_input_smaller {
+        let (in_side, shape, mut large) = if is_input_smaller {
             (true, in_shape.to_vec(), out_shape[out_idx])
         } else {
             (false, out_shape.to_vec(), in_shape[in_idx])
@@ -3611,6 +3800,108 @@ impl RewritePattern for VPUIPFuseReshapes {
 }
 
 // ---------------------------------------------------------------------------
+// VPUIP::SubViewOp::getCanonicalizationPatterns
+// (dialect/VPUIP/IR/ops/subview.cpp:505-509) — ComposeSubView. DS52
+// ROUND-6: the rotary pad_filter cluster's row-0 SubView ([1,16,1,1] over
+// the 16x16 expanded buffer) with the element/row-1-15 child views on top
+// — the reference composes both chains at the post-ConvertExpand
+// canonicalizer (40xx DefaultHW pipelines.cpp:61) and the uncomposed
+// shared intermediate then rides into WrapIntoAsyncRegions: the child
+// regions capture the [1,16] value from the region that owns it, adding
+// the extra token dep (ours 132<-10) the reference's composed graph never
+// forms — the dep rotation behind the barrier-ID cascade (the
+// managedBarrier/task.dma/workItem deltas).
+// ---------------------------------------------------------------------------
+/// subview.cpp:469-498 `ComposeSubView` — a SubView over another SubView
+/// (both without the explicit staticStrides property) collapses to a
+/// single SubView over the producer's source: offsets summed, sizes from
+/// the inner view, the window type re-derived from the producer's source
+/// (inferReturnTypes :380-381 extractViewTile — the source's strides ride
+/// the window when the strides property is absent, :137-140
+/// parseStaticStrides' default arm).
+struct ComposeSubView;
+
+impl RewritePattern for ComposeSubView {
+    fn name(&self) -> &'static str {
+        "ComposeSubView"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/VPUIP/IR/ops/subview.cpp:469-498 (registered :505-509)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("VPUIP", "SubView"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("VPUIP", "SubView") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prev) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prev).name != OpName::new("VPUIP", "SubView") {
+            return Ok(false);
+        }
+        // :476-478 — decline when either view carries an explicit
+        // staticStrides property
+        if rw.ctx.get_attr(op, "static_strides").is_some()
+            || rw.ctx.get_attr(prev, "static_strides").is_some()
+        {
+            return Ok(false);
+        }
+        let prev_offsets = rw
+            .ctx
+            .get_attr(prev, "static_offsets")
+            .and_then(|a| a.as_int_array())
+            .ok_or("ComposeSubView: producer without static_offsets")?
+            .to_vec();
+        let second_offsets = rw
+            .ctx
+            .get_attr(op, "static_offsets")
+            .and_then(|a| a.as_int_array())
+            .ok_or("ComposeSubView: op without static_offsets")?
+            .to_vec();
+        let sizes = rw
+            .ctx
+            .get_attr(op, "static_sizes")
+            .and_then(|a| a.as_int_array())
+            .ok_or("ComposeSubView: op without static_sizes")?
+            .to_vec();
+        // :480-484 — finalOffsets[i] = producer.offsets[i] + inner.offsets[i]
+        let mut final_offsets = prev_offsets;
+        for (i, o) in second_offsets.iter().enumerate() {
+            final_offsets[i] += o;
+        }
+        // :486-490 — replaceOpWithNewOp<VPUIP::SubViewOp>(origOp,
+        // producerSubViewOp.getSource(), finalOffsets, origOp sizes):
+        // the new op keeps the original's loc; the driver's dead-op sweep
+        // erases the producer once its last use is gone
+        let src = rw.ctx.op(prev).operands[0];
+        let inner_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let src_strides = rw.ctx.value(src).ty.get_strides();
+        let sub_ty = crate::vpux::ir::types::NdType {
+            strides: Some(src_strides),
+            ..inner_ty
+        };
+        let new = rw.create_before(op, OpName::new("VPUIP", "SubView"), vec![src], vec![sub_ty]);
+        rw.ctx.set_attr(
+            new,
+            "static_offsets",
+            crate::vpux::ir::Attribute::IntArray(final_offsets),
+        );
+        rw.ctx.set_attr(
+            new,
+            "static_sizes",
+            crate::vpux::ir::Attribute::IntArray(sizes),
+        );
+        rw.ctx.op_mut(new).loc = rw.ctx.op(op).loc.clone();
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // affine_reshape.cpp:150-241 — IE::AffineReshapeOp::getCanonicalizationPatterns
 // (:245-248): FuseAffineReshapes + FuseWithReshape. The zdec5 res-chain
 // owner: the q-head as_fc output_reshape pairs (AR(8x128x1x1->8x128) +
@@ -3801,7 +4092,7 @@ fn transpose_content_bytes(
     if elem_bytes == 0 || bytes.len() % elem_bytes != 0 {
         return None;
     }
-    let in_shape = in_ty.shape.raw();
+    let _in_shape = in_ty.shape.raw();
     let out_shape = out_ty.shape.raw();
     // element strides per MEMORY position, for one order+shape pair
     let mem_strides = |order: &DimsOrder, shape: &crate::vpux::ir::types::Shape| -> Vec<i64> {
@@ -3925,9 +4216,19 @@ fn transpose_content_bytes(
 /// — transcribed as the named constant with the citation.
 const VPU_MATMUL_IS_SUPPORTED: bool = false;
 
-/// matmul.cpp:237-243 `isMatmulWithRHSTransposition` — transposeB.
+/// matmul.cpp:237-243 `isMatmulWithRHSTransposition` — the CANONICAL
+/// MatMul form (IE/utils/matmul.cpp:218-220: `!transposeA && transposeB`
+/// — the FullyConnected-ready shape). LFM r13: the guard was
+/// transcribed as bare `transposeB`, which wrongly declined the
+/// ta=true/tb=true form (the 10 conv.out_proj MatMuls — the first
+/// ta-true class any campaign graph has carried); the canonicalizer's
+/// TransposeInputs then never materialized the input transpose, the
+/// MatMul survived unnormalized into the shrink/4D members, and
+/// convert-matmul-to-conv ([84]: input2 must be rank 2) declined it —
+/// the -160-conv/-160-slice DHW-38 census residue vs the reference's
+/// own BEFORE dump (the out_proj K-split class).
 fn is_matmul_with_rhs_transposition(ctx: &IrContext, op: OpId) -> bool {
-    ie::matmul_transpose_b(ctx, op)
+    !ie::matmul_transpose_a(ctx, op) && ie::matmul_transpose_b(ctx, op)
 }
 
 /// matmul.cpp:206-281 `TransposeInputs` — normalize a 2D MatMul into the
@@ -3981,7 +4282,17 @@ impl RewritePattern for TransposeInputs {
             let Some(perm) = swapped_order(rank) else {
                 return Ok(false);
             };
-            ie::create_transpose(rw, op, input1, perm)
+            let v = ie::create_transpose(rw, op, input1, perm);
+            // :270-277 — appendLoc(matmulOp->getLoc(), "input_1") — the
+            // same suffix discipline as the input_2 arm below (the
+            // ta-true class this round unlocked)
+            rw.ctx
+                .op_mut(rw.ctx.defining_op(v).expect("transpose just created"))
+                .loc = Some(format!(
+                "{}.input_1",
+                rw.ctx.op(op).loc.clone().unwrap_or_default()
+            ));
+            v
         } else {
             input1
         };
@@ -4423,6 +4734,394 @@ impl RewritePattern for FuseConvAndBias {
 }
 
 // ---------------------------------------------------------------------------
+// IE::GroupConvolutionOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/convolution.cpp:357-360) — GroupsToAttr.
+//
+// LFM ROUND-12 ROOT (the temporal-conv [130] stop): the importer leaves
+// `groups` unset (the group count rides the filter's [G, C/G, ...]
+// leading dim, IE.cpp:1504-1505) and THIS canonicalizer arm is what
+// normalizes the form: it stamps `groups = filterShape[0]` and collapses
+// the filter to [G×C/G, ...]. Without it the LFM depthwise temporal conv
+// ([1,2048,4] data over a [2048,1,1,3] filter) keeps its rank-4 filter
+// into IE.convert-nce-ops-to-4d, whose legality gate
+// `(filterRank + hasGroups) != 4` then fires ConvGeneralExpansion on the
+// rank-4/rank-3 pair and EXTENDS the filter to rank 5
+// ([2048,1,1,3,1]) — the 5-D kernel form that later breaks
+// IE.convert-paddings-to-floor-mode's kernel derivation (k=[1,3,1] vs
+// ksdp=2). With the arm firing at the first canonicalizer the filter is
+// already [2048,1,3] + groups=2048, the gate reads (3+1) != 4, the
+// extension appends Width=1 ([2048,1,3,1]) and the floor-mode pass sees
+// the reference's own kernel [3,1] — the const-transform engine folding
+// the whole chain over the base const as
+// #const.AffineReshape<[[0],[1],[1],[2,3]], [2048,1,3,1]> (the
+// reference's ie-exit form, refdump/lfm/lfm-ie-exit.BEFORE.ir:104).
+// ---------------------------------------------------------------------------
+
+/// convolution.cpp:299-355 `GroupsToAttr` — the groups-attr-less
+/// GroupConvolution (the importer's form) re-stamped with
+/// `groups = filterShape[0]` and the filter collapsed
+/// `[G, C/G, ...] -> [G×C/G, ...]` (a createOrFold Reshape — const
+/// inputs fold into the const's transform chain). Shape-conserving:
+/// inferGroupConvolutionOutputShapeInfo (utils/infer_output_shape.cpp
+/// :480-536) divides the input's C by groups on the attr form, so the
+/// product infers the original output shape.
+struct GroupsToAttr;
+
+impl RewritePattern for GroupsToAttr {
+    fn name(&self) -> &'static str {
+        "GroupsToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/convolution.cpp:299-355 (registered :357-360)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "GroupConvolution"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "GroupConvolution") {
+            return Ok(false);
+        }
+        // :302-304 — groups already stamped: decline
+        if rw.ctx.get_attr(op, "groups").is_some() {
+            return Ok(false);
+        }
+        let filter = rw.ctx.op(op).operands[1];
+        let filter_shape = rw.ctx.value(filter).ty.shape.raw().to_vec();
+        if filter_shape.len() < 2 {
+            // the :312-313 shape[1] *= shape[0] / erase(begin) pair is UB
+            // below rank 2 — no valid IE.GroupConvolution reaches it (the
+            // op requires at least one spatial dim); decline loudly
+            // rather than mirror the UB.
+            return Err(format!(
+                "GroupsToAttr: rank-{} filter {:?} — convolution.cpp:312 reads shape[1] \
+                 out of bounds (no valid op reaches this)",
+                filter_shape.len(),
+                filter_shape
+            ));
+        }
+        // :305-306 — groups = filterShape[0]
+        let groups = filter_shape[0];
+
+        // :308-320 — getNewShapeValue: shape[1] *= shape[0]; erase begin
+        // (createOrFold<IE::ReshapeOp>(takeOpLoc(convOp, suffix), ...))
+        let new_shape_value = |rw: &mut PatternRewriter, input: ValueId, suffix: &str| -> ValueId {
+            let mut shape = rw.ctx.value(input).ty.shape.raw().to_vec();
+            shape[1] *= shape[0];
+            shape.remove(0);
+            let loc = ie::take_op_loc(rw.ctx, op, suffix);
+            ie::create_or_fold_reshape(
+                rw.ctx,
+                crate::vpux::ir::InsertPos::Before(op),
+                &loc,
+                input,
+                shape,
+            )
+        };
+
+        // :322-344 — the FakeQuantize-filtered weights arm: the FQ over a
+        // const.Declare input is rebuilt over the reshaped const + the
+        // four reshaped bound tensors (the FQ's OTHER attrs — the
+        // [103]-stamped precise-params pair among them — do NOT carry:
+        // the create call passes levels + auto_broadcast only).
+        let new_filter = match rw.ctx.defining_op(filter) {
+            Some(fq) if rw.ctx.op(fq).name == OpName::new("IE", "FakeQuantize") => {
+                let fq_input = rw.ctx.op(fq).operands[0];
+                match rw.ctx.defining_op(fq_input) {
+                    Some(cst) if rw.ctx.op(cst).name == OpName::new("const", "Declare") => {
+                        let new_weights = new_shape_value(rw, fq_input, "weights");
+                        let new_in_low = new_shape_value(rw, rw.ctx.op(fq).operands[1], "in_low");
+                        let new_in_high = new_shape_value(rw, rw.ctx.op(fq).operands[2], "in_high");
+                        let new_out_low = new_shape_value(rw, rw.ctx.op(fq).operands[3], "out_low");
+                        let new_out_high =
+                            new_shape_value(rw, rw.ctx.op(fq).operands[4], "out_high");
+                        // FakeQuantizeOp::create(rewriter, weightsFQ->getLoc(), ...)
+                        // — the result takes the reshaped weights' type
+                        // (the FQ preserves the input element type).
+                        let fq_ty = rw.ctx.value(new_weights).ty.clone();
+                        let new_fq = rw.create_before(
+                            op,
+                            OpName::new("IE", "FakeQuantize"),
+                            vec![
+                                new_weights,
+                                new_in_low,
+                                new_in_high,
+                                new_out_low,
+                                new_out_high,
+                            ],
+                            vec![fq_ty],
+                        );
+                        rw.ctx.op_mut(new_fq).loc = rw.ctx.op(fq).loc.clone();
+                        for key in ["levels_or_low_fp_type", "auto_broadcast"] {
+                            if let Some(a) = rw.ctx.get_attr(fq, key).cloned() {
+                                rw.ctx.set_attr(new_fq, key, a);
+                            }
+                        }
+                        rw.ctx.op(new_fq).results[0]
+                    }
+                    // weightsFQ.getInput() not const-backed: newFilter
+                    // stays the ORIGINAL filter (:321)
+                    _ => filter,
+                }
+            }
+            // :345-347 — the plain arm
+            _ => new_shape_value(rw, filter, "weights"),
+        };
+
+        // :349-355 — replaceOpWithNewOp<IE::GroupConvolutionOp>: same
+        // input/bias + the collapsed filter, the four array attrs carried
+        // verbatim (getStridesAttr() & co — the ATTRS, not re-parsed
+        // values) and the groups attr stamped; the result type is
+        // re-inferred (shape-conserving — see the module note).
+        let mut operands = vec![rw.ctx.op(op).operands[0], new_filter];
+        if let Some(&bias) = rw.ctx.op(op).operands.get(2) {
+            operands.push(bias);
+        }
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_conv = rw.create_before(
+            op,
+            OpName::new("IE", "GroupConvolution"),
+            operands,
+            vec![out_ty],
+        );
+        rw.ctx.op_mut(new_conv).loc = rw.ctx.op(op).loc.clone();
+        for key in [
+            "strides",
+            "pads_begin",
+            "pads_end",
+            "dilations",
+            "post_op",
+            "clamp",
+            "output_padding",
+            "input_padding",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_conv, key, a);
+            }
+        }
+        rw.ctx.set_attr(
+            new_conv,
+            "groups",
+            Attribute::Int {
+                value: groups,
+                width: 64,
+            },
+        );
+        let out = rw.ctx.op(new_conv).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IE::PadOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/pad.cpp:168-171) — ConvertConstToAttr.
+//
+// LFM ROUND-12 (the [216] adjust-layouts root, second layer): the
+// importer creates the Pad with the pads as OPERANDS (IE.cpp:3554-3589,
+// "the *_attr fields stay null"); THIS canonicalizer arm folds the
+// const pads_begin/pads_end/pad_value operands into the
+// pads_begin_attr/pads_end_attr/pad_value_attr attrs so the
+// Pad-unwrapping passes ([140] negative-pad, [141] non-constant-pad,
+// [143] pad-to-concat — all attr-form readers, pad_extract.cpp:20-26's
+// missing-attr decline) can fire. Without it the LFM mask-pad
+// ([1,1152]→[1,2303] BOOL CONSTANT) keeps its rank-1 pads OPERANDS
+// into IE.adjust-layouts, whose SameAny SW model fills every input
+// with input-0's order and dies on the rank check
+// (ops_interfaces.cpp:397-405) — the reference unwraps the Pad at
+// [143] (its ie-exit census carries NO IE.Pad; the mask-pad is the
+// const.Declare + Concat pair).
+//
+// NOTE (recorded judgment): the substrate's Vec-operand model has no
+// null slots for mlir's Optional operands — a PARTIAL fold (one pads
+// operand const, the other not) drops exactly the folded operands.
+// Every live graph's pads pair comes from one nGraph Pad node (both
+// const or neither); the corner is recorded here, not worked around.
+// ---------------------------------------------------------------------------
+
+/// pad.cpp:66-160 `ConvertConstToAttr` — the const pads/pad_value
+/// operands fold into their attrs; the pad_value operand is ALWAYS
+/// dropped by the rebuild (nullptr in the create call — the attr
+/// replaces it).
+struct PadConvertConstToAttr;
+
+impl RewritePattern for PadConvertConstToAttr {
+    fn name(&self) -> &'static str {
+        "PadConvertConstToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/pad.cpp:66-160 (registered :168-171)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Pad"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Pad") {
+            return Ok(false);
+        }
+        // :69-72 — any attr already stamped: decline
+        if rw.ctx.get_attr(op, "pads_begin_attr").is_some()
+            || rw.ctx.get_attr(op, "pads_end_attr").is_some()
+            || rw.ctx.get_attr(op, "pad_value_attr").is_some()
+        {
+            return Ok(false);
+        }
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() < 3 {
+            // the importer's form is 3-4 operands; the 1-operand attr
+            // forms the Pad passes create carry all attrs and decline
+            // above — nothing else reaches here
+            return Ok(false);
+        }
+        // :76-89 — the const-ness gate: neither pads operand const ⇒
+        // CONSTANT mode + const pad_value, else decline
+        let is_const_declare = |v: ValueId| -> bool {
+            rw.ctx
+                .defining_op(v)
+                .map(|d| rw.ctx.op(d).name == OpName::new("const", "Declare"))
+                .unwrap_or(false)
+        };
+        let pads_begin_is_const = is_const_declare(operands[1]);
+        let pads_end_is_const = is_const_declare(operands[2]);
+        let pad_value = operands.get(3).copied();
+        let pad_value_is_const = pad_value.map(is_const_declare).unwrap_or(false);
+        if !pads_begin_is_const && !pads_end_is_const {
+            let mode_is_constant = matches!(
+                rw.ctx.get_attr(op, "mode"),
+                Some(Attribute::Opaque(m))
+                    if m.trim() == "#IE.pad_mode<CONSTANT>"
+            );
+            if !mode_is_constant {
+                return Ok(false);
+            }
+            if !pad_value_is_const {
+                return Ok(false);
+            }
+        }
+        // extractPads (IE/utils/pad_extract.cpp:20-50, the 4-arg form):
+        // a const operand is read (shape-validated), a non-const one
+        // extracts EMPTY (the operand stays); the shape-mismatch is the
+        // reference's errorAt decline.
+        let input_rank = rw.ctx.value(operands[0]).ty.shape.raw().len();
+        let extract_pads = |v: ValueId, is_const: bool| -> Result<Option<Vec<i64>>, String> {
+            if !is_const {
+                return Ok(None);
+            }
+            let shape = rw.ctx.value(v).ty.shape.raw().to_vec();
+            if shape.len() != 1 || shape[0] != input_rank as i64 {
+                // pad_extract.cpp:38-41
+                return Err(format!(
+                    "pad shape is not compatible with input tensor. The length of the list must \
+                     be equal to the number of dimensions in the input tensor — \
+                     at {:?}",
+                    rw.ctx.op(op).loc
+                ));
+            }
+            let def = rw.ctx.defining_op(v).unwrap();
+            let Some((bytes, elem)) = const_value_window(rw.ctx, def) else {
+                return Ok(None);
+            };
+            let width = (elem.bit_width() / 8).max(1) as usize;
+            if bytes.is_empty() || bytes.len() % width != 0 {
+                return Err(format!(
+                    "pad const window is not a whole number of elements — at {:?}",
+                    rw.ctx.op(op).loc
+                ));
+            }
+            let mut values = Vec::with_capacity(bytes.len() / width);
+            for c in bytes.chunks_exact(width) {
+                let f = crate::vpux::lit::mlir::elem_to_f64(c, elem).ok_or_else(|| {
+                    format!("pad const element decode — at {:?}", rw.ctx.op(op).loc)
+                })?;
+                values.push(f as i64);
+            }
+            Ok(Some(values))
+        };
+        // :100-105 — extractPads failures are declines
+        let pads_begin = extract_pads(operands[1], pads_begin_is_const)?;
+        let pads_end = extract_pads(operands[2], pads_end_is_const)?;
+        // :107-109 — VPUX_THROW_WHEN both null (the malformed guard):
+        // the 3-operand form always carries the pads pair, so a both-
+        // empty extraction means neither operand was a readable const
+        // DESPITE the gate above passing — the loud-unreachable arm
+        if pads_begin.is_none() && pads_end.is_none() && pads_begin_is_const && pads_end_is_const {
+            return Err(format!(
+                "PadOp is malformed: required input 'pads_begin' is not provided — at {:?}",
+                rw.ctx.op(op).loc
+            ));
+        }
+        // :111-113 — pad_value: 1-element splat const → the f64 attr
+        let mut pad_value_attr: Option<Attribute> = None;
+        if let Some(pv) = pad_value {
+            let ty = rw.ctx.value(pv).ty.clone();
+            let num_elements: i64 = ty.shape.raw().iter().product();
+            if num_elements != 1 {
+                return Ok(false);
+            }
+            if !pad_value_is_const {
+                // :129-131 errorAt — the decline
+                return Ok(false);
+            }
+            let def = rw.ctx.defining_op(pv).unwrap();
+            let Some((bytes, elem)) = const_value_window(rw.ctx, def) else {
+                return Ok(false);
+            };
+            let width = (elem.bit_width() / 8).max(1) as usize;
+            if bytes.is_empty() || bytes.len() % width != 0 {
+                return Ok(false);
+            }
+            let first = &bytes[..width];
+            if !bytes.chunks_exact(width).all(|c| c == first) {
+                // :133-135 — not a splat: the decline
+                return Ok(false);
+            }
+            let value = crate::vpux::lit::mlir::elem_to_f64(first, elem)
+                .ok_or_else(|| format!("pad_value const decode — at {:?}", rw.ctx.op(op).loc))?;
+            pad_value_attr = Some(Attribute::Float(value));
+        }
+        // :137-160 — replaceOpWithNewOp<IE::PadOp>: the folded operands
+        // dropped, the attrs stamped, the optional attrs + mode carried
+        let mut new_operands = vec![operands[0]];
+        if pads_begin.is_none() {
+            new_operands.push(operands[1]);
+        }
+        if pads_end.is_none() {
+            new_operands.push(operands[2]);
+        }
+        // NOTE: the pad_value operand is ALWAYS dropped (the reference
+        // passes nullptr — the attr replaces it; a non-const pad_value
+        // declined above)
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_pad = rw.create_before(op, OpName::new("IE", "Pad"), new_operands, vec![out_ty]);
+        rw.ctx.op_mut(new_pad).loc = rw.ctx.op(op).loc.clone();
+        for key in [
+            "mode",
+            "output_padding",
+            "input_padding",
+            "output_shape",
+            "output_bounds",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_pad, key, a);
+            }
+        }
+        if let Some(v) = pads_begin {
+            rw.ctx
+                .set_attr(new_pad, "pads_begin_attr", Attribute::IntArray(v));
+        }
+        if let Some(v) = pads_end {
+            rw.ctx
+                .set_attr(new_pad, "pads_end_attr", Attribute::IntArray(v));
+        }
+        if let Some(a) = pad_value_attr {
+            rw.ctx.set_attr(new_pad, "pad_value_attr", a);
+        }
+        let out = rw.ctx.op(new_pad).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // IE.MemPermuteOp::getCanonicalizationPatterns
 // (dialect/IE/IR/ops/mem_permute.cpp:706-712 + MemPermuteOp::fold :733-745)
 //
@@ -4440,8 +5139,391 @@ impl RewritePattern for FuseConvAndBias {
 // before/after; PropagateMemPermuteBeforeOp fires on the 2 qk chains).
 // ---------------------------------------------------------------------------
 
-/// permute_infer.hpp:19-61 `fusePermutations<PermOpPrev, MemPermuteOp>`
-/// — the outer MemPermute whose input is another permute op (a
+// ---------------------------------------------------------------------------
+// IE::StridedSliceOp::getCanonicalizationPatterns
+// (dialect/IE/IR/ops/strided_slice.cpp:328-336) —
+// ConvertNegStrideStridedSlice2Reverse, ConvertConstToAttr,
+// ComposeStridedSlice (the reference's registration order) +
+// StridedSliceOp::fold (:131-144, the identity window — the FoldKind
+// arm below).
+//
+// LFM ROUND-14 (the 0-dim window-bounds root, the state-window half —
+// THE STRIDEDSLICE PAIRING, piece 2): the importer creates the
+// StridedSlice with begins/ends/strides as OPERANDS (parse_slice /
+// parse_strided_slice — IE.cpp:3103-3123); THIS canonicalizer arm
+// folds the const bounds into the begins/ends/strides attrs. THE
+// LOAD-BEARING consequence, dump-pinned (r14-cp32-bracket.ir — the
+// reference's own ConvertPrecisionToI32 boundary): the attr-form op
+// has NO i64 bound operands, so it is LEGAL at ConvertPrecisionToI32
+// (member 89) and resolves at the earlier ResolveStridedSlice sites
+// with its INT64_MAX end intact — the reference enters member 89
+// with the state window already `IE.Slice [0,0,1] [1,2048,3]`. OUR
+// walk kept the operand form (this pattern was the recorded gap), so
+// ConvertPrecisionToI32's type-conversion materialization truncated
+// the INT64_MAX end const to the i32 -1 (the low half), the [151]
+// resolve computed the window [2,3) → [1,2048,2] instead of
+// [1,2048,3], and the MaxPool over it fed the DHW-73
+// empty-input-window stop.
+//
+// THE PAIRING (docs/vpux-lfm-golden.md (c), the round-1 judgment):
+// this pattern surfaces attr-form StridedSlices the resolve sites
+// decline (the dynamic windows); those cross ConvertLayers2VPU as
+// VPU.StridedSlice (RewriteStridedSlice — piece 3) and bufferize
+// through the SubView+Copy pattern (bufferize_vpu_ops_interface.cpp:
+// 192-212 — piece 4). The four pieces land as one unit; the qwen
+// wall arbitrates byte-neutrality.
+// ---------------------------------------------------------------------------
+
+/// strided_slice.cpp:31-40 `extractValues` — the const operand wins,
+/// the attr is the fallback (a non-const operand with no attr extracts
+/// EMPTY and the operand stays).
+fn strided_slice_extract(
+    ctx: &IrContext,
+    op: OpId,
+    operand: ValueId,
+    key: &str,
+) -> Option<Vec<i64>> {
+    if let Some(def) = ctx.defining_op(operand) {
+        if ctx.op(def).name == OpName::new("const", "Declare") {
+            // constInputToData — cast_vector<int64_t> over the window
+            // (the round-1 widening arm's decode set)
+            if let Some((bytes, elem)) = const_value_window(ctx, def) {
+                let width = (elem.bit_width() / 8).max(1) as usize;
+                if !bytes.is_empty() && bytes.len() % width == 0 {
+                    let vals: Option<Vec<i64>> = match elem {
+                        crate::vpux::ir::types::ElemType::I64 => Some(
+                            bytes
+                                .chunks_exact(8)
+                                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I32 => Some(
+                            bytes
+                                .chunks_exact(4)
+                                .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I16 => Some(
+                            bytes
+                                .chunks_exact(2)
+                                .map(|c| i16::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I8 => {
+                            Some(bytes.iter().map(|&b| b as i8 as i64).collect())
+                        }
+                        crate::vpux::ir::types::ElemType::U8 => {
+                            Some(bytes.iter().map(|&b| b as i64).collect())
+                        }
+                        crate::vpux::ir::types::ElemType::U16 => Some(
+                            bytes
+                                .chunks_exact(2)
+                                .map(|c| u16::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::U32 => Some(
+                            bytes
+                                .chunks_exact(4)
+                                .map(|c| u32::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::U64 => Some(
+                            bytes
+                                .chunks_exact(8)
+                                .map(|c| u64::from_le_bytes(c.try_into().unwrap()) as i64)
+                                .collect(),
+                        ),
+                        crate::vpux::ir::types::ElemType::I1 => {
+                            Some(bytes.iter().map(|&b| (b != 0) as i64).collect())
+                        }
+                        _ => None,
+                    };
+                    if vals.is_some() {
+                        return vals;
+                    }
+                }
+            }
+        }
+    }
+    // the fallback: the attr
+    ctx.get_attr(op, key)
+        .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+}
+
+/// strided_slice.cpp:218-250 `ConvertConstToAttr` — the const
+/// begins/ends/strides OPERANDS fold into the begins/ends/strides
+/// attrs; an operand whose extraction is EMPTY (non-const, no attr)
+/// stays an operand.
+pub struct StridedSliceConvertConstToAttr;
+
+impl RewritePattern for StridedSliceConvertConstToAttr {
+    fn name(&self) -> &'static str {
+        "StridedSliceConvertConstToAttr"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/strided_slice.cpp:218-250 (registered :328-336)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::STRIDED_SLICE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "StridedSlice") {
+            return Ok(false);
+        }
+        // :220-222 — all three bound operands must be present
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() < 4 {
+            return Ok(false);
+        }
+        // extractData (:43-48): operand-first, attr fallback
+        let begins = strided_slice_extract(rw.ctx, op, operands[1], "begins");
+        let ends = strided_slice_extract(rw.ctx, op, operands[2], "ends");
+        let strides = strided_slice_extract(rw.ctx, op, operands[3], "strides");
+        // :233-235 — an empty extraction keeps the operand (nullptr
+        // attr), a non-empty one drops it
+        if begins.is_none() && ends.is_none() && strides.is_none() {
+            return Ok(false);
+        }
+        // :237-250 — replaceOpWithNewOp: the input + the surviving
+        // operands, the stamped attrs, the masks carried verbatim
+        let mut new_operands = vec![operands[0]];
+        let mut take = |extracted: &Option<Vec<i64>>, operand: ValueId| match extracted {
+            Some(v) => Some(v.clone()),
+            None => {
+                new_operands.push(operand);
+                None
+            }
+        };
+        let begins_attr = take(&begins, operands[1]);
+        let ends_attr = take(&ends, operands[2]);
+        let strides_attr = take(&strides, operands[3]);
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_op = rw.create_before(op, ie::STRIDED_SLICE(), new_operands, vec![out_ty]);
+        rw.ctx.op_mut(new_op).loc = rw.ctx.op(op).loc.clone();
+        for (k, v) in [
+            ("begins", begins_attr),
+            ("ends", ends_attr),
+            ("strides", strides_attr),
+        ] {
+            if let Some(v) = v {
+                rw.ctx.set_attr(new_op, k, Attribute::IntArray(v));
+            }
+        }
+        for key in [
+            "begin_mask",
+            "end_mask",
+            "new_axis_mask",
+            "shrink_axis_mask",
+            "ellipsis_mask",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_op, key, a);
+            }
+        }
+        let out = rw.ctx.op(new_op).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+/// strided_slice.cpp:159-212 `ComposeStridedSlice` — the
+/// StridedSlice-of-StridedSlice fusion over two SIMPLIFIED
+/// (all-zero-mask, positive-bounds) slices: begin = first.begin +
+/// next.begin * first.stride, end = first.begin + next.end *
+/// first.stride, stride = the product; the >2-strides>1 decline rides.
+pub struct StridedSliceComposeStridedSlice;
+
+impl RewritePattern for StridedSliceComposeStridedSlice {
+    fn name(&self) -> &'static str {
+        "StridedSliceComposeStridedSlice"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/strided_slice.cpp:159-212 (registered :328-336)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::STRIDED_SLICE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "StridedSlice") {
+            return Ok(false);
+        }
+        // isSimplified (:107-124) — the attr form with all-zero masks
+        // and positive bounds (both slices)
+        let simplified = |op: OpId| -> bool {
+            let masks_all_zero = |key: &str| -> bool {
+                rw.ctx
+                    .get_attr(op, key)
+                    .and_then(|a| a.as_int_array())
+                    .map(|v| v.iter().all(|&x| x == 0))
+                    .unwrap_or(true)
+            };
+            let attr_all_positive = |key: &str| -> bool {
+                rw.ctx
+                    .get_attr(op, key)
+                    .and_then(|a| a.as_int_array())
+                    .map(|v| v.iter().all(|&x| x >= 0))
+                    .unwrap_or(false)
+            };
+            masks_all_zero("new_axis_mask")
+                && masks_all_zero("shrink_axis_mask")
+                && masks_all_zero("ellipsis_mask")
+                && masks_all_zero("begin_mask")
+                && masks_all_zero("end_mask")
+                && attr_all_positive("begins")
+                && attr_all_positive("ends")
+        };
+        if !simplified(op) {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let Some(prod) = rw.ctx.defining_op(input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prod).name != OpName::new("IE", "StridedSlice") || !simplified(prod) {
+            return Ok(false);
+        }
+        let arr = |o: OpId, key: &str| -> Option<Vec<i64>> {
+            rw.ctx
+                .get_attr(o, key)
+                .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+        };
+        let (Some(first_begin), Some(_first_end), Some(first_stride)) =
+            (arr(prod, "begins"), arr(prod, "ends"), arr(prod, "strides"))
+        else {
+            return Ok(false);
+        };
+        let (Some(next_begin), Some(next_end), Some(next_stride)) =
+            (arr(op, "begins"), arr(op, "ends"), arr(op, "strides"))
+        else {
+            return Ok(false);
+        };
+        if first_begin.len() != next_begin.len() {
+            return Ok(false);
+        }
+        let mut result_begin = next_begin.clone();
+        let mut result_end = next_end.clone();
+        let mut result_stride = next_stride.clone();
+        for i in 0..first_begin.len() {
+            result_begin[i] = first_begin[i] + next_begin[i] * first_stride[i];
+            result_end[i] = first_begin[i] + next_end[i] * first_stride[i];
+            result_stride[i] = first_stride[i] * next_stride[i];
+        }
+        // :197-201 — strides > 1 on more than 2 axes decline
+        if result_stride.iter().filter(|&&s| s > 1).count() > 2 {
+            return Ok(false);
+        }
+        // :204-212 — the fused op over the PRODUCER's input, the
+        // composed bounds as attrs; the outer op's bound operands and
+        // masks carried verbatim (the substrate's model: the composed
+        // attrs + the masks; the bound operands drop with the attrs
+        // stamped)
+        let prod_input = rw.ctx.op(prod).operands[0];
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let new_op = rw.create_before(op, ie::STRIDED_SLICE(), vec![prod_input], vec![out_ty]);
+        let loc = ie::take_op_loc(rw.ctx, op, "composed");
+        rw.ctx.op_mut(new_op).loc = Some(loc);
+        for (k, v) in [
+            ("begins", result_begin),
+            ("ends", result_end),
+            ("strides", result_stride),
+        ] {
+            rw.ctx.set_attr(new_op, k, Attribute::IntArray(v));
+        }
+        for key in [
+            "begin_mask",
+            "end_mask",
+            "new_axis_mask",
+            "shrink_axis_mask",
+            "ellipsis_mask",
+        ] {
+            if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
+                rw.ctx.set_attr(new_op, key, a);
+            }
+        }
+        let out = rw.ctx.op(new_op).results[0];
+        rw.replace_op(op, &[out]);
+        Ok(true)
+    }
+}
+
+/// strided_slice.cpp:263-310 `ConvertNegStrideStridedSlice2Reverse` —
+/// a single negative stride (the others positive) with |end| >= dim
+/// and begin == -1 becomes an IE.ReverseSequence. The campaign graphs
+/// carry no negative-stride slices; the gates translate 1:1 so a
+/// future graph fails loudly at the un-translated ReverseSequence
+/// creation rather than silently diverging.
+pub struct StridedSliceConvertNegStride2Reverse;
+
+impl RewritePattern for StridedSliceConvertNegStride2Reverse {
+    fn name(&self) -> &'static str {
+        "StridedSliceConvertNegStride2Reverse"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/strided_slice.cpp:263-310 (registered :328-336)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(ie::STRIDED_SLICE())
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "StridedSlice") {
+            return Ok(false);
+        }
+        // :266-268 — the bound OPERANDS must be present (the attr form
+        // declines — the reference's nullptr guard)
+        let operands = rw.ctx.op(op).operands.clone();
+        if operands.len() < 4 {
+            return Ok(false);
+        }
+        let Some(strides) = strided_slice_extract(rw.ctx, op, operands[3], "strides") else {
+            return Ok(false);
+        };
+        // :275-280 — exactly one negative stride
+        let negatives = strides.iter().filter(|&&s| s < 0).count();
+        if negatives != 1 {
+            return Ok(false);
+        }
+        let Some(begins) = strided_slice_extract(rw.ctx, op, operands[1], "begins") else {
+            return Ok(false);
+        };
+        let Some(ends) = strided_slice_extract(rw.ctx, op, operands[2], "ends") else {
+            return Ok(false);
+        };
+        let in_shape = rw.ctx.value(operands[0]).ty.shape.raw().to_vec();
+        let mut seq_len = Vec::new();
+        let mut seq_axis = 0usize;
+        for (i, &s) in strides.iter().enumerate() {
+            if s < 0 {
+                // :285-287 — |end| >= dim and begin == -1 (the full-axis
+                // reverse)
+                if ends[i].abs() < in_shape[i] || begins[i] != -1 {
+                    return Ok(false);
+                }
+                seq_axis = i;
+                seq_len.push(in_shape[i]);
+            }
+        }
+        // :289-296 — the seq axis must not be the first non-1 axis
+        let first_non_one = in_shape
+            .iter()
+            .position(|&d| d > 1)
+            .unwrap_or(in_shape.len());
+        if seq_axis == first_non_one {
+            return Ok(false);
+        }
+        // :298-310 — replaceOpWithNewOp<IE::ReverseSequenceOp> — the
+        // substrate has no IE.ReverseSequence; the firing class (a
+        // graph carrying a full-axis negative-stride slice) is the
+        // recorded gap, loud.
+        Err(format!(
+            "ConvertNegStrideStridedSlice2Reverse: the IE.ReverseSequence product at {:?} \
+             is not translated (strided_slice.cpp:298-310) — the campaign graphs carry \
+             no negative-stride slices",
+            rw.ctx.op(op).loc
+        ))
+    }
+}
+
+// IE.MemPermuteOp::getCanonicalizationPatterns
 /// MemPermute, a PermuteCast, or a PermuteQuantize) is replaced by ONE
 /// permute over the inner op's input with the COMPOSED mem_perm
 /// (f_total(i) = f_prev(f_cur(i)) in memory positions) and the outer
@@ -5980,6 +7062,107 @@ fn get_concat_axes_from_offsets(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, S
     Ok(axes)
 }
 
+/// IE.InterpolateOp::getCanonicalizationPatterns' ConvertToNearest
+/// (dialect/IE/IR/ops/interpolate.cpp:306-356): a broadcast-like or
+/// nearest-equivalent interpolate re-stamps its attr to the
+/// NEAREST/ASYMMETRIC form (the input form
+/// ConvertNearestToBroadcastOrStridedConcat and the SE paths prefer —
+/// the bilinear lit family's declined 1x1 case pins the reprint).
+pub struct ConvertToNearest;
+impl RewritePattern for ConvertToNearest {
+    fn name(&self) -> &'static str {
+        "ConvertToNearest"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/IR/ops/interpolate.cpp:306-356 (registered interpolate.cpp:269-274)"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Interpolate"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        use crate::vpux::passes::convert_nearest_to_broadcast_or_strided_concat as nearest;
+        if rw.ctx.op(op).name != OpName::new("IE", "Interpolate") {
+            return Ok(false);
+        }
+        let Some(attrs) = nearest::InterpAttrs::parse(rw.ctx, op) else {
+            return Ok(false);
+        };
+        // (:320-322) — the two equivalence gates
+        let equivalent_nearest =
+            nearest::is_equivalent_to_nearest_asymmetric_interpolate(rw.ctx, op, &attrs);
+        if !nearest::is_broadcast_interpolate(rw.ctx, op, &attrs)? && !equivalent_nearest {
+            return Ok(false);
+        }
+        // (:324-327) — already the target form
+        if attrs.mode == "NEAREST" && attrs.coord_mode == "ASYMMETRIC" {
+            return Ok(false);
+        }
+        // (:329-333) — the nearest-mode override (an equivalent form
+        // takes FLOOR — the values an ASYMMETRIC FLOOR interpolate
+        // computes)
+        let nearest_mode = if equivalent_nearest {
+            "FLOOR".to_string()
+        } else {
+            attrs.nearest_mode.clone()
+        };
+        // (:335-340) — the new attr, the .td struct(params) field order
+        // (image.td IE_InterpolateAttr; the optional fields only when
+        // the original carries them)
+        let raw = match rw.ctx.get_attr(op, "attr") {
+            Some(crate::vpux::ir::Attribute::Opaque(t)) => t.clone(),
+            _ => return Ok(false),
+        };
+        let body = raw
+            .trim()
+            .strip_prefix("#IE.Interpolate<")
+            .and_then(|b| b.strip_suffix('>'))
+            .unwrap_or("");
+        let mut fields: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for part in nearest::split_depth0_commas(body) {
+            if let Some((k, v)) = part.split_once('=') {
+                fields.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        parts.push("mode = <NEAREST>".to_string());
+        if let Some(v) = fields.get("shape_calc_mode") {
+            parts.push(format!("shape_calc_mode = {v}"));
+        }
+        parts.push("coord_mode = <ASYMMETRIC>".to_string());
+        parts.push(format!("nearest_mode = <{nearest_mode}>"));
+        for key in ["antialias", "pads_begin", "pads_end", "cube_coeff"] {
+            if let Some(v) = fields.get(key) {
+                parts.push(format!("{key} = {v}"));
+            }
+        }
+        let new_attr = format!("#IE.Interpolate<{}>", parts.join(", "));
+        // (:342-346) — replaceOpWithNewOp<IE::InterpolateOp>: the
+        // operands and the non-attr attrs carry over
+        let operands = rw.ctx.op(op).operands.clone();
+        let out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let loc = rw.ctx.op(op).loc.clone();
+        let carried: Vec<(String, crate::vpux::ir::Attribute)> = rw
+            .ctx
+            .op(op)
+            .attrs
+            .iter()
+            .filter(|(k, _)| k.as_str() != "attr")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let new = rw.create_before(op, OpName::new("IE", "Interpolate"), operands, vec![out_ty]);
+        rw.ctx.op_mut(new).loc = loc;
+        for (k, v) in carried {
+            rw.ctx.set_attr(new, &k, v);
+        }
+        rw.ctx
+            .set_attr(new, "attr", crate::vpux::ir::Attribute::Opaque(new_attr));
+        let res = rw.ctx.op(new).results[0];
+        rw.replace_op(op, &[res]);
+        Ok(true)
+    }
+}
+
 /// concat.cpp:364-418 `FuseConcat` — a static_offsets Concat whose
 /// inputs include same-axis static_offsets Concats splices them flat
 /// (one Concat over the union). THE MILE-16 CANON-AFTER-CTMP ARM (with
@@ -6005,7 +7188,7 @@ impl RewritePattern for FuseConcat {
         if rw.ctx.get_attr(op, "per_axis").is_some() {
             return Ok(false);
         }
-        let out_shape = rw
+        let _out_shape = rw
             .ctx
             .value(rw.ctx.op(op).results[0])
             .ty
@@ -6190,7 +7373,7 @@ impl RewritePattern for VpuFuseConcat {
         if rw.ctx.get_attr(op, "per_axis").is_some() {
             return Ok(false);
         }
-        let out_shape = rw
+        let _out_shape = rw
             .ctx
             .value(rw.ctx.op(op).results[0])
             .ty
@@ -6300,7 +7483,7 @@ impl RewritePattern for VpuFuseConcatsWithDifferentAxes {
         // static_offsets VPU.Concat whose consumers are ALL
         // Concat/Slice (the E#75133 guard — fusing a multi-consumer
         // concat breaks scheduling)
-        let has_concat_producer = |ctx: &IrContext, v: ValueId| -> bool {
+        let has_concat_producer = |_ctx: &IrContext, v: ValueId| -> bool {
             let Some(prod) = rw.ctx.defining_op(v) else {
                 return false;
             };
@@ -6522,7 +7705,7 @@ impl RewritePattern for FuseSliceConcat {
         let mut new_inputs: Vec<ValueId> = Vec::new();
         let mut group: Vec<OpId> = Vec::new();
         let mut parent: Option<ValueId> = None;
-        let mut handle_last = |new_inputs: &mut Vec<ValueId>, group: &mut Vec<OpId>| {
+        let handle_last = |new_inputs: &mut Vec<ValueId>, group: &mut Vec<OpId>| {
             if group.is_empty() {
                 return;
             }
@@ -6873,6 +8056,23 @@ pub(crate) fn folder_insert_known_constants(
                 .iter()
                 .find(|(rk, t, _)| rk.as_ref() == Some(k) && *t == res_ty)
             {
+                // ZEOLITE_DEBUG_CSE_MERGE=1 — the merge trace: which const
+                // folded onto which (the mass-merge diagnostics)
+                if std::env::var("ZEOLITE_DEBUG_CSE_MERGE").is_ok() {
+                    let prev_loc = match ctx.value(*prev_result).def {
+                        crate::vpux::ir::ValueDef::OpResult { op, .. } => {
+                            ctx.op(op).loc.clone().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    eprintln!(
+                        "cse-merge: {:?} ({:?}x{:?}) onto {:?}",
+                        ctx.op(op).loc.clone().unwrap_or_default(),
+                        res_ty.shape.raw(),
+                        res_ty.elem_type,
+                        prev_loc,
+                    );
+                }
                 ctx.replace_all_uses_with(result, *prev_result);
                 ctx.erase_op(op);
                 changed = true;
@@ -6929,7 +8129,7 @@ pub(crate) fn folder_insert_known_constants(
     if debug_cse && !dbg_seen.is_empty() {
         let mut rows: Vec<String> = dbg_seen
             .iter()
-            .map(|((k, s, e), c)| format!("shape={:?} fnv={:x} x{}", s, k, c))
+            .map(|((k, s, _e), c)| format!("shape={:?} fnv={:x} x{}", s, k, c))
             .collect();
         rows.sort();
         eprintln!("cse-tables: {}", rows.join(" | "));
@@ -6952,11 +8152,31 @@ impl Pass for CanonicalizerPass {
             // TransposeOp::getCanonicalizationPatterns order
             // (transpose.cpp:393-398) then ReshapeOp's (reshape.cpp:230-233)
             let mut set = PatternSet::new();
+            // mlir's Commutative-trait operand sort (auto-registered
+            // by the canonicalizer driver for every Commutative op —
+            // see SortCommutativeOperands; one ROOTED registration
+            // per op keeps the drivers' root filter intact)
+            set.add(Box::new(SortCommutativeOperands::add()));
+            set.add(Box::new(SortCommutativeOperands::multiply()));
             set.add(Box::new(ConvertConstToAttr));
             // IE.QuantizeCastOp::getCanonicalizationPatterns
             // (quantize_cast.cpp:99-103) — FuseQuantizeCasts
             set.add(Box::new(FuseQuantizeCasts));
             set.add(Box::new(ScatterUpdateConvertConstToAttr));
+            // IE.StridedSliceOp::getCanonicalizationPatterns
+            // (strided_slice.cpp:328-336) — the registration order:
+            // ConvertNegStrideStridedSlice2Reverse, ConvertConstToAttr,
+            // ComposeStridedSlice. LFM ROUND-14 (the StridedSlice
+            // pairing, piece 2 — the 0-dim window-bounds root's
+            // state-window half): the const bounds fold into the
+            // begins/ends/strides attrs, making the op LEGAL at
+            // ConvertPrecisionToI32 (no i64 operands to truncate) and
+            // resolvable at the earlier sites with the INT64_MAX end
+            // intact — see the pattern block above for the
+            // r14-cp32-bracket dump pin.
+            set.add(Box::new(StridedSliceConvertNegStride2Reverse));
+            set.add(Box::new(StridedSliceConvertConstToAttr));
+            set.add(Box::new(StridedSliceComposeStridedSlice));
             // IE.ScatterElementsUpdateOp::getCanonicalizationPatterns
             // (scatter_elements_update.cpp:117-121) — ConvertConstToAttr
             // (with the negative-axis normalization) then the splat fold
@@ -6987,6 +8207,18 @@ impl Pass for CanonicalizerPass {
             // (scale_shift.cpp:184-189; FuseScaleShifts is the scoped gap)
             set.add(Box::new(FuseScaleAndBias));
             set.add(Box::new(FuseConvAndBias));
+            // IE::GroupConvolutionOp::getCanonicalizationPatterns
+            // (convolution.cpp:357-360) — GroupsToAttr, the LFM
+            // temporal-conv root fix (the groups-attr stamp + the
+            // [G, C/G, ...] -> [G×C/G, ...] filter collapse; see the
+            // pattern's doc block)
+            set.add(Box::new(GroupsToAttr));
+            // IE::PadOp::getCanonicalizationPatterns
+            // (pad.cpp:168-171) — ConvertConstToAttr, the LFM
+            // mask-pad root fix (the const pads/pad_value operands
+            // fold into the attrs the Pad-unwrapping passes read; see
+            // the pattern's doc block)
+            set.add(Box::new(PadConvertConstToAttr));
             // IE.MemPermuteOp::getCanonicalizationPatterns
             // (mem_permute.cpp:706-716) — the MemPermute population
             // collapse the round-4 dump chain identified (see the
@@ -7043,6 +8275,11 @@ impl Pass for CanonicalizerPass {
             set.add(Box::new(FuseConcat));
             set.add(Box::new(FuseSliceConcat));
             set.add(Box::new(FuseConstConcat));
+            // IE.InterpolateOp::getCanonicalizationPatterns
+            // (interpolate.cpp:269-274) — ConvertToNearest, the resize
+            // family's attr re-stamp (the declined bilinear forms'
+            // reprint arm)
+            set.add(Box::new(ConvertToNearest));
             // VPU::ConcatOp::getCanonicalizationPatterns
             // (VPU/IR/ops/concat.cpp:795-798) — the VPU twins. MILE-24
             // (the tiling band): the FFN conv tiles' reassembly
@@ -7066,6 +8303,15 @@ impl Pass for CanonicalizerPass {
             // the GQA14 [1]-sandwich collapse owner (see the pattern's
             // doc block)
             set.add(Box::new(VPUIPFuseReshapes));
+            // VPUIP::SubViewOp::getCanonicalizationPatterns
+            // (VPUIP/IR/ops/subview.cpp:505-509) — ComposeSubView. The
+            // default canonicalizer registers every op's patterns, so the
+            // composition fires at the first canonicalizer over VPUIP
+            // ops after a chain forms (the 40xx DefaultHW post-
+            // ConvertExpand member, pipelines.cpp:61). DS52 ROUND-6: the
+            // rotary pad_filter row-0 chain owner (see the pattern's
+            // doc block)
+            set.add(Box::new(ComposeSubView));
             // IE.ShapeCastOp::getCanonicalizationPatterns
             // (shape_cast.cpp:105-108) — the round-7 member-280 surface
             // (the shapecast_expand_0/shapecast_out daisy-chain fold)
@@ -7167,6 +8413,72 @@ mod tests {
             names.contains_key("IE.FullyConnected"),
             "expected FC, got {names:?}"
         );
+    }
+
+    /// LFM r13: the ta=true/tb=true 3D MatMul (the conv.out_proj class —
+    /// matmul.cpp:218-220's isMatmulWithRHSTransposition is !ta && tb,
+    /// so the NON-canonical ta-true form FIRES TransposeInputs):
+    /// materializes the input_1 transpose, ConvertTrivialTransposeToReshape
+    /// folds it to a Reshape, ConvertToAffineReshape makes the
+    /// [[0,1],[2],[2]] AffineReshape, and the cloned MatMul carries
+    /// ta=false/tb=true (UseFullyConnected declines on the 3D input)
+    #[test]
+    fn mm_3d_ta_true_tb_true_normalizes() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+        use crate::vpux::ir::{OpBuilder, OpName};
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        fn f32t(s: Vec<i64>) -> NdType {
+            let rank = s.len();
+            NdType::new(
+                Shape(s),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F32,
+                MemoryKind::DDR,
+            )
+        }
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        // the out_proj form: [1, 2048, 1] x [2048, 2048], ta/tb both true
+        let arg = ctx.add_block_arg(body, f32t(vec![1, 2048, 1]));
+        let w = ctx.add_block_arg(body, f32t(vec![2048, 2048]));
+        let mut b = OpBuilder::new(&mut ctx);
+        let mm = b.create(
+            OpName::new("IE", "MatMul"),
+            vec![arg, w],
+            vec![f32t(vec![1, 1, 2048])],
+            body,
+        );
+        b.ctx().set_attr(mm, "transpose_a", Attribute::Bool(true));
+        b.ctx().set_attr(mm, "transpose_b", Attribute::Bool(true));
+        let mmv = b.ctx().op(mm).results[0];
+        let _ret = b.create(OpName::new("func", "return"), vec![mmv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let mut names = std::collections::BTreeMap::new();
+        let mut mm_ta: Option<bool> = None;
+        for op in ctx.walk_block(body) {
+            *names.entry(ctx.op(op).name.to_string()).or_insert(0) += 1;
+            if ctx.op(op).name == OpName::new("IE", "MatMul") {
+                mm_ta = match ctx.get_attr(op, "transpose_a") {
+                    Some(crate::vpux::ir::Attribute::Bool(true)) => Some(true),
+                    Some(crate::vpux::ir::Attribute::Bool(false)) => Some(false),
+                    _ => None,
+                };
+            }
+        }
+        println!("{names:?}");
+        // the transposing AffineReshape [1,2048,1] -> [1,1,2048]
+        assert!(
+            names.contains_key("IE.AffineReshape"),
+            "expected the AffineReshape, got {names:?}"
+        );
+        assert!(
+            names.contains_key("IE.MatMul"),
+            "the 3D clone stays a MatMul, got {names:?}"
+        );
+        assert_eq!(mm_ta, Some(false), "the clone is ta=false");
     }
     use super::*;
     use crate::vpux::ir::types::{ElemType, MemoryKind, NdType, Shape};
@@ -7797,6 +9109,114 @@ mod tests {
             other => panic!("expected a lazy Window, got {other:?}"),
         }
     }
+    /// subview.cpp:469-498 — the rotary pad_filter form: SubView([1,16])
+    /// over the 16x16 buffer, then SubView([1,1,1,1]) over THAT, composes
+    /// to one SubView over the buffer (offsets summed, inner sizes, the
+    /// inner's loc; the producer swept dead).
+    #[test]
+    fn compose_subview_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![16, 16, 1, 1]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let row = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![arg],
+                vec![f16(vec![1, 16, 1, 1])],
+                body,
+            );
+            b.ctx()
+                .set_attr(row, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(row, "static_sizes", Attribute::IntArray(vec![1, 16, 1, 1]));
+            let rowv = b.ctx().op(row).results[0];
+            let elem = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![rowv],
+                vec![f16(vec![1, 1, 1, 1])],
+                body,
+            );
+            b.ctx().set_attr(
+                elem,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0]),
+            );
+            b.ctx()
+                .set_attr(elem, "static_sizes", Attribute::IntArray(vec![1, 1, 1, 1]));
+            b.ctx().op_mut(elem).loc = Some("elem".into());
+            let elemv = b.ctx().op(elem).results[0];
+            b.create(OpName::new("func", "return"), vec![elemv], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(names, vec!["VPUIP.SubView", "func.return"]);
+        assert_eq!(ctx.op(ops[0]).loc.as_deref(), Some("elem"));
+        assert_eq!(ctx.op(ops[0]).operands, vec![arg]);
+        assert_eq!(
+            ctx.get_attr(ops[0], "static_offsets")
+                .and_then(|a| a.as_int_array()),
+            Some(&[0i64, 0, 0, 0][..])
+        );
+        assert_eq!(
+            ctx.get_attr(ops[0], "static_sizes")
+                .and_then(|a| a.as_int_array()),
+            Some(&[1i64, 1, 1, 1][..])
+        );
+    }
+
+    /// subview.cpp:476-478 — the staticStrides property declines the
+    /// composition.
+    #[test]
+    fn compose_subview_declines_on_strides() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![16, 16, 1, 1]));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let row = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![arg],
+                vec![f16(vec![1, 16, 1, 1])],
+                body,
+            );
+            b.ctx()
+                .set_attr(row, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(row, "static_sizes", Attribute::IntArray(vec![1, 16, 1, 1]));
+            let rowv = b.ctx().op(row).results[0];
+            let elem = b.create(
+                OpName::new("VPUIP", "SubView"),
+                vec![rowv],
+                vec![f16(vec![1, 1, 1, 1])],
+                body,
+            );
+            b.ctx().set_attr(
+                elem,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0]),
+            );
+            b.ctx()
+                .set_attr(elem, "static_sizes", Attribute::IntArray(vec![1, 1, 1, 1]));
+            b.ctx().set_attr(
+                elem,
+                "static_strides",
+                Attribute::IntArray(vec![1, 1, 1, 1]),
+            );
+            let elemv = b.ctx().op(elem).results[0];
+            b.create(OpName::new("func", "return"), vec![elemv], vec![], body);
+        }
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        // both SubViews survive
+        assert_eq!(names, vec!["VPUIP.SubView", "VPUIP.SubView", "func.return"]);
+    }
 }
 
 #[cfg(test)]
@@ -7962,6 +9382,304 @@ mod mile21_tests {
             ctx.op(stamped).operands.len(),
             1,
             "the beta operand dropped (replaceOpWithNewOp input, nullptr, attr)"
+        );
+    }
+
+    /// convolution.cpp:299-355 `GroupsToAttr` — the LFM temporal-conv form:
+    /// the groups-attr-less GroupConvolution ([1,2048,4] data over a
+    /// [2048,1,1,3] filter) stamps groups = 2048 and collapses the filter
+    /// to [2048,1,3] via a materialized IE.Reshape (the non-const
+    /// createOrFold arm); the four array attrs and the result type carry
+    /// verbatim.
+    #[test]
+    fn groups_to_attr_collapses_the_lfm_filter() {
+        fn f16t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F16,
+                MemoryKind::DDR,
+            )
+        }
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let input = ctx.add_block_arg(body, f16t(vec![1, 2048, 4]));
+        let filter = ctx.add_block_arg(body, f16t(vec![2048, 1, 1, 3]));
+        let mut b = OpBuilder::new(&mut ctx);
+        let gc = b.create(
+            OpName::new("IE", "GroupConvolution"),
+            vec![input, filter],
+            vec![f16t(vec![1, 2048, 2])],
+            body,
+        );
+        for (k, v) in [
+            ("strides", Attribute::IntArray(vec![1])),
+            ("pads_begin", Attribute::IntArray(vec![0])),
+            ("pads_end", Attribute::IntArray(vec![0])),
+            ("dilations", Attribute::IntArray(vec![1])),
+        ] {
+            b.ctx().set_attr(gc, k, v);
+        }
+        b.ctx().op_mut(gc).loc = Some("__module".into());
+        let gcv = b.ctx().op(gc).results[0];
+        b.create(OpName::new("func", "return"), vec![gcv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let convs: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "GroupConvolution"))
+            .collect();
+        assert_eq!(convs.len(), 1, "the rewrite replaces in place");
+        let conv = convs[0];
+        assert_eq!(
+            ctx.get_attr(conv, "groups"),
+            Some(&Attribute::Int {
+                value: 2048,
+                width: 64
+            }),
+            "groups = filterShape[0] stamped (convolution.cpp:305-306)"
+        );
+        // the collapsed filter rides a materialized reshape
+        // [2048,1,1,3] -> [2048,1,3] (IE.Reshape from the createOrFold;
+        // ConvertToAffineReshape may retype it to IE.AffineReshape within
+        // the same canonicalizer sweep — the reference's own [94]-BEFORE
+        // boundary dump carries the AffineReshape form)
+        let filter_res = ctx.op(conv).operands[1];
+        assert_eq!(
+            ctx.value(filter_res).ty.shape.raw().to_vec(),
+            vec![2048, 1, 3],
+            "shape[1] *= shape[0]; erase begin (:312-313)"
+        );
+        let reshape = ctx.defining_op(filter_res).unwrap();
+        assert!(
+            ctx.op(reshape).name == OpName::new("IE", "Reshape")
+                || ctx.op(reshape).name == OpName::new("IE", "AffineReshape"),
+            "the collapse reshape materialized as {}",
+            ctx.op(reshape).name
+        );
+        assert!(
+            ctx.op(reshape)
+                .loc
+                .as_deref()
+                .map(|l| l == "__module.weights" || l == "__module")
+                .unwrap_or(false),
+            "takeOpLoc(convOp, \"weights\") (:315-316) — got {:?}",
+            ctx.op(reshape).loc
+        );
+        assert_eq!(
+            ctx.value(ctx.op(conv).results[0]).ty.shape.raw().to_vec(),
+            vec![1, 2048, 2],
+            "the result type carries (inferGroupConvolutionOutputShapeInfo is shape-conserving)"
+        );
+        for (k, v) in [
+            ("strides", Attribute::IntArray(vec![1])),
+            ("pads_begin", Attribute::IntArray(vec![0])),
+            ("pads_end", Attribute::IntArray(vec![0])),
+            ("dilations", Attribute::IntArray(vec![1])),
+        ] {
+            assert_eq!(ctx.get_attr(conv, k), Some(&v), "{k} carried verbatim");
+        }
+    }
+
+    /// convolution.cpp:302-304 — groups already present: the pattern
+    /// declines (the convert-scaleshift-to-depthwise products, the
+    /// [8]-canonicalized forms).
+    #[test]
+    fn groups_to_attr_declines_when_groups_present() {
+        fn f16t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F16,
+                MemoryKind::DDR,
+            )
+        }
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let input = ctx.add_block_arg(body, f16t(vec![1, 2048, 4, 1]));
+        let filter = ctx.add_block_arg(body, f16t(vec![2048, 1, 3, 1]));
+        let mut b = OpBuilder::new(&mut ctx);
+        let gc = b.create(
+            OpName::new("IE", "GroupConvolution"),
+            vec![input, filter],
+            vec![f16t(vec![1, 2048, 2, 1])],
+            body,
+        );
+        for (k, v) in [
+            ("strides", Attribute::IntArray(vec![1, 1])),
+            ("pads_begin", Attribute::IntArray(vec![0, 0])),
+            ("pads_end", Attribute::IntArray(vec![0, 0])),
+            ("dilations", Attribute::IntArray(vec![1, 1])),
+            (
+                "groups",
+                Attribute::Int {
+                    value: 2048,
+                    width: 64,
+                },
+            ),
+        ] {
+            b.ctx().set_attr(gc, k, v);
+        }
+        let gcv = b.ctx().op(gc).results[0];
+        b.create(OpName::new("func", "return"), vec![gcv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let convs: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "GroupConvolution"))
+            .collect();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(ctx.op(convs[0]).operands[1], filter, "the op is untouched");
+    }
+
+    /// pad.cpp:66-160 `ConvertConstToAttr` — the LFM mask-pad form: the
+    /// const pads_begin/pads_end/pad_value OPERANDS fold into the
+    /// pads_begin_attr/pads_end_attr/pad_value_attr attrs (the
+    /// Pad-unwrapping passes' reading form); the rebuilt op keeps ONLY
+    /// the input operand.
+    #[test]
+    fn pad_convert_const_to_attr_folds_the_lfm_mask_pad() {
+        fn f16t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F16,
+                MemoryKind::DDR,
+            )
+        }
+        fn i64t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::I64,
+                MemoryKind::DDR,
+            )
+        }
+        fn f32t(shape: Vec<i64>) -> NdType {
+            let rank = shape.len();
+            NdType::new(
+                Shape(shape),
+                DimsOrder::from_num_dims(rank),
+                ElemType::F32,
+                MemoryKind::DDR,
+            )
+        }
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let input = ctx.add_block_arg(body, f16t(vec![1, 1152]));
+        // the pads/pad_value consts
+        let mut b = OpBuilder::new(&mut ctx);
+        let pb = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![i64t(vec![2])],
+            body,
+        );
+        b.ctx().set_attr(
+            pb,
+            "content_bytes",
+            Attribute::Bytes(
+                [0i64, 0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>()
+                    .into(),
+            ),
+        );
+        let pe = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![i64t(vec![2])],
+            body,
+        );
+        b.ctx().set_attr(
+            pe,
+            "content_bytes",
+            Attribute::Bytes(
+                [0i64, 1151]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>()
+                    .into(),
+            ),
+        );
+        let pv = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![f32t(vec![1])],
+            body,
+        );
+        b.ctx().set_attr(
+            pv,
+            "content_bytes",
+            Attribute::Bytes(0f32.to_le_bytes().to_vec().into()),
+        );
+        let (pbv, pev, pvv) = (
+            b.ctx().op(pb).results[0],
+            b.ctx().op(pe).results[0],
+            b.ctx().op(pv).results[0],
+        );
+        let pad = b.create(
+            OpName::new("IE", "Pad"),
+            vec![input, pbv, pev, pvv],
+            vec![f16t(vec![1, 2303])],
+            body,
+        );
+        b.ctx().set_attr(
+            pad,
+            "mode",
+            Attribute::Opaque("#IE.pad_mode<CONSTANT>".into()),
+        );
+        let padv = b.ctx().op(pad).results[0];
+        b.create(OpName::new("func", "return"), vec![padv], vec![], body);
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let pads: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("IE", "Pad"))
+            .collect();
+        assert_eq!(pads.len(), 1, "the rewrite replaces in place");
+        let pad = pads[0];
+        assert_eq!(
+            ctx.op(pad).operands.len(),
+            1,
+            "the folded pads/pad_value operands dropped (:137-146)"
+        );
+        assert_eq!(ctx.op(pad).operands[0], input);
+        assert_eq!(
+            ctx.get_attr(pad, "pads_begin_attr"),
+            Some(&Attribute::IntArray(vec![0, 0])),
+            "extractPads read the const operand (pad_extract.cpp:33-44)"
+        );
+        assert_eq!(
+            ctx.get_attr(pad, "pads_end_attr"),
+            Some(&Attribute::IntArray(vec![0, 1151]))
+        );
+        assert_eq!(
+            ctx.get_attr(pad, "pad_value_attr"),
+            Some(&Attribute::Float(0.0)),
+            "getSplatValue<float> (:137-139)"
+        );
+        assert_eq!(
+            ctx.get_attr(pad, "mode"),
+            Some(&Attribute::Opaque("#IE.pad_mode<CONSTANT>".into())),
+            "the mode carried verbatim"
         );
     }
 }

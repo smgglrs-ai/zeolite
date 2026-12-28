@@ -255,7 +255,7 @@ mod tests {
         let mb = ctx.module_block();
         let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
         let (func, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
-        let blk = ctx.region(ctx.op(func).regions[0]).blocks[0];
+        let _blk = ctx.region(ctx.op(func).regions[0]).blocks[0];
         let f32_ty = NdType::new(
             Shape::new(vec![1, 4]),
             DimsOrder::from_num_dims(2),

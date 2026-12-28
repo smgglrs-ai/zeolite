@@ -914,7 +914,7 @@ impl Writer {
         // stream: the ELF header at 0, then the interleaved small/payload
         // writes with zero-filled gaps, then the section headers
         let mut cursor: u64 = 0;
-        let mut write_gap = |cursor: &mut u64, target: u64, w: &mut W| -> Result<(), ElfError> {
+        let write_gap = |cursor: &mut u64, target: u64, w: &mut W| -> Result<(), ElfError> {
             if target < *cursor {
                 return Err(ElfError::runtime("overlapping blob sections"));
             }

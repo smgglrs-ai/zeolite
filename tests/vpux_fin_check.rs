@@ -41,7 +41,7 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).ok()?;
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).ok()?;
     let model = read_model(&xml, &bin).expect("read_model");
-    let m = import_network(&model, &ImportNetworkConfig::default())
+    let m = import_network(&model, None, &ImportNetworkConfig::default())
         .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
     Some(m.to_substrate())
 }
@@ -113,7 +113,7 @@ fn run_chain(name: &str) -> IrContext {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

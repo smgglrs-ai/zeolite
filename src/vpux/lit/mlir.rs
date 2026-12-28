@@ -24,9 +24,11 @@
 //! RECORDED UNSUPPORTED FORMS (parse_form returns them by name — the
 //! test is recorded, never weakened):
 //!   - `!quant.uniform<...>` element types and `!alias` elem types
-//!   - ops with regions (scf/loop), multiple results (`%a, %b =`)
+//!   - ops with regions (scf/loop)
 //!   - attr values with nested dicts / string attrs with commas
 //!   - non-tensor types (memref, !vpux.*)
+//!   (multi-result ops `%a, %b = Op(..)` parse on the generic path —
+//!   the MaxPool8 form)
 //!
 //! The printer mirrors the vpux pretty printers' output form: SSA ids
 //! renumbered in walk order (MLIR printer semantics), attrs sorted
@@ -176,6 +178,20 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
         if !line.starts_with('#') {
             continue;
         }
+        // an alias DECLARATION names a bare identifier (`#map =
+        // affine_map<...>`); a '#'-leading CONTINUATION line (a
+        // multi-line const's transform list — `#const.Reorder<#NHWC>]`)
+        // is a statement fragment, not an alias
+        let is_alias_decl = line
+            .split_once('=')
+            .map(|(n, _)| {
+                let n = n.trim();
+                !n.is_empty() && !n.contains('<') && n.split_whitespace().count() == 1
+            })
+            .unwrap_or(false);
+        if !is_alias_decl {
+            continue;
+        }
         let (name, rest) = line
             .split_once('=')
             .ok_or_else(|| LitError::Malformed(format!("alias line: {line}")))?;
@@ -232,10 +248,79 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
             }
             continue;
         }
+        // config.PipelineOptions @Sym { config.Option @config.K : V } —
+        // the config-dialect option block (config/IR/ops.td
+        // config_PipelineOptionsOp): a module-level item the passes
+        // read exactly as config::hasEnableSEPtrsOperations(moduleOp)
+        // does (config/utils/config_option_utils.cpp:71). Parsed onto
+        // the arena as a config.PipelineOptions op (each option one
+        // attr); the block's own source lines ride verbatim on
+        // lit_verbatim so the print re-emits them (the CHECK lines
+        // never pin the block's layout).
+        if line.starts_with("config.") {
+            let mut block_lines: Vec<String> = vec![line.to_string()];
+            while !balanced(&block_lines.join("\n")) {
+                match lines.next() {
+                    Some(cont) => {
+                        let cont = cont.trim();
+                        if cont.is_empty() || cont.starts_with("//") {
+                            continue;
+                        }
+                        block_lines.push(cont.to_string());
+                    }
+                    None => {
+                        return Err(LitError::Malformed(
+                            "unterminated config.PipelineOptions block".into(),
+                        ))
+                    }
+                }
+            }
+            let sym = line
+                .split_whitespace()
+                .nth(1)
+                .map(|s| s.trim_start_matches('@').to_string())
+                .unwrap_or_default();
+            let op = {
+                let mut b = OpBuilder::new(&mut ctx);
+                b.create(
+                    OpName::new("config", "PipelineOptions"),
+                    vec![],
+                    vec![],
+                    module_block,
+                )
+            };
+            ctx.set_attr(op, "sym_name", Attribute::Str(sym));
+            ctx.set_attr(
+                op,
+                "lit_verbatim",
+                Attribute::Opaque(block_lines.join("\n")),
+            );
+            // the option entries: `config.Option @config.NAME : VALUE`
+            for l in &block_lines[1..] {
+                let Some(rest) = l.trim().strip_prefix("config.Option") else {
+                    continue;
+                };
+                let rest = rest.trim().trim_start_matches('@');
+                let Some((name, value)) = rest.split_once(" : ") else {
+                    continue;
+                };
+                let key = name.trim().trim_start_matches("config.").trim().to_string();
+                let value = value.trim();
+                let attr = if value == "true" {
+                    Attribute::Bool(true)
+                } else if value == "false" {
+                    Attribute::Bool(false)
+                } else {
+                    Attribute::Opaque(value.to_string())
+                };
+                ctx.set_attr(op, &key, attr);
+            }
+            continue;
+        }
         if line.starts_with("func.func") {
             // the header can span lines (args on continuation lines,
             // an `attributes {...}` dict before the body brace) — join
-            // until only the body '{' remains open
+            // until the body '{'
             let mut header = line.to_string();
             while !module_header_complete(&header) {
                 match lines.next() {
@@ -246,6 +331,19 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
                     None => return Err(LitError::Malformed("unterminated func header".into())),
                 }
             }
+            // a header line carrying body statements AFTER the body
+            // '{' (`func.func @f(...) -> ty {    %0 = IE.Reverse(..) {`
+            // — the reference's own lit files carry the form): split
+            // the remainder off and re-feed it as the first body line
+            let (header, tail) = match body_brace_pos(&header) {
+                Some(pos) => {
+                    let tail = header[pos + 1..].trim().to_string();
+                    let h = header[..=pos].trim_end().to_string();
+                    let tail = if tail.is_empty() { None } else { Some(tail) };
+                    (h, tail)
+                }
+                None => (header.clone(), None),
+            };
             let (f, body) = parse_func(
                 &mut ctx,
                 module_block,
@@ -254,6 +352,7 @@ pub fn parse_split(text: &str) -> Result<LitSplit, LitError> {
                 &mut ssa_map,
                 &aliases,
                 &elem_aliases,
+                tail,
             )?;
             func = Some((f, body));
             continue;
@@ -302,6 +401,7 @@ fn learn_scalar_spellings(text: &str) -> Vec<(crate::vpux::ir::types::ElemType, 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_func(
     ctx: &mut IrContext,
     module_block: crate::vpux::ir::BlockId,
@@ -310,6 +410,9 @@ fn parse_func(
     ssa_map: &mut HashMap<String, ValueId>,
     aliases: &[(String, String)],
     elem_aliases: &[(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)],
+    // the header-line tail (body statements sharing the header line,
+    // split off by the caller) — fed to the statement stream FIRST
+    pending_tail: Option<String>,
 ) -> Result<(OpId, crate::vpux::ir::BlockId), LitError> {
     // func.func @sym(%arg0: T, ...) -> T {
     let header = header.trim();
@@ -367,11 +470,23 @@ fn parse_func(
         return Ok((f, body));
     }
 
-    // body statements (joined across continuation lines)
+    // body statements (joined across continuation lines). The
+    // header-line tail (body statements sharing the header line) is
+    // fed FIRST through the same joiner.
     let mut stmt = String::new();
     let mut closed = false;
-    let mut raw_iter = lines.peekable();
-    while let Some(raw) = raw_iter.next() {
+    let mut pending_line = pending_tail;
+    loop {
+        // pull the next raw line: the pending tail first, then the
+        // stream
+        let raw_owned = match pending_line.take() {
+            Some(p) => p,
+            None => match lines.next() {
+                Some(r) => r.to_string(),
+                None => break,
+            },
+        };
+        let raw = raw_owned.as_str();
         let line = raw.trim();
         if line == "}" && (stmt.is_empty() || balanced(&stmt)) {
             // a '}' line closes the func ONLY when no statement is
@@ -401,12 +516,23 @@ fn parse_func(
             // a bare `return` continues (the operand list spans lines —
             // the ShaveCodeGen shape funcs' 16-tuple returns)
             || stmt.trim() == "return";
-        if let Some(peek) = raw_iter.peek() {
+        // the lookahead: the pending tail when present, else the
+        // stream's peek
+        let peek_owned = match pending_line.as_ref() {
+            Some(p) => Some(p.clone()),
+            None => lines.peek().map(|s| s.to_string()),
+        };
+        if let Some(peek) = peek_owned {
             let p = peek.trim();
             if !p.is_empty()
                 && !p.starts_with("//")
                 && p != "}"
-                && (p.starts_with('{') || p.starts_with(':') || p.starts_with("->"))
+                && (p.starts_with('{')
+                    || p.starts_with(':')
+                    || p.starts_with("->")
+                    // the pretty-printed const.Declare splits the
+                    // `= dense<...> : ...` onto its own line
+                    || p.starts_with('='))
             {
                 cont = true;
             }
@@ -488,6 +614,16 @@ fn stmt_has_region_body(s: &str) -> bool {
 /// delimiter pair must be closed. `module {`, `module @sym {`,
 /// `module attributes {...} {` (possibly spanning lines).
 fn module_header_complete(s: &str) -> bool {
+    // the body-open '{' completes the header — even mid-line (a
+    // header line can carry the first body statement after the brace:
+    // `func.func @f(...) -> ty {    %0 = IE.Reverse(%arg0) {`)
+    if body_brace_pos(s).is_some() {
+        return true;
+    }
+    // fully balanced, no body brace: the DECLARATION form (a func
+    // whose `attributes {...}` closed with no body following) —
+    // complete only when the return type is PRESENT (a mid-join
+    // header whose `->` rides a continuation line keeps joining)
     let mut p = 0i32;
     let mut b = 0i32;
     let mut c = 0i32;
@@ -511,27 +647,58 @@ fn module_header_complete(s: &str) -> bool {
         }
         prev = ch;
     }
-    if p != 0 || b != 0 || a != 0 {
-        return false;
-    }
-    let t = s.trim_end();
-    if c == 1 && t.ends_with('{') {
-        // the body brace — UNLESS it opens an `attributes {` dict
-        // (the dict spans lines; the body '{' comes after its close)
-        let before = t[..t.len() - 1].trim_end();
-        return !before.ends_with("attributes");
-    }
-    // fully balanced, no body brace: the DECLARATION form (a func
-    // whose `attributes {...}` closed with no body following) —
-    // complete only when the return type is PRESENT (a mid-join
-    // header whose `->` rides a continuation line keeps joining)
-    c == 0 && {
+    p == 0 && b == 0 && a == 0 && c == 0 && {
         let t2 = s.trim_end();
         match t2.rsplit_once("->") {
             Some((_, ret)) => !ret.trim().is_empty(),
             None => false,
         }
     }
+}
+
+/// The body-open '{' position in a func/module header: the first
+/// top-level '{' (outside (), [], <>) at brace depth 0 whose
+/// preceding word is not `attributes` (an `attributes {...}` dict is
+/// a header component, not the body — its braces are tracked and
+/// skipped).
+fn body_brace_pos(s: &str) -> Option<usize> {
+    let mut p = 0i32;
+    let mut b = 0i32;
+    let mut c = 0i32;
+    let mut a = 0i32;
+    let mut prev = '\0';
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => p += 1,
+            ')' => p -= 1,
+            '[' => b += 1,
+            ']' => b -= 1,
+            '<' => a += 1,
+            '>' => {
+                if prev != '-' {
+                    a -= 1;
+                }
+            }
+            '{' if p == 0 && b == 0 && a == 0 => {
+                if c == 0 {
+                    let before = s[..i].trim_end();
+                    if before.ends_with("attributes") {
+                        // the attributes dict — a header component
+                        c += 1;
+                    } else {
+                        return Some(i);
+                    }
+                } else {
+                    c += 1;
+                }
+            }
+            '{' => c += 1,
+            '}' => c -= 1,
+            _ => {}
+        }
+        prev = ch;
+    }
+    None
 }
 
 /// Delimiter balance ((), [], {}, <>) — a statement is complete when
@@ -603,25 +770,41 @@ fn parse_stmt(
         b.create(OpName::new("func", "return"), vals, vec![], body);
         return Ok(());
     }
-    // %res = ...
-    let (results, rest) = if let Some(r) = stmt.strip_prefix('%') {
+    // %res = ... | %a, %b = ... — the multi-result op form (mlir's
+    // MaxPool8 prints `%out, %out_index = IE.MaxPool8(..)`)
+    let (all_results, rest) = if let Some(r) = stmt.strip_prefix('%') {
         let (name, r) = r
             .split_once('=')
             .ok_or_else(|| LitError::Malformed(format!("stmt: {stmt}")))?;
-        let names: Vec<&str> = name.split(',').map(|s| s.trim()).collect();
-        if names.len() != 1 {
-            return Err(LitError::Unsupported(format!(
-                "multiple results: {}",
-                names.len()
+        let names: Vec<String> = name
+            .split(',')
+            .map(|s| s.trim().trim_start_matches('%').to_string())
+            .collect();
+        (names, r.trim_start())
+    } else {
+        (Vec::new(), stmt)
+    };
+    let results = all_results.first().cloned();
+    // the custom assemblies below are single-result by construction
+    // (const.Declare / IE.Slice / IE.ShapeCast / the space forms) — a
+    // multi-name result list only rides the generic op form
+    let multi_result = all_results.len() > 1;
+    if multi_result {
+        let op_tok = rest
+            .split(|c: char| c == '(' || c == ' ')
+            .next()
+            .unwrap_or("?");
+        if rest.starts_with("const.Declare")
+            || rest.starts_with("IE.Slice ")
+            || rest.starts_with("IE.ShapeCast {")
+            || rest.starts_with("VPU.ShapeCast {")
+            || !rest.contains('(')
+        {
+            return Err(LitError::Malformed(format!(
+                "multi-result custom assembly: {op_tok}"
             )));
         }
-        (
-            Some(names[0].trim_start_matches('%').to_string()),
-            r.trim_start(),
-        )
-    } else {
-        (None, stmt)
-    };
+    }
 
     if rest.starts_with("const.Declare") {
         let after = rest["const.Declare".len()..].trim_start();
@@ -747,7 +930,7 @@ fn parse_stmt(
             tys.push(parse_type_with_aliases(t.trim(), aliases, elem_aliases)?);
         }
         tys
-    } else if results.is_some() {
+    } else if !all_results.is_empty() {
         // result-only custom assemblies (`tensor.empty() : ty`,
         // `VPU.Empty(...) : ty`) — the sig types are the RESULTS
         let mut tys = Vec::new();
@@ -758,7 +941,7 @@ fn parse_stmt(
     } else {
         Vec::new()
     };
-    if results.is_some() && result_tys.is_empty() {
+    if !all_results.is_empty() && result_tys.is_empty() {
         return Err(LitError::Malformed(format!(
             "op has results but no -> types: {stmt}"
         )));
@@ -829,6 +1012,19 @@ fn parse_stmt(
                         Attribute::IntArray(seg)
                     } else {
                         v
+                    }
+                } else {
+                    v
+                }
+            } else if let Attribute::Opaque(t) = &v {
+                // a BARE integer under a scalar-int .td key reprints
+                // typed (`256 : i64`) — the parsed form carries the
+                // typed Int the passes read (the bilinear fixtures'
+                // bare `levels_or_low_fp_type = 256` form)
+                if !t.contains(':') && t.parse::<i64>().is_ok() && is_scalar_int_attr(&name, &k) {
+                    Attribute::Int {
+                        value: t.trim().parse::<i64>().unwrap(),
+                        width: 64,
                     }
                 } else {
                     v
@@ -913,9 +1109,30 @@ fn parse_stmt(
             }
         }
     }
-    if let Some(r) = results {
-        let vid = ctx.op(created).results[0];
-        ssa_map.insert(r, vid);
+    for (i, r) in all_results.iter().enumerate() {
+        // `%0:2 = Op(..)` — mlir's CONSECUTIVE-RESULT form (AsmWriter
+        // prints %id:count for N unnamed consecutive results; the
+        // operand references are %id#k, e.g. IE.Split's
+        // `%0:2 = IE.Split(..) .. IE.Concat(%0#0, %0#1)`)
+        if let Some((base, count)) = r.split_once(':') {
+            let count: usize = count
+                .trim()
+                .parse()
+                .map_err(|_| LitError::Malformed(format!("result count: {stmt}")))?;
+            for k in 0..count {
+                let vid = *ctx.op(created).results.get(i + k).ok_or_else(|| {
+                    LitError::Malformed(format!("result #{} missing: {stmt}", i + k))
+                })?;
+                ssa_map.insert(format!("{}#{}", base.trim(), k), vid);
+            }
+            continue;
+        }
+        let vid = *ctx
+            .op(created)
+            .results
+            .get(i)
+            .ok_or_else(|| LitError::Malformed(format!("result #{i} missing: {stmt}")))?;
+        ssa_map.insert(r.clone(), vid);
     }
     Ok(())
 }
@@ -1000,11 +1217,21 @@ fn parse_const_declare(
         Attribute::Opaque(base_type_text.to_string()),
     );
     if !transforms.is_empty() {
-        ctx.set_attr(
-            created,
-            "lit_transforms",
-            Attribute::Opaque(normalize_transforms(&transforms)),
-        );
+        // the input-declared element-type ALIAS NAMES inside the chain
+        // (`#const.CastElemType<!qElemType>`) expand to their full
+        // !quant.* spellings — the print's alias machinery and the
+        // generated-table registration only know full spellings (the
+        // output rebuilds its alias table; the input names do not
+        // survive)
+        let mut sorted_aliases: Vec<&(String, std::rc::Rc<crate::vpux::ir::types::QuantizedType>)> =
+            elem_aliases.iter().collect();
+        sorted_aliases.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+        let mut expanded = normalize_transforms(&transforms);
+        for (name, q) in sorted_aliases {
+            let needle = format!("!{}", name.trim_start_matches('!'));
+            expanded = expanded.replace(&needle, &quant_asm_declaration(q));
+        }
+        ctx.set_attr(created, "lit_transforms", Attribute::Opaque(expanded));
     }
     if let Some(r) = results {
         let vid = ctx.op(created).results[0];
@@ -1272,6 +1499,7 @@ fn parse_space_form_op(
 }
 
 /// `[0, 1, 2]` -> [0, 1, 2]
+#[allow(non_snake_case)]
 fn parseInt_list(bracketed: &str) -> Result<Vec<i64>, LitError> {
     let t = bracketed.trim();
     let inner = t
@@ -1366,6 +1594,15 @@ fn parse_type_with_aliases(
                     .find(|(n, _)| n.trim_start_matches('#') == name)
                     .and_then(|(_, text)| dims_order_from_map_text(text))
             })
+            .or_else(|| {
+                // the INLINE affine_map spelling (parse_layout_attr
+                // stores the map text itself)
+                if name.trim().starts_with("affine_map<") {
+                    dims_order_from_map_text(name.trim())
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| LitError::Unsupported(format!("layout order: {name}")))?,
         None => {
             // DimsOrder::fromNumDims caps at MAX_NUM_DIMS (dims_order.cpp
@@ -1443,6 +1680,13 @@ fn parse_layout_attr(t: &str) -> Result<(Option<String>, Option<Vec<i64>>), LitE
                 order = Some(name.to_string());
                 continue;
             }
+            // the INLINE `order = affine_map<...>` spelling (the same
+            // map an input-declared alias stands for — the
+            // dynamic-tensor fixtures' decoration form)
+            if rest.starts_with("affine_map<") {
+                order = Some(rest.to_string());
+                continue;
+            }
         }
         if let Some(rest) = entry.strip_prefix("bounds = #const.OpaqueI64Elements<") {
             // the value tail ': tensor<Nxsi64>' follows the array
@@ -1505,6 +1749,7 @@ fn dims_order_from_alias(name: &str) -> Option<DimsOrder> {
         .and_then(|(_, code)| DimsOrder::from_code(*code).ok())
 }
 
+#[allow(dead_code)]
 fn parse_elem(s: &str) -> Result<ElemType, LitError> {
     let (e, _q) = parse_elem_full(s, &[])?;
     Ok(e)
@@ -1650,10 +1895,14 @@ pub fn print_type_in(
             }
         }
     };
-    // rank-0 = the bare scalar class (`index`, `i32`) — no tensor
-    // wrapper, no order encoding
+    // rank-0 = the bare scalar class (`index`, `i32`) when the split
+    // itself uses the bare spelling; a rank-0 TENSOR keeps its
+    // tensor<> wrapper (the FQ scalar consts' `tensor<f32>` form)
     if dims.is_empty() {
-        return elem_part;
+        if let Some((_, s)) = scalar_spellings.iter().find(|(k, _)| *k == t.elem_type) {
+            return s.clone();
+        }
+        return format!("tensor<{elem_part}>");
     }
     let mut inner = format!("{}x{}", dims.join("x"), elem_part);
     // Core::BoundedTensorType's print: the bounds decoration carries
@@ -2383,7 +2632,27 @@ fn parse_attr_dict(s: &str) -> Result<Vec<(String, Attribute)>, LitError> {
             if all_ints {
                 Some(Attribute::IntArray(ints))
             } else {
-                Some(Attribute::Opaque(v.to_string()))
+                // the F64ArrayAttr form (Interpolate's scales_attr):
+                // mlir's printer normalizes float spellings, so the
+                // typed form round-trips through the mlir float
+                // printer (a source `32.000000e+00` reprints
+                // `3.200000e+01`)
+                let mut floats = Vec::new();
+                let mut all_floats = !items.is_empty();
+                for it in &items {
+                    match it.trim().parse::<f64>() {
+                        Ok(f) => floats.push(f),
+                        Err(_) => {
+                            all_floats = false;
+                            break;
+                        }
+                    }
+                }
+                if all_floats {
+                    Some(Attribute::FloatArray(floats))
+                } else {
+                    Some(Attribute::Opaque(v.to_string()))
+                }
             }
         } else {
             Some(Attribute::Opaque(v.to_string()))
@@ -2538,8 +2807,43 @@ fn split_kv(part: &str) -> Option<(String, String)> {
     Some((k.to_string(), t.trim().to_string()))
 }
 
+/// Sort a printed dictionary attr's top-level entries by key (mlir
+/// prints NamedAttributes sorted by name — the clamp dict's own print
+/// order). `"{min = .., max = ..}"` -> `"{max = .., min = ..}"`.
+fn sort_dict_entries(raw: &str) -> String {
+    let Some(inner) = raw
+        .trim()
+        .strip_prefix('{')
+        .and_then(|r| r.strip_suffix('}'))
+    else {
+        return raw.to_string();
+    };
+    if inner.trim().is_empty() {
+        return raw.to_string();
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, ch) in inner.bytes().enumerate() {
+        match ch {
+            b'<' | b'[' | b'(' | b'{' => depth += 1,
+            b'>' | b']' | b')' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(inner[start..].trim());
+    parts.sort();
+    format!("{{{}}}", parts.join(", "))
+}
+
 fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> Option<String> {
     Some(match a {
+        // mlir's UnitAttr — the caller prints the bare key
+        Attribute::Unit => String::new(),
         Attribute::Bool(b) => b.to_string(),
         Attribute::Str(s) => s.clone(),
         Attribute::Int { value, width } => format!("{value} : i{width}"),
@@ -2547,6 +2851,13 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
             "[{}]",
             v.iter()
                 .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Attribute::FloatArray(v) => format!(
+            "[{}]",
+            v.iter()
+                .map(|f| mlir_print_float(*f, 53))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -2573,6 +2884,12 @@ fn print_attr_value(op: &crate::vpux::ir::OpData, key: &str, a: &Attribute) -> O
             if raw == "unit" {
                 // the UnitAttr: prints as the bare key
                 return Some(String::new());
+            }
+            // the clamp DictionaryAttr prints its entries SORTED by
+            // name (mlir's NamedAttribute ordering on print); the
+            // parsed spelling may carry the input's order
+            if key == "clamp" && raw.trim_start().starts_with('{') {
+                return Some(sort_dict_entries(raw.trim()));
             }
             // mlir prints SCALAR-INTEGER attributes typed (`256 : i64`)
             // whatever the source spelling — the value round-trips
@@ -2727,6 +3044,15 @@ pub fn print_split(split: &LitSplit) -> String {
         let _ = writeln!(out, "{header}");
     }
     let module_wrapped = split.module_header.is_some();
+
+    // the config.PipelineOptions blocks re-emit verbatim (module-level
+    // items between the wrapper and the funcs — the reference's own
+    // output keeps them; the pass reads the parsed option attrs)
+    for op in ctx.get_ops_by_name(ctx.module_block(), "config", "PipelineOptions") {
+        if let Some(Attribute::Opaque(t)) = ctx.get_attr(op, "lit_verbatim") {
+            let _ = writeln!(out, "{t}");
+        }
+    }
 
     for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
         let sym = match ctx.get_attr(f, "sym_name") {
@@ -2985,15 +3311,32 @@ pub fn print_split(split: &LitSplit) -> String {
                 // IE.PermuteCast's order attrs print as DimsOrderAttr
                 // aliases (`#NCHW`) — a created op's canonical-name
                 // value gains the '#'; the parsed verbatim forms
-                // already carry it
+                // already carry it; a created op's NON-canonical
+                // mem_perm carries the perm-array spelling and gains
+                // the printer-assigned #map alias (the Transpose
+                // order arm's twin)
                 if ctx.op(op).name == OpName::new("IE", "PermuteCast")
                     && (k == "dst_order" || k == "mem_perm")
                 {
                     if let Attribute::Opaque(s) = v {
-                        let txt = if s.trim().starts_with('#') {
-                            s.trim().to_string()
+                        let t = s.trim();
+                        let txt = if t.starts_with('#') {
+                            t.to_string()
+                        } else if t.starts_with('[') {
+                            // the created-op perm-array spelling ->
+                            // the #map alias
+                            let nums: Vec<i64> = t
+                                .trim_matches(|c| c == '[' || c == ']')
+                                .split(',')
+                                .filter_map(|p| p.trim().parse::<i64>().ok())
+                                .collect();
+                            alias_name_for(
+                                &perm_to_affine_map(&nums),
+                                &split.aliases,
+                                &mut used_aliases,
+                            )
                         } else {
-                            format!("#{s}")
+                            format!("#{t}")
                         };
                         attr_parts.push(format!("{k} = {txt}"));
                         continue;
@@ -3044,6 +3387,17 @@ pub fn print_split(split: &LitSplit) -> String {
                     if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
                         attr_parts.push(format!("axis_value = {txt}"));
                         continue;
+                    }
+                }
+                // IE.Tile prints its repeats attr as `repeats_values`
+                // (the .td pretty name — data_movement.td:IE_TileOp);
+                // the parsed verbatim spelling rides along
+                if k == "repeats_value" && ctx.op(op).name == OpName::new("IE", "Tile") {
+                    if ctx.get_attr(op, "repeats_values").is_none() {
+                        if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+                            attr_parts.push(format!("repeats_values = {txt}"));
+                            continue;
+                        }
                     }
                 }
                 // IE.Reshape prints its shape attr as `shape_value` (the
@@ -3182,11 +3536,33 @@ pub fn print_split(split: &LitSplit) -> String {
     }
     // alias declarations at top (the reference pretty printers emit the
     // DimsOrderAttr aliases before the first use)
-    let mut out = if !used_aliases.is_empty() {
-        let mut header = String::new();
-        for (name, text) in &used_aliases {
-            let _ = writeln!(header, "{name} = {text}");
-        }
+    // the GENERATED element-type alias declarations (mlir's AsmState
+    // prints the type alias table at the top of the output — the IE
+    // Asm hooks name every quant type, IE/IR/dialect.cpp:72-84): one
+    // `!qElemTypeN = !quant.uniform<...>` line per generated alias, in
+    // first-visit order. The declaration spelling is the quant
+    // dialect's own ASSEMBLY form (QuantTypes.cpp print: params
+    // comma-separated without spaces, scales in the AsmPrinter %.6e
+    // float form, the zero point appended per-entry only when
+    // non-zero) — NOT the substrate's to_mlir_string (whose Rust
+    // float spelling never round-trips the reference's own CHECK
+    // text).
+    let mut header = String::new();
+    // the declarations print SORTED by alias name — the reference's own
+    // lit outputs pin it (@ConvertReverseToGroupConvolutionWithAxesOfNonHW
+    // declares #NHWC, #NWCH, #map: the transpose_out's NHWC before the
+    // body-first NWCH, the generated #map last — ASCII order, mlir's
+    // alias-table iteration). The GENERATED numbering stays first-use
+    // (alias_name_for); only the declaration ORDER sorts.
+    let mut sorted_aliases = used_aliases.clone();
+    sorted_aliases.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, text) in &sorted_aliases {
+        let _ = writeln!(header, "{name} = {text}");
+    }
+    for (name, q) in &elem_aliases {
+        let _ = writeln!(header, "{name} = {}", quant_asm_declaration(q));
+    }
+    let mut out = if !header.is_empty() {
         format!("{header}\n{out}")
     } else {
         out
@@ -3316,6 +3692,76 @@ fn generate_elem_aliases(
     table
 }
 
+/// The quant type's ASSEMBLY spelling for the generated alias
+/// DECLARATION lines (mlir/lib/Dialect/Quant/IR/QuantTypes.cpp's
+/// print: per-axis params comma-separated WITHOUT spaces, each scale
+/// in the AsmPrinter %.6e float form with the zero point appended
+/// per-entry only when non-zero; the per-tensor `scale[:zp]` form
+/// after `, `; explicit storage bounds `<min:max>` when they differ
+/// from the storage class's nominal range). The reference's own lit
+/// CHECKs pin this spelling (`!quant.uniform<i8:f16:1,
+/// {9.060000e-03,8.190000e-03}>`).
+pub(crate) fn quant_asm_declaration(q: &crate::vpux::ir::types::QuantizedType) -> String {
+    use crate::vpux::ir::types::QuantizedType;
+    // the standalone quantile form keeps the substrate's own spelling
+    // (no lit case declares one)
+    if matches!(q, QuantizedType::Quantile { .. }) {
+        return q.to_mlir_string();
+    }
+    let mut storage = q.storage().to_string_form();
+    if q.has_storage_bounds() {
+        storage = format!("{}<{}:{}>", storage, q.storage_min(), q.storage_max());
+    }
+    match q {
+        QuantizedType::Uniform {
+            expressed,
+            scale,
+            zero_point,
+            ..
+        } => {
+            if *zero_point == 0 {
+                format!(
+                    "!quant.uniform<{storage}:{}, {}>",
+                    expressed.name(),
+                    mlir_print_float(*scale, 53)
+                )
+            } else {
+                format!(
+                    "!quant.uniform<{storage}:{}, {}:{zero_point}>",
+                    expressed.name(),
+                    mlir_print_float(*scale, 53)
+                )
+            }
+        }
+        QuantizedType::UniformPerAxis {
+            expressed,
+            scales,
+            zero_points,
+            quantized_dim,
+            ..
+        } => {
+            let params: Vec<String> = scales
+                .iter()
+                .zip(zero_points.iter())
+                .map(|(s, z)| {
+                    if *z == 0 {
+                        mlir_print_float(*s, 53)
+                    } else {
+                        format!("{}:{z}", mlir_print_float(*s, 53))
+                    }
+                })
+                .collect();
+            format!(
+                "!quant.uniform<{storage}:{expr}:{quantized_dim}, {{{}}}>",
+                params.join(","),
+                expr = expressed.name(),
+            )
+        }
+        // returned early above
+        QuantizedType::Quantile { .. } => unreachable!(),
+    }
+}
+
 fn name_of(v: ValueId, names: &HashMap<ValueId, String>) -> String {
     names
         .get(&v)
@@ -3403,6 +3849,9 @@ pub(crate) fn normalize_transforms(list: &str) -> String {
     format!("[{}]", parts.join(", "))
 }
 
+/// The affine_map spelling of a permutation — the Transpose order and
+/// the created PermuteCast's perm-array mem_perm print arms share it
+/// (both resolve to a printer-assigned #map alias).
 fn perm_to_affine_map(perm: &[i64]) -> String {
     let ds: Vec<String> = perm.iter().map(|&d| format!("d{d}")).collect();
     let vars: Vec<String> = (0..perm.len()).map(|i| format!("d{i}")).collect();
@@ -3440,7 +3889,7 @@ pub fn apply_elem_aliases(
         out.push_str(&rest[..pos]);
         // find the matching '>' of the quant type
         let mut depth = 0i32;
-        let bytes = rest.as_bytes();
+        let _bytes = rest.as_bytes();
         let mut end = rest.len();
         for (i, c) in rest[pos..].char_indices() {
             match c {
@@ -3948,6 +4397,49 @@ module @Convolution attributes {config.compilationMode = #config.compilation_mod
         let out = print_split(&split);
         assert!(
             out.contains("module @Convolution attributes {config.compilationMode"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn config_pipeline_options_block() {
+        // the SEPtrs lit form: the config.PipelineOptions item inside a
+        // module wrapper parses as a module-level op (the option an
+        // attr the passes read) and re-emits verbatim
+        let t = r#"
+module @ConvertNearestSEPtrsEnabled {
+
+config.PipelineOptions @Options {
+    config.Option @config.EnableSEPtrsOperations : true
+}
+
+func.func @main(%arg0: tensor<1x4x160x160xf32>) -> tensor<1x4x640x640xf32> {
+    return %arg0 : tensor<1x4x160x160xf32>
+}
+}
+"#;
+        let split = parse_split(t).unwrap();
+        assert_eq!(
+            split.module_header.as_deref(),
+            Some("module @ConvertNearestSEPtrsEnabled {")
+        );
+        let config_ops =
+            split
+                .ctx
+                .get_ops_by_name(split.ctx.module_block(), "config", "PipelineOptions");
+        assert_eq!(config_ops.len(), 1);
+        assert_eq!(
+            split.ctx.get_attr(config_ops[0], "EnableSEPtrsOperations"),
+            Some(&Attribute::Bool(true))
+        );
+        let out = print_split(&split);
+        assert!(out.contains("config.PipelineOptions @Options {"), "{out}");
+        assert!(
+            out.contains("config.Option @config.EnableSEPtrsOperations : true"),
+            "{out}"
+        );
+        assert!(
+            out.contains("func.func @main(%arg0: tensor<1x4x160x160xf32>)"),
             "{out}"
         );
     }

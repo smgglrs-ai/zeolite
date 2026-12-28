@@ -6,7 +6,7 @@
 //! `src/vpux_compiler/src/dialect/VPUIP/IR/ops_interfaces.cpp` for the
 //! interface predicates.
 
-use crate::vpux::ir::{IrContext, OpId};
+use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 
 /// The `VPUIP_TaskOp` class members (ops.td:44-62 — the class attaches
 /// `VPUIP_AsyncLayerOpInterface` + `VPUIP_LayerOpInterface` +
@@ -87,6 +87,149 @@ pub const DECLARATION_OPS: &[(&str, &str)] = &[
 pub fn is_pure_view_op(ctx: &IrContext, op: OpId) -> bool {
     let n = &ctx.op(op).name;
     n.dialect == "VPUIP" && PURE_VIEW_OPS.contains(&n.op.as_str())
+}
+
+/// The `mlir::ViewLikeOpInterface` membership over the VPUIP dialect
+/// (the ops.td defs carrying the interface), split by `getViewSource()`
+/// semantics:
+///
+/// - `VIEW_SOURCE_OPERAND0_OPS` return `getSource()` (operand 0):
+///   SubView (subview.cpp:66), View (view.cpp:16), PermuteCast
+///   (permute_cast.cpp:39), QuantizeCast (quantize_cast.cpp:15),
+///   GenericReshape (generic_reshape.cpp:67), ShapeCast
+///   (shape_cast.cpp:65), DistributedCast (distributed_cast.cpp:18),
+///   NonDistributedCast (non_distributed_cast.cpp:16), ExtractFlatSlice
+///   (extract_flat_view.cpp:22), Stub (stub.cpp:10 — `getInputs()[0]`,
+///   the file's own documented limitation).
+/// - `VIEW_SOURCE_LAYER_OPS` carry the `VPUIP_LayerOpInterface` trait's
+///   `getViewSource(resultInd = 0)` = `getLayerViewSource` — the
+///   OUTPUT-SIDE operand `operands[inNum − outNum + resultInd]`
+///   (ops_interfaces.td:85-90, ops_interfaces.cpp:266-274): Copy,
+///   Timestamp, Expand, Upsampling (the DeclareOpInterfaceMembers of
+///   ops.td:1862-1871, :1899-1912, :2273-2284, :2601-2614), the whole
+///   `VPUIP_TaskOp` DMA family (the base class attaches the LayerOp
+///   interface, ops.td:40-60 — NNDMA :68, PermuteDMA :167, GatherDMA
+///   :232, ConvertDMA :329, DecompressDMA :392, CompressDMA :480,
+///   SyncDMA :553, ReadOnlyDMA :602, SpaceToDepthDMA :1319,
+///   PerAxisTileDMA :1382, DepthToSpaceDMA :1445, ExpandDMA :2316,
+///   UpsamplingDMA :2380, BarProgDMA :2651, FetchDMA :2702, EnqueueDMA
+///   :2753, SkipDMA :2804), and ConcatView (its own inline form returns
+///   `getOutputBuff()`, ops.td:1684-1687 — the same LAST-operand
+///   semantics for its [inputs..., output_buff] layout).
+///
+/// NCEClusterTask, SW.Kernel and GroupSparseBuffer implement vpux's OWN
+/// MultiViewOpInterface / GroupedViewOpInterface (ops.td:757-771,
+/// :1135, :2012) — NOT `mlir::ViewLikeOpInterface`; the walks that
+/// dispatch on the mlir interface stop on them.
+pub const VIEW_SOURCE_OPERAND0_OPS: &[&str] = &[
+    "SubView",
+    "View",
+    "PermuteCast",
+    "QuantizeCast",
+    "GenericReshape",
+    "ShapeCast",
+    "DistributedCast",
+    "NonDistributedCast",
+    "ExtractFlatSlice",
+    "Stub",
+];
+
+pub const VIEW_SOURCE_LAYER_OPS: &[&str] = &[
+    "Copy",
+    "Timestamp",
+    "Expand",
+    "Upsampling",
+    "ConcatView",
+    "NNDMA",
+    "PermuteDMA",
+    "GatherDMA",
+    "ConvertDMA",
+    "DecompressDMA",
+    "CompressDMA",
+    "SyncDMA",
+    "ReadOnlyDMA",
+    "SpaceToDepthDMA",
+    "PerAxisTileDMA",
+    "DepthToSpaceDMA",
+    "ExpandDMA",
+    "UpsamplingDMA",
+    "BarProgDMA",
+    "FetchDMA",
+    "EnqueueDMA",
+    "SkipDMA",
+];
+
+/// `ViewLikeOpInterface::getViewSource()` over the membership above:
+/// None on a non-member (the `getDefiningOp<ViewLikeOpInterface>` null
+/// case every walk breaks on).
+pub fn view_like_view_source(ctx: &IrContext, op: OpId) -> Option<ValueId> {
+    let n = &ctx.op(op).name;
+    if n.dialect != "VPUIP" {
+        return None;
+    }
+    if VIEW_SOURCE_OPERAND0_OPS.contains(&n.op.as_str()) {
+        return ctx.op(op).operands.first().copied();
+    }
+    if VIEW_SOURCE_LAYER_OPS.contains(&n.op.as_str()) {
+        // getLayerViewSource (ops_interfaces.cpp:266-274): the i-th
+        // output-side operand — every member here is single-result,
+        // so the source is operand(operands.len() − results.len());
+        // the layer layouts end with the output buffers (the
+        // getLastMemRefPosition count is the full operand list on
+        // this substrate — every operand is a buffer)
+        let operands = &ctx.op(op).operands;
+        let out_num = ctx.op(op).results.len();
+        let in_num = operands.len();
+        if in_num < out_num {
+            return None;
+        }
+        return operands.get(in_num - out_num).copied();
+    }
+    None
+}
+
+/// `returnNonViewLikeType` (dialect/VPUIP/utils/utils.cpp:2344-2352) —
+/// walk the ViewLikeOpInterface defining chain: while the value's
+/// producer is view-like, take `getViewSource()`'s type.
+pub fn return_non_view_like_type(ctx: &IrContext, v: ValueId) -> crate::vpux::ir::types::NdType {
+    let mut ty = ctx.value(v).ty.clone();
+    let mut cur = v;
+    loop {
+        let Some(def) = ctx.defining_op(cur) else {
+            break;
+        };
+        let Some(src) = view_like_view_source(ctx, def) else {
+            break;
+        };
+        ty = ctx.value(src).ty.clone();
+        cur = src;
+    }
+    ty
+}
+
+/// `VPUIP::getRequiredCMXSize(Operation*)` (utils/utils.cpp:2359-2385)
+/// — the CMX operands' `returnNonViewLikeType` total-alloc sizes,
+/// summed; the NCEClusterTask arm deduplicates the counted operands
+/// (the input/parentInput double-count, utils.cpp:2352-2357), the
+/// default arm does not.
+pub fn get_required_cmx_size(ctx: &IrContext, op: OpId) -> i64 {
+    use crate::vpux::ir::types::MemoryKind;
+    let is_nce_task = ctx.op(op).name == OpName::new("VPUIP", "NCEClusterTask");
+    let mut counted: Vec<ValueId> = Vec::new();
+    let mut total: i64 = 0;
+    for &operand in &ctx.op(op).operands.clone() {
+        if ctx.value(operand).ty.mem_kind != MemoryKind::CMX_NN {
+            continue;
+        }
+        if is_nce_task {
+            if counted.contains(&operand) {
+                continue;
+            }
+            counted.push(operand);
+        }
+        total += return_non_view_like_type(ctx, operand).total_alloc_size_span() as i64;
+    }
+    total
 }
 
 /// declaration_utils.cpp:17 `op.hasTrait<DeclarationOp>() ||

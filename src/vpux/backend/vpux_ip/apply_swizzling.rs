@@ -34,7 +34,7 @@
 //! reference's re-create (the const has no other consumers at this
 //! position — the loading DMA alone reads it).
 
-use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 

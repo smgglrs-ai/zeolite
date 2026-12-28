@@ -104,6 +104,7 @@ fn fmt_kb(bytes: usize) -> String {
 /// VpuInferenceExecute command ready to be appended to fresh VpuJobs.
 struct ExecGraph {
     ctx: Arc<VpuDeviceContext>,
+    #[allow(dead_code)]
     graph: crate::elf_parser::Graph,
     cmd: Arc<VpuInferenceExecute>,
     preempt: Option<Arc<crate::vpu::buffer_object::VpuBufferObject>>,

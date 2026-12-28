@@ -23,7 +23,7 @@ use crate::vpux::dialect::layout_info::{
 use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::conversion::{
-    ConversionDriver, ConversionPattern, ConversionTarget, Legality, TypeConverter,
+    ConversionDriver, ConversionPattern, ConversionTarget, TypeConverter,
 };
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -120,7 +120,8 @@ impl ConversionPattern for LayerRewriter {
         };
         // adjust_layouts.cpp:49-50
         let mut order_info = LayerLayoutInfo::of(rw.ctx, op);
-        infer_layout_info(rw.ctx, op, &model, &mut order_info)?;
+        infer_layout_info(rw.ctx, op, &model, &mut order_info)
+            .map_err(|e| format!("{e} — at {:?} ({})", rw.ctx.op(op).loc, rw.ctx.op(op).name))?;
 
         // :54-65 — the inputs
         let operand_count = rw.ctx.op(op).operands.len();

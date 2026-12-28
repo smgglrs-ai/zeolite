@@ -48,7 +48,7 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).ok()?;
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).ok()?;
     let model = read_model(&xml, &bin).expect("read_model");
-    let m = import_network(&model, &ImportNetworkConfig::default())
+    let m = import_network(&model, None, &ImportNetworkConfig::default())
         .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
     Some(m.to_substrate())
 }
@@ -273,7 +273,7 @@ fn translated_stages() -> Vec<Stage> {
 
 #[test]
 fn zdec2_translated_stage_deltas() {
-    let Some(mut ctx) = import_to_substrate("zdec2") else {
+    let Some(ctx) = import_to_substrate("zdec2") else {
         eprintln!("zdec2: corpus absent, skipping");
         return;
     };
@@ -1241,7 +1241,129 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // AR-backtrace guard then declines the model-root Add — the
     // reference's own path), the :487 + :496 canonicalizers, and the
     // :492 + :500 second/third swap-operations sites = 129
-    assert_eq!(translated, 129, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // PASS-COVERAGE ROUND 1 (THE PAD FAMILY): + the three AdjustForVU
+    // pad members — IE.convert-paddings-to-floor-mode (:383 — the
+    // unconditional pool/conv pad retyping), IE.convert-negative-pad-
+    // to-slice (:395) and IE.convert-non-constant-pad-to-slice-and-
+    // concat (:396) — the grouped markers SPLIT into per-member
+    // entries at their supply names = 132
+    // PASS-COVERAGE ROUND 1 (2): + IE.convert-pad-to-concat (:402 —
+    // the CONSTANT-mode pad unwrap into per-axis consts + concats,
+    // the last AdjustForVU pad member; the round's tail-gap split
+    // also names IE.convert-depthToSpace/:403, IE.convert-spaceToDepth
+    // /:404 and IE.optimize-op-slice/:406) = 133
+    // PASS-COVERAGE ROUND 2 (RESIZE 1): + IE.convert-nearest-to-
+    // broadcast-or-strided-concat (:384 — the NEAREST resize unwrap:
+    // the broadcast form becomes IE.Broadcast over an out_shape
+    // const, the N-times ASYMMETRIC form the strided-concat pair +
+    // the CEIL/ROUND_PREFER boundary-slice padding) = 134
+    // PASS-COVERAGE ROUND 2 (RESIZE 2): + IE.convert-bilinear-to-
+    // strided-concat-and-conv (:385 — the bilinear resize unwrap: the
+    // strided-concat nearest core + the depthwise average conv, the
+    // 2x2 ASYMMETRIC V2 fast path and the small-channel Reorder/
+    // MemPermute split) = 135
+    // PASS-COVERAGE ROUND 2 (RESIZE 3): + IE.convert-upsampling-to-
+    // strided-concat (:394 — the upsampling unwrap: the per-axis
+    // [input, zeros] strided concats + the oversample slice + the
+    // residual CONSTANT pad; the DMA-able form re-stamps its pads) = 136
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 1): + IE.legalize-dilated-
+    // conv at BOTH pinned sites (:382 the first run — legalize the
+    // pre-existing dilated Conv/GroupConv; :391 the second — legalize
+    // what the transposed-conv conversions introduce, E#222712) = 138
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 2): + IE.convert-
+    // transposed-conv-to-conv (:388 — the IE.Upsampling unwrap + the
+    // stride-1 Convolution carrying the orig dilations + the
+    // output_shape slice crop + the output FQ re-stamp) = 139
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 3): + IE.convert-group-
+    // transposed-conv-to-groupconv (:389 — the 5D filter's 4D
+    // reshape + the DIRECT depthwise path + the stride-1 GroupConv
+    // carrying the groups) = 140
+    // PASS-COVERAGE ROUND 3 (TRANSPOSED-CONV 4): + IE.convert-group-
+    // transposed-conv-to-transposed-conv (:392 — the SE-path
+    // splitter: per-group TransposedConvs + the C-axis Concat, or the
+    // block-diagonal depthwise form; no-op without the SEPtrs
+    // option) = 141
+    // PASS-COVERAGE ROUND 3 (GROUPCONV): + IE.convert-groupconv-to-conv
+    // at BOTH pinned sites (:393 the AdjustForVU member — the Multiply/
+    // SingleConv/MultiConv benefit ladder over the canConvertGroupConv
+    // gate; :498 the buildConvertToEfficientOps member — the same Pass
+    // type twice, the CanonicalizerPass precedent) = 143
+    // PASS-COVERAGE ROUND 3 (THE ADJUSTFORVU TAIL): + IE.convert-
+    // depthToSpace (:403 — the DMA-able decline is the pass's entire
+    // behavior at the pin; the R->T->R decomposition carried
+    // translated), + IE.convert-spaceToDepth (:404 — the block_size-
+    // vs-max-planes DMA gate declines on every lit form), + IE.optimize-
+    // op-slice (:406 — the ConcatSlice/TileSlice/RMS sweep then the
+    // SliceConcat fusion) = 146
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 1): + IE.convert-split-concat-
+    // to-affinereshape (:488 — the Split-then-Concat round trip that
+    // only re-associates dims; the createReassociationMap engine with
+    // the MinDimension reference-index binding) = 147
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 2): + IE.reassociate-multiply
+    // (:480 — the two-Multiply associativity rewrite: the small x small
+    // product computed at the small shape; the FP16 fused-scale guard)
+    // = 148
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 3): + IE.swap-d2s-and-scale-
+    // shift (:505 — the single-use D2S whose sole consumer is a
+    // splat-const ScaleShift swaps with it; the broadcast composed
+    // onto the const's ContentAttr chain) = 149
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 4): + IE.swap-pad-layer
+    // (:492 — the Pad/Transpose swap with the pad windows re-indexed
+    // into the transposed frame; the td name SwapPadLayer) = 150
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 5): + IE.convert-grn-to-
+    // normalizel2 (:494 — the GRN -> NormalizeL2 rewrite; the f16/f16
+    // small-epsilon arm raising the eps to
+    // smallest_mixed_precision_eps) = 151
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 6): + IE.convert-subtract-to-
+    // add (:482 — the four-scenario Subtract -> Add/DW-conv rewrite:
+    // the -1.0 rescale stamp, the negated-bounds re-FQ, the
+    // splat-to-bias broadcast, the Multiply-with-const arm; the
+    // canonicalizer pair carries the OperationFolder const hoist and
+    // mlir's Commutative-trait operand sort) = 152
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 1): + IE.swap-transpose-concat
+    // (:483 — the Concat-of-Transposes swap; the marker previously sat
+    // one slot early, the flip lands it at its pinned position AFTER
+    // convert-subtract-to-add) = 153
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 2): + IE.convert-d2s-to-
+    // transposed-conv (:501-503 — the option-gated member;
+    // enableD2SToTransposedConvConversion defaults TRUE under the
+    // NPU40XX DefaultHW golden config, the pass RUNS) = 154
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 3): + IE.convert-reverse-to-
+    // dw-conv (:505 — the INDEX-mode Reverse -> H*W depthwise
+    // GroupConvolution rewrite; the builder's TAIL member — with it,
+    // buildConvertToEfficientOpsPipeline is FULLY CLOSED) = 155
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 4): + IE.convert-gather-
+    // elements (:480 — the GatherElements -> Gather pair: the chunked
+    // flat-Gather DMA-safe form + the Tile pattern) = 156
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 5): + IE.convert-to-spatial-op
+    // (:481 — the Interpolate/Roll spatial transposes: the non-spatial
+    // interpolation into the H/W frame, the SEPtrs-gated roll
+    // transpose, the slice-concat decompose) = 157
+    // PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 6): + IE.convert-divide-to-
+    // multiply (:474 — the builder's FIRST member: the const inverse,
+    // the FQ-backed re-FQ, the DQ-backed rescaled-quant chain, the
+    // non-const Divide(1, x) form). THE BUILDER IS FULLY CLOSED: with
+    // this flip zero gap() markers remain in
+    // buildConvertToEfficientOpsPipeline's flattened section = 158
+    // DS51 ROUND 5: + IE.swap-operations-with-gather-and-slice
+    // (OperationConversion — MoveConvertBeforeGather sinks the mask
+    // chain's f16->i8 bridge below the Gather; the DeepSeek carrier)
+    // + IE.swap-convert-with-reshape-kind-ops (the LowPrecision head —
+    // PropagateConvertToFuseConverter fuses the si64->f16 + f16->i8
+    // pair into the single si64->i8 head; the DeepSeek carrier) = 160
+    // LFM ROUND 6 (8537a81): + IE.upstream-slice (member 205 —
+    // SliceUpstreamWithAffineReshape over the UseUserPrecision restore
+    // chain; the mask-window marshalling root) = 161
+    // LFM ROUND 8 (3c41a86): + IE.insert-reorder-between-layer-and-
+    // concat (member 209 — the state-ring NHWC marshalling sandwich,
+    // buildAdjustLayoutPipeline's enableForceZMajorConcat site) = 162
+    // LFM ROUND 37: + IE.adapt-odu-permute (the arch40xx
+    // buildFinalTransformationPipeline's FIRST member, :122 — the
+    // LayerWithPermuteInterface outputs' ODU-benefit order stamp + the
+    // restoring PermuteCast; the conv-state MaxPool NWCH class) = 163.
+    // NB: the r6/r8 rounds ran only the lib suite + the blob walls, so
+    // that pin went stale until the r36 full-default-suite run.
+    assert_eq!(translated, 163, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[

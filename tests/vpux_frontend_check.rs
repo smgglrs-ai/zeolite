@@ -42,7 +42,7 @@ fn corpus(name: &str) -> Option<(Vec<u8>, Vec<u8>)> {
 
 fn import_or_panic<'a>(xml: &'a [u8], bin: &'a [u8]) -> IeModule<'a> {
     let model = read_model(xml, bin).expect("read_model");
-    match import_network(&model, &ImportNetworkConfig::default()) {
+    match import_network(&model, None, &ImportNetworkConfig::default()) {
         Ok(m) => m,
         Err(e) => panic!("import_network failed: {e}"),
     }
@@ -405,7 +405,7 @@ fn deepseek_entry_parses_import_is_recorded_gap() {
     // verbatim additionally needs the full dynamic-shape opset + OV
     // ngraph partial-shape re-inference — the recorded wave-2 follow-up
     // (docs/vpux-frontend.md, honest gaps).
-    match import_network(&model, &ImportNetworkConfig::default()) {
+    match import_network(&model, None, &ImportNetworkConfig::default()) {
         Ok(_) => panic!("deepseek should not import with the corpus opset"),
         Err(e) => {
             let is_window = e.starts_with("constant window");

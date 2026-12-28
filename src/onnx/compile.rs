@@ -97,7 +97,7 @@
 //! (DDR, JIT) cross the CMX boundary — intermediates never touch DDR.
 
 use crate::onnx::infer;
-use crate::onnx::ir::{ConvSpec, ElemType, ModelIr, TensorData};
+use crate::onnx::ir::{ConvSpec, ElemType, ModelIr};
 use crate::onnx::weights::{build_nce_weight_table, NceWeightTable};
 use crate::workload_dpu_gen::{
     align_up, build_dpu_blob_gen_data, DpuChainWeights, DpuConvSpec, DpuGenConfig, DpuKgPlacement,
@@ -511,7 +511,7 @@ pub fn lower_opt(ir: &ModelIr, npu_head: bool) -> Result<CompiledModel, CompileE
         )
         .map_err(|e| CompileError(format!("conv '{name}': {}", e.0)))?;
         for (axis, side) in [("h", 0usize), ("w", 1usize)] {
-            for (end, v) in [("begin", pads[side][0]), ("end", pads[side][1])] {
+            for (_end, v) in [("begin", pads[side][0]), ("end", pads[side][1])] {
                 if v > MAX_PAD {
                     return err(format!(
                         "conv '{name}': {} pad {} exceeds the {}-bit IDU pad_count field \
@@ -891,6 +891,7 @@ pub fn lower_opt(ir: &ModelIr, npu_head: bool) -> Result<CompiledModel, CompileE
     })
 }
 
+#[allow(dead_code)]
 fn lower_specs(convs: &[CompiledConv]) -> Vec<DpuConvSpec> {
     let mut out = Vec::new();
     for c in convs {
@@ -1158,6 +1159,7 @@ pub fn golden_placement_task_pair(model: &CompiledModel) -> (Vec<u8>, Vec<u8>) {
 mod tests {
     use super::*;
     use crate::onnx::ir::Tensor;
+    use crate::onnx::ir::TensorData;
 
     const GOLDEN_CONV: &[u8] = include_bytes!("testdata/golden_conv.onnx");
     const SINGLE_CONV: &[u8] = include_bytes!("testdata/single_conv.onnx");
@@ -2659,7 +2661,7 @@ mod tests {
     #[test]
     fn npu_head_reference_matches_gemv() {
         let model = lower_npu(MNIST_FULL_28).unwrap();
-        let host = model.head.as_ref().unwrap();
+        let _host = model.head.as_ref().unwrap();
         let mut trunk = vec![0u16; 4 * 4 * 16];
         for y in 0..4usize {
             for x in 0..4usize {

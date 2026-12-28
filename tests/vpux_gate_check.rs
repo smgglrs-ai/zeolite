@@ -37,7 +37,7 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
     let model = read_model(&xml, &bin).expect("read_model");
-    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     // THE FULL PINNED IE CHAIN (the wave-6 oracle's stage list — the
@@ -162,7 +162,7 @@ Box::new(SwishFusionPass),
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -256,8 +256,8 @@ fn the_rope_compile_perf() {
     // warm-up (the page cache + the allocator)
     for _ in 0..2 {
         let model = read_model(&xml, &bin).unwrap();
-        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
-        let mut ctx = module.to_substrate();
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
+        let ctx = module.to_substrate();
         let (ctx2, module2) = (ctx, module);
         let _ = (&ctx2, &module2);
     }
@@ -265,7 +265,7 @@ fn the_rope_compile_perf() {
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
         let model = read_model(&xml, &bin).unwrap();
-        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
         let mut ctx = module.to_substrate();
         let pc = PassContext::default();
         let mut stages: Vec<Box<dyn Pass>> = vec![
@@ -311,7 +311,7 @@ fn the_rope_compile_perf() {
         for mut s in stages.drain(..) {
             s.run(&mut ctx, &pc).unwrap();
         }
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let _ = e.run(&mut ctx, &pc);
         }
         OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -384,8 +384,8 @@ fn the_m4_compile_perf() {
     // warm-up (the page cache + the allocator)
     for _ in 0..2 {
         let model = read_model(&xml, &bin).unwrap();
-        let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
-        let mut ctx = module.to_substrate();
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
+        let ctx = module.to_substrate();
         let _ = (&ctx, &module);
     }
     let mut runs = Vec::new();
@@ -468,7 +468,7 @@ fn the_gqa_full_blob_diff() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in gqa_stages::stages() {
@@ -478,7 +478,7 @@ fn the_gqa_full_blob_diff() {
     // GQA15: the lower-IE2VU pipeline's Canonicalizer member
     // (NPU37XX/conversion/pipelines.cpp:31-35 — the refdump 25839 slot)
     CanonicalizerPass.run(&mut ctx, &pc).unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -581,7 +581,7 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
     let xml = std::fs::read(dir.join("mnist-12.xml")).unwrap();
     let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn Pass>> = vec![
@@ -648,7 +648,7 @@ fn the_mnist_chain_reaches_static_allocation_with_the_named_input_chain_divergen
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

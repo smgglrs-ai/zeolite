@@ -41,7 +41,7 @@
 
 use crate::vpux::dialect::ie::PostOpAttr;
 use crate::vpux::ir::rewriter::{PatternRewriter, RewritePattern};
-use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::{Attribute, IrContext, OpId, OpName};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
 

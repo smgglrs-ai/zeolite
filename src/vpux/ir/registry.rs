@@ -208,7 +208,9 @@ pub const VPUX_DIALECTS: &[(&str, &str, &str)] = &[
 /// deepseek-r1-1.5b): the layer `type=` strings in the corpus OV IR xmls
 /// map through the frontend import (frontend/IE.cpp + the IE op builders)
 /// onto these .td defs.
+#[allow(dead_code)]
 const IE_CORPUS_TD: &str = "tblgen/vpux/compiler/dialect/IE/ops";
+#[allow(dead_code)]
 const IE_CORPUS_CPP: &str = "src/vpux_compiler/src/dialect/IE";
 
 fn ie_corpus_defs() -> Vec<OpDefinition> {

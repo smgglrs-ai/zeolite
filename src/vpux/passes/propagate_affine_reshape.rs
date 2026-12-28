@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::canonicalizer::{
     create_reassociation_map, infer_affine_reshape_output_layout,
@@ -955,7 +955,7 @@ impl RewritePattern for MoveThroughSoftmax {
         };
         let ar = ar.unwrap();
         let ar_input = rw.ctx.op(ar).operands[0];
-        let dim_mapping = ie::ar_dim_mapping(rw.ctx, ar)?;
+        let _dim_mapping = ie::ar_dim_mapping(rw.ctx, ar)?;
         // SoftMaxOp::create(..., affineReshapeOp.getInput().getType(), ...)
         // — the new SoftMax output type IS the AR input's type
         let out_ty = rw.ctx.value(ar_input).ty.clone();
@@ -1411,15 +1411,28 @@ impl RewritePattern for MoveThroughAdd {
         if rw.ctx.op(op).name.to_string() != "IE.Add" {
             return Ok(false);
         }
+        // LFM r31 instrument: the decline-point trace (ZEOLITE_DEBUG_MTA,
+        // stderr-only, blob-neutral) — the MoveThroughAdd arm the layer-2
+        // SDPA transposition rides on (the output-AR fold whose absence
+        // kept the mask Add in the [1,32,1,1152] domain).
+        let dbg = std::env::var("ZEOLITE_DEBUG_MTA").is_ok();
+        let mta_loc = rw.ctx.op(op).loc.clone();
+        let d = |msg: &str| {
+            if dbg {
+                eprintln!("MTA[{mta_loc:?}] {msg}");
+            }
+        };
         if rw.ctx.op(op).operands.len() != 2 {
             return Ok(false);
         }
         let (in1, in2) = (rw.ctx.op(op).operands[0], rw.ctx.op(op).operands[1]);
         if rw.ctx.value(in1).ty != rw.ctx.value(in2).ty {
+            d("decline: input types differ");
             return Ok(false);
         }
         // :1287 — per-axis quant IO bars the swap
         if is_per_axis_quant(rw.ctx, rw.ctx.op(op).results[0]) || is_per_axis_quant(rw.ctx, in1) {
+            d("decline: per-axis quant");
             return Ok(false);
         }
         // per-axis quant is corpus-absent (f16); the gate
@@ -1428,6 +1441,7 @@ impl RewritePattern for MoveThroughAdd {
             rw.ctx.value(rw.ctx.op(op).results[0]).ty.order,
         );
         if input_order != output_order {
+            d("decline: the ODU-permute order gate");
             return Ok(false);
         }
         // :1293-1304 — pick the AffineReshape input
@@ -1439,9 +1453,21 @@ impl RewritePattern for MoveThroughAdd {
             input_ar = ar_def(rw.ctx, in2);
         }
         let Some(input_ar) = input_ar else {
+            d("decline: no AffineReshape input");
             return Ok(false);
         };
         if !single_use(rw.ctx, affine_reshape_input) {
+            if dbg {
+                let n = rw
+                    .ctx
+                    .values
+                    .get(affine_reshape_input.0 as usize)
+                    .map(|v| v.uses.len())
+                    .unwrap_or(0);
+                d(&format!("decline: the AR is multi-use ({n} entries)"));
+            } else {
+                d("decline: the AR is multi-use");
+            }
             return Ok(false);
         }
         // :1314-1320 — the AR's input must be Conv/GroupConv/Add
@@ -1454,6 +1480,7 @@ impl RewritePattern for MoveThroughAdd {
             parent_name.as_str(),
             "IE.Convolution" | "IE.GroupConvolution" | "IE.Add"
         ) {
+            d(&format!("decline: the AR parent is {parent_name}"));
             return Ok(false);
         }
         // :1322-1334 — 4D, channel-aligned, batch 1
@@ -1464,6 +1491,7 @@ impl RewritePattern for MoveThroughAdd {
         let alignment = crate::vpux::dialect::layout_info::nce::get_alignment(&ar_in_ty.elem_type);
         let ar_in_shape = ar_in_ty.shape.raw();
         if ar_in_shape[1] % alignment != 0 || ar_in_shape[0] > 1 {
+            d("decline: the channel/batch gate");
             return Ok(false);
         }
         // :1336-1353 — the per-channel scale gate (no scale attr on the
@@ -1493,6 +1521,7 @@ impl RewritePattern for MoveThroughAdd {
         let new_add = clone_layer(rw, op, vec![new_in1, new_in2], new_ty);
         let new_out = rw.ctx.op(new_add).results[0];
         let out_shape = shape_of(rw.ctx, rw.ctx.op(op).results[0]);
+        d("FIRE");
         move_through_tail(rw, op, new_out, input_ar, &out_shape)
     }
 }
@@ -1764,6 +1793,7 @@ impl RewritePattern for MoveUpThroughGather {
     fn root_op(&self) -> Option<OpName> {
         Some(OpName::new("IE", "Gather"))
     }
+    #[allow(unused_assignments)]
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         if rw.ctx.op(op).name.to_string() != "IE.Gather" {
             return Ok(false);
@@ -2741,6 +2771,7 @@ impl RewritePattern for CanonicalizerReshapeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::types::{MemoryKind, Shape};
     use crate::vpux::ir::OpBuilder;
 
@@ -2858,6 +2889,96 @@ mod tests {
         assert_eq!(
             ctx.value(ret_in).ty.shape.raw().to_vec(),
             vec![1, 2, 1, 2048]
+        );
+    }
+
+    /// The LFM ROUND-31 form: the scale conv's OUTPUT AffineReshape
+    /// ([1,32,4,288] -> [1,32,1,1152], the AdjustConvolutionInputShape
+    /// product) over the mask_add Add — MoveThroughAdd (:1264-1370)
+    /// must move the AR through to the Add's output (the reference's
+    /// own SDPA form: the Add retyped into the conv's balance domain,
+    /// the marshalling ShapeCast on the other input, the AR composed
+    /// over the moved Add). The diagnostic pin for the layer-2 SDPA
+    /// transposition root.
+    #[test]
+    fn move_through_add_fires_on_the_sdpa_output_ar() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let perm = DimsOrder::from_permutation(&[
+            crate::vpux::ir::types::Dim::unchecked(0),
+            crate::vpux::ir::types::Dim::unchecked(2),
+            crate::vpux::ir::types::Dim::unchecked(3),
+            crate::vpux::ir::types::Dim::unchecked(1),
+        ])
+        .unwrap();
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            // the conv's balance-domain output form
+            let conv_in = b.ctx().add_block_arg(body, f16(vec![1, 32, 4, 288], perm));
+            let filter = b.ctx().add_block_arg(body, f16(vec![32, 1, 1, 1], perm));
+            let conv = b.create(
+                OpName::new("IE", "GroupConvolution"),
+                vec![conv_in, filter],
+                vec![f16(vec![1, 32, 4, 288], perm)],
+                body,
+            );
+            let conv_out = b.ctx().op(conv).results[0];
+            // the loc-less output AR (outDimMappingOnH, the [1,32,1,1152]
+            // original output shape)
+            let ar = make_ar(
+                &mut b,
+                body,
+                conv_out,
+                vec![vec![0], vec![1], vec![2, 3], vec![3]],
+                vec![1, 32, 1, 1152],
+            );
+            let arv = b.ctx().op(ar).results[0];
+            // the tile's marshalled form (the PQ ShapeCast, already at the
+            // AR's output type)
+            let tile = b.ctx().add_block_arg(body, f16(vec![1, 32, 1, 1152], perm));
+            let sc = b.create(
+                OpName::new("IE", "ShapeCast"),
+                vec![tile],
+                vec![f16(vec![1, 32, 1, 1152], perm)],
+                body,
+            );
+            b.ctx()
+                .set_attr(sc, "shape_value", Attribute::IntArray(vec![1, 32, 1, 1152]));
+            let scv = b.ctx().op(sc).results[0];
+            let add = b.create(
+                OpName::new("IE", "Add"),
+                vec![arv, scv],
+                vec![f16(vec![1, 32, 1, 1152], perm)],
+                body,
+            );
+            b.ctx().op_mut(add).loc = Some("mask_add.as_add".into());
+            let av = b.ctx().op(add).results[0];
+            b.create(OpName::new("func", "return"), vec![av], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "IE.GroupConvolution",
+                "IE.ShapeCast",     // the marshalling kept
+                "IE.Add",           // moved above the AR — [1,32,4,288]
+                "IE.AffineReshape", // the AR composed over the Add
+                "func.return",
+            ],
+            "MoveThroughAdd moves the output AR through the mask Add"
+        );
+        // the moved Add runs in the conv's balance domain
+        let add = ops[2];
+        assert_eq!(
+            ctx.value(ctx.op(add).results[0]).ty.shape.raw().to_vec(),
+            vec![1, 32, 4, 288]
+        );
+        // the AR over the Add restores the original [1,32,1,1152] shape
+        assert_eq!(
+            ctx.value(ctx.op(ops[3]).results[0]).ty.shape.raw().to_vec(),
+            vec![1, 32, 1, 1152]
         );
     }
 

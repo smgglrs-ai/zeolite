@@ -27,7 +27,7 @@
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{
-    DimsOrder, ElemType, MemoryKind, NdType, QuantStorage, QuantizedType, QUANT_FLAG_SIGNED,
+    DimsOrder, ElemType, NdType, QuantStorage, QuantizedType, QUANT_FLAG_SIGNED,
 };
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::convert_const_dynamic_dequantize_to_dequantize::read_const_as_doubles;
@@ -68,7 +68,7 @@ pub(crate) fn unpack_storage_values(bytes: &[u8], elem: ElemType) -> Option<Vec<
                 for shift in [0u8, 4] {
                     let v = (b >> shift) & 0xF;
                     out.push(if signed {
-                        ((((v as i8) << 4) >> 4) as i64)
+                        (((v as i8) << 4) >> 4) as i64
                     } else {
                         v as i64
                     });
@@ -80,7 +80,7 @@ pub(crate) fn unpack_storage_values(bytes: &[u8], elem: ElemType) -> Option<Vec<
                 for shift in [0u8, 2, 4, 6] {
                     let v = (b >> shift) & 0x3;
                     out.push(if signed {
-                        ((((v as i8) << 6) >> 6) as i64)
+                        (((v as i8) << 6) >> 6) as i64
                     } else {
                         v as i64
                     });
@@ -153,11 +153,17 @@ fn is_storage_form_elem(elem: ElemType) -> bool {
 /// triple for a levels count (utils/quantization.cpp:929-963): levels
 /// 4/16/256/65536 -> i2/i4/i8/i16 at the signedness.
 fn storage_params_for_levels(levels: i64, is_signed: bool) -> Option<(i64, i64, ElemType)> {
+    // utils/quantization.cpp:900-975 getStorageParams — the levels
+    // switch (255's signed arm is [-127, 127], NOT the storage type's
+    // [-128, 127]; 2 rides u8/i8 per E#24341)
     let (bits, mn, mx) = match levels {
         4 => (2u32, -2i64, 1i64),
         16 => (4, -8, 7),
+        15 => (4, -7, 7),
+        255 => (8, -127, 127),
         256 => (8, -128, 127),
         65536 => (16, -32768, 32767),
+        2 => (8, 0, 1),
         _ => return None,
     };
     let (elem, mn, mx) = if is_signed {
@@ -166,7 +172,7 @@ fn storage_params_for_levels(levels: i64, is_signed: bool) -> Option<(i64, i64, 
         (
             ElemType::from_name(&format!("u{bits}"))?,
             0,
-            (1 << bits) - 1,
+            (levels - 1).max(0),
         )
     };
     Some((mn, mx, elem))
@@ -490,7 +496,7 @@ impl RewritePattern for UseConstDequant {
         // bounds must be consts; the without-zero-range + non-scalar
         // decline; both quantized types derivable (ignoreZPCheck —
         // const input)
-        let (Some(in_const), Some(in_low), Some(in_high), Some(out_low), Some(out_high)) = (
+        let (Some(in_const), Some(_in_low), Some(_in_high), Some(_out_low), Some(_out_high)) = (
             const_def(rw.ctx, operands[0]),
             const_def(rw.ctx, operands[1]),
             const_def(rw.ctx, operands[2]),
@@ -667,7 +673,7 @@ impl RewritePattern for UseConstDequant {
                  failed (the out bounds form is outside the translated subset)"
                     .to_string()
             })?;
-            let (scales_q, zps_q, quant_dim) = match &q_elem_type {
+            let (_scales_q, _zps_q, _quant_dim) = match &q_elem_type {
                 QuantizedType::Quantile { .. } => {
                     return Err("SplitFakeQuant: a standalone quantile dst".into())
                 }
@@ -705,7 +711,7 @@ impl RewritePattern for UseConstDequant {
             // today the census walk and the layout legality checks
             // read only shapes/types).
             let out_ty2 = rw.ctx.value(result_of(rw.ctx, op)).ty.clone();
-            let new_const = rw.create_before(op, DECLARE(), vec![], vec![out_ty2]);
+            let new_const = rw.create_before(op, DECLARE(), vec![], vec![out_ty2.clone()]);
             rw.ctx.op_mut(new_const).loc = Some(format!("{loc}.const_dequantized"));
             rw.ctx.set_attr(
                 new_const,
@@ -723,6 +729,18 @@ impl RewritePattern for UseConstDequant {
                 new_const,
                 "const_dequantize",
                 Attribute::Str(q_elem_type.to_mlir_string()),
+            );
+            // the quant axis's SHAPE AT STAMP TIME: the per-axis
+            // quantized_dim indexes the stamp-time type (the [1,OC,1,K]
+            // 4-D form here); the downstream AR/Reshape folds change
+            // the shape without touching the linear element order, so
+            // the reader indexes the channel over THIS shape, never
+            // the final reshaped type (whose dim-1 names a different
+            // axis).
+            rw.ctx.set_attr(
+                new_const,
+                "const_dequantize_shape",
+                Attribute::IntArray(out_ty2.shape.raw().to_vec()),
             );
             let new_out = result_of(rw.ctx, new_const);
             rw.ctx.replace_all_uses_with(result_of(rw.ctx, op), new_out);
@@ -945,6 +963,7 @@ impl Pass for SplitFakeQuantPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::MemoryKind;
     use crate::vpux::ir::{create_op_at, InsertPos};
 
     fn const_f32(

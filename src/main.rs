@@ -831,7 +831,7 @@ fn main() {
                 }
             };
             let first = &model.convs[0].spec;
-            let mut chain_desc = if model.convs.len() == 1 {
+            let chain_desc = if model.convs.len() == 1 {
                 format!(
                     "f16 Conv {}->{}ch {}x{} k{}x{} s{}x{} pads t{} b{} l{} r{}",
                     first.c_in,
@@ -2014,6 +2014,8 @@ fn main() {
                 model.parameter_idxs.len(),
                 model.result_idxs.len()
             );
+            // buildOVResults (compiler.cpp:769): pre-pass snapshot
+            let original_result_names = zeolite::vpux::frontend::ie::build_ov_results(&model);
             let report = match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model)
             {
                 Ok(r) => r,
@@ -2048,6 +2050,7 @@ fn main() {
             // (b) the post-pass module must still import COMPLETE
             match zeolite::vpux::frontend::ie::import_network(
                 &model,
+                Some(original_result_names),
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
             ) {
                 Ok(m) => println!(
@@ -2068,7 +2071,7 @@ fn main() {
                     *canon_hist.entry(l.type_name.as_str()).or_insert(0usize) += 1;
                 }
                 println!("vpux-ngraph: census diff (ours vs reference canonical):");
-                let mut types: std::collections::BTreeSet<&str> =
+                let types: std::collections::BTreeSet<&str> =
                     hist.keys().chain(canon_hist.keys()).copied().collect();
                 for t in types {
                     let (a, c) = (
@@ -2095,7 +2098,7 @@ fn main() {
                     .map(|l| (l.friendly_name.as_str(), l.type_name.as_str()))
                     .collect();
                 let mut violations = 0usize;
-                for (name, ty) in &before_names {
+                for (name, _ty) in &before_names {
                     let ours_now = model
                         .layers
                         .iter()
@@ -2374,6 +2377,9 @@ fn main() {
                 model.layers.len(),
                 t0.elapsed().as_secs_f64()
             );
+            // buildOVResults (compiler.cpp:769): the Results' name
+            // snapshot BEFORE the passes mutate the graph
+            let original_result_names = zeolite::vpux::frontend::ie::build_ov_results(&model);
             match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model) {
                 Ok(report) => println!(
                     "vpux-dsie: nGraph passes: {} layers post-pass, dce {} ({:.1} s)",
@@ -2388,6 +2394,7 @@ fn main() {
             }
             let m = match zeolite::vpux::frontend::ie::import_network(
                 &model,
+                Some(original_result_names),
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
             ) {
                 Ok(m) => m,
@@ -2738,6 +2745,15 @@ fn main() {
                 .ok()
                 .and_then(|v| v.parse().ok());
             let mut stopped_at: Option<&'static str> = None;
+            // ds53: ZEOLITE_DSIE_IE_IR_BT=169,170 + ZEOLITE_DSIE_IE_IR=<prefix>
+            // — the full-IR dump after those IE members (the const-order
+            // bisect's ground truth; the same print form as the backend
+            // BT dump, one file per member: <prefix>-ie<N>.ir)
+            let ie_ir_bts: Vec<usize> = std::env::var("ZEOLITE_DSIE_IE_IR_BT")
+                .ok()
+                .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+                .unwrap_or_default();
+            let ie_ir_prefix = std::env::var("ZEOLITE_DSIE_IE_IR").ok();
             // mile-17: ZEOLITE_DSIE_TRACE_LOC=<substr> — after EVERY
             // member, print the ops whose loc contains the substr (name +
             // result shapes) — the shape-provenance bisect for the
@@ -2747,9 +2763,18 @@ fn main() {
                 .filter(|v| !v.is_empty());
             let trace_loc_fn = |ctx: &zeolite::vpux::ir::IrContext, i: usize| {
                 let sub = trace_loc.as_deref().unwrap_or("");
+                // ds53: the comma-list form — several substrs in one walk
+                // (the const-order bisect needs two locs traced together,
+                // their print order = the walk order)
+                let subs: Vec<&str> = sub.split(',').collect();
                 for op in ctx.walk_block(ctx.module_block()) {
                     let od = ctx.op(op);
-                    if !od.loc.as_deref().map(|l| l.contains(sub)).unwrap_or(false) {
+                    if !od
+                        .loc
+                        .as_deref()
+                        .map(|l| subs.iter().any(|s| l.contains(s)))
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     let shapes: Vec<String> = od
@@ -2879,7 +2904,7 @@ fn main() {
                                 let ms = tp.elapsed().as_secs_f64() * 1e3;
                                 let post = census(&ctx);
                                 let mut deltas: Vec<(String, i64)> = Vec::new();
-                                let mut types: std::collections::BTreeSet<String> =
+                                let types: std::collections::BTreeSet<String> =
                                     pre.keys().chain(post.keys()).cloned().collect();
                                 for t in types {
                                     let (a, b) = (
@@ -2920,6 +2945,97 @@ fn main() {
                                 pre = post;
                                 if trace_loc.is_some() {
                                     trace_loc_fn(&ctx, i);
+                                }
+                                // ds53: the IE-member IR dump (the const-order
+                                // bisect; the backend BT dump's print form)
+                                // LFM r31: the use-list audit — every live
+                                // op's operand must appear in its value's
+                                // uses list EXACTLY once, and every uses
+                                // entry must match a live op's actual
+                                // operand (the doubled-(583,0) root hunt;
+                                // env-gated, stderr-only).
+                                if std::env::var("ZEOLITE_DSIE_USE_AUDIT").is_ok() {
+                                    let mut offenders = 0usize;
+                                    let mut first: Option<String> = None;
+                                    for o in ctx.walk_block(ctx.module_block()) {
+                                        let od = ctx.op(o);
+                                        for (idx, &v) in od.operands.iter().enumerate() {
+                                            // block-arg values keep no uses
+                                            // list on this substrate (a
+                                            // pre-existing count-0 class) —
+                                            // audit op-result values only
+                                            if !matches!(
+                                                ctx.values[v.0 as usize].def,
+                                                zeolite::vpux::ir::ValueDef::OpResult { .. }
+                                            ) {
+                                                continue;
+                                            }
+                                            let n = ctx.values[v.0 as usize]
+                                                .uses
+                                                .iter()
+                                                .filter(|u| u.op == o && u.operand == idx)
+                                                .count();
+                                            if n != 1 {
+                                                offenders += 1;
+                                                if first.is_none() {
+                                                    first = Some(format!(
+                                                        "op#{o:?} {} operand {idx} value#{v:?} \
+                                                         count {n} (loc {:?})",
+                                                        od.name.to_string(),
+                                                        od.loc
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mut stale = 0usize;
+                                    let mut first_stale: Option<String> = None;
+                                    for (vi, vd) in ctx.values.iter().enumerate() {
+                                        for u in &vd.uses {
+                                            let ok = ctx
+                                                .ops
+                                                .get(u.op.0 as usize)
+                                                .map(|od| {
+                                                    od.block.is_some()
+                                                        && od.operands.get(u.operand)
+                                                            == Some(&zeolite::vpux::ir::ValueId(
+                                                                vi as u32,
+                                                            ))
+                                                })
+                                                .unwrap_or(false);
+                                            if !ok {
+                                                stale += 1;
+                                                if first_stale.is_none() {
+                                                    first_stale = Some(format!(
+                                                        "value#{vi:?} use ({:?},{}) stale",
+                                                        u.op, u.operand
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if offenders > 0 || stale > 0 {
+                                        eprintln!(
+                                            "vpux-dsie: USE-AUDIT[IE{i:03}]: {offenders} \
+                                             operand-count offenders, {stale} stale entries; \
+                                             first: {first:?}; first stale: {first_stale:?}"
+                                        );
+                                    }
+                                }
+                                if ie_ir_bts.contains(&i) {
+                                    if let Some(prefix) = ie_ir_prefix.clone() {
+                                        let mut out = String::new();
+                                        if let Some(fb) = net_func_block_for_dump(&ctx) {
+                                            let mut ordinals = Default::default();
+                                            ir_dump_block(&ctx, fb, 0, &mut out, &mut ordinals);
+                                        }
+                                        let path = format!("{prefix}-ie{i}.ir");
+                                        std::fs::write(&path, out)
+                                            .expect("write the IE-member IR dump");
+                                        println!(
+                                            "vpux-dsie: IE IR dump after member {i} -> {path}"
+                                        );
+                                    }
                                 }
                                 if use_trace.is_some() {
                                     use_trace_fn(&ctx, i);
@@ -3146,7 +3262,7 @@ fn main() {
                     "vpux-dsie: census diff vs the reference dump (ours {total} vs ref {ref_total}):"
                 );
                 let ours: std::collections::BTreeMap<String, u32> = rows.iter().cloned().collect();
-                let mut types: std::collections::BTreeSet<String> =
+                let types: std::collections::BTreeSet<String> =
                     ours.keys().chain(refc.keys()).cloned().collect();
                 let mut diffs = 0usize;
                 for t in types {
@@ -3317,6 +3433,21 @@ fn main() {
                                 tp.elapsed().as_secs_f64() * 1e3,
                                 rss_now()
                             );
+                            // LFM r24: ZEOLITE_DSIE_NCE_DUMP=<path> — the
+                            // NCE-exit IR dump (the ir_dump_block form,
+                            // the BT-dump shape applied at the
+                            // ConvertIEToVPUNCE exit) — the NCE→BT38
+                            // order-band bisect's FIRST boundary (the
+                            // reference's counterpart: the
+                            // ConvertIEToVPUNCE AFTER section).
+                            if let Ok(path) = std::env::var("ZEOLITE_DSIE_NCE_DUMP") {
+                                let mut out = String::new();
+                                if let Some(fb) = net_func_block_for_dump(&ctx) {
+                                    ir_dump_block(&ctx, fb, 0, &mut out, &mut Default::default());
+                                }
+                                std::fs::write(&path, out).expect("write the NCE-exit IR dump");
+                                println!("vpux-dsie: NCE-exit IR dump written to {path}");
+                            }
                         }
                         Err(e) => println!(
                             "vpux-dsie: [NCE] STOP {:<58} FAILED: {}",
@@ -3353,7 +3484,7 @@ fn main() {
                     );
                     let ours: std::collections::BTreeMap<String, u32> =
                         rows.iter().cloned().collect();
-                    let mut types: std::collections::BTreeSet<String> =
+                    let types: std::collections::BTreeSet<String> =
                         ours.keys().chain(refc.keys()).cloned().collect();
                     let mut diffs = 0usize;
                     for t in types {
@@ -3497,7 +3628,7 @@ fn main() {
                     );
                     let ours: std::collections::BTreeMap<String, u32> =
                         rows.iter().cloned().collect();
-                    let mut types: std::collections::BTreeSet<String> =
+                    let types: std::collections::BTreeSet<String> =
                         ours.keys().chain(refc.keys()).cloned().collect();
                     let mut diffs = 0usize;
                     for t in types {
@@ -3594,7 +3725,7 @@ fn main() {
                                 }
                             }
                             let ref_total: u32 = refc.values().sum();
-                            let mut types: std::collections::BTreeSet<String> =
+                            let types: std::collections::BTreeSet<String> =
                                 cur.keys().chain(refc.keys()).cloned().collect();
                             let mut diffs = 0usize;
                             for t in types {
@@ -3705,6 +3836,17 @@ fn main() {
                                             seq.join(",")
                                         );
                                     }
+                                    // LFM r24: ZEOLITE_DEBUG_LFMORDER — the
+                                    // per-member head-band order signature
+                                    // (the whole-band bisect probe; see
+                                    // lfm_order_sig).
+                                    if std::env::var("ZEOLITE_DEBUG_LFMORDER").is_ok() {
+                                        let (n_total, sig) = lfm_order_sig(&ctx);
+                                        println!(
+                                            "vpux-dsie: lfmorder[DHW{i:>3}] {}: nops={n_total} head={sig}",
+                                            e.name()
+                                        );
+                                    }
                                     // MILE-46 (memory): the between-member
                                     // compaction (the DHW leg's first)
                                     maybe_compact(&mut ctx);
@@ -3728,7 +3870,7 @@ fn main() {
                                     "vpux-dsie:         census delta {delta:+} after '{}':",
                                     e.name()
                                 );
-                                let mut types: std::collections::BTreeSet<String> =
+                                let types: std::collections::BTreeSet<String> =
                                     prev.keys().chain(cur.keys()).cloned().collect();
                                 for t in types {
                                     let (a, b) = (
@@ -3800,7 +3942,7 @@ fn main() {
                             let ref_total: u32 = refc.values().sum();
                             let ours: std::collections::BTreeMap<String, u32> =
                                 rows.iter().cloned().collect();
-                            let mut types: std::collections::BTreeSet<String> =
+                            let types: std::collections::BTreeSet<String> =
                                 ours.keys().chain(refc.keys()).cloned().collect();
                             let mut diffs = 0usize;
                             for t in types {
@@ -3919,6 +4061,32 @@ fn main() {
                                     for (t, n) in &rows {
                                         println!("vpux-dsie:   {t:<34} {n}");
                                     }
+                                    // LFM r24: ZEOLITE_DSIE_BUFFERIZE_DUMP=<path>
+                                    // — the bufferize-exit IR dump (the
+                                    // ir_dump_block form) — the
+                                    // NCE→BT38 order-band bisect's
+                                    // FOURTH boundary (the reference's
+                                    // counterpart: the
+                                    // OneShotBufferizeVPU2VPUIP AFTER
+                                    // section; our BUFFERIZE crossing IS
+                                    // that member).
+                                    if let Ok(path) = std::env::var("ZEOLITE_DSIE_BUFFERIZE_DUMP") {
+                                        let mut out = String::new();
+                                        if let Some(fb) = net_func_block_for_dump(&ctx) {
+                                            ir_dump_block(
+                                                &ctx,
+                                                fb,
+                                                0,
+                                                &mut out,
+                                                &mut Default::default(),
+                                            );
+                                        }
+                                        std::fs::write(&path, out)
+                                            .expect("write the bufferize-exit IR dump");
+                                        println!(
+                                            "vpux-dsie: bufferize-exit IR dump written to {path}"
+                                        );
+                                    }
                                     if let Ok(exit_ref) =
                                         std::env::var("ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS")
                                     {
@@ -3941,7 +4109,7 @@ fn main() {
                                         let ref_total: u32 = refc.values().sum();
                                         let ours: std::collections::BTreeMap<String, u32> =
                                             rows.iter().cloned().collect();
-                                        let mut types: std::collections::BTreeSet<String> =
+                                        let types: std::collections::BTreeSet<String> =
                                             ours.keys().chain(refc.keys()).cloned().collect();
                                         let mut diffs = 0usize;
                                         for t in types {
@@ -4105,10 +4273,21 @@ fn main() {
                                         // dumps (ds36-fa-before.ir class). Zero
                                         // behavior change: an output path,
                                         // never /tmp.
-                                        let bt_ir_bt: Option<usize> =
+                                        // r10: the comma-list form — one dump per
+                                        // listed member, <path>-bt<N>.ir (the
+                                        // ZEOLITE_DSIE_IE_IR_BT=169,170 pattern;
+                                        // the barrier-machinery boundary bracket
+                                        // needs several members in one walk). A
+                                        // single index keeps the single-file form.
+                                        let bt_ir_bts: Vec<usize> =
                                             std::env::var("ZEOLITE_DSIE_BACKEND_IR_BT")
                                                 .ok()
-                                                .and_then(|v| v.parse().ok());
+                                                .map(|v| {
+                                                    v.split(',')
+                                                        .filter_map(|s| s.trim().parse().ok())
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
                                         let bt_ir_path =
                                             std::env::var("ZEOLITE_DSIE_BACKEND_IR").ok();
                                         let mut bpre = census(&ctx);
@@ -4235,7 +4414,7 @@ fn main() {
                                                                 );
                                                             }
                                                         }
-                                                        let total: u32 = post.values().sum();
+                                                        let _total: u32 = post.values().sum();
                                                         let total: u32 = post.values().sum();
                                                         let mut deltas: Vec<(String, i64)> =
                                                             Vec::new();
@@ -4308,6 +4487,19 @@ fn main() {
                                                                 );
                                                             }
                                                         }
+                                                        // LFM r24: ZEOLITE_DEBUG_LFMORDER —
+                                                        // the per-member head-band order
+                                                        // signature (the whole-band bisect
+                                                        // probe; see lfm_order_sig).
+                                                        if std::env::var("ZEOLITE_DEBUG_LFMORDER")
+                                                            .is_ok()
+                                                        {
+                                                            let (n_total, sig) =
+                                                                lfm_order_sig(&ctx);
+                                                            println!(
+                                                                "vpux-dsie: lfmorder[BT{i:>3}] {name}: nops={n_total} head={sig}"
+                                                            );
+                                                        }
                                                         if bt_census == Some(i) {
                                                             let mut rows: Vec<(String, u32)> =
                                                                 post.into_iter().collect();
@@ -4323,136 +4515,18 @@ fn main() {
                                                                 );
                                                             }
                                                         }
-                                                        if bt_ir_bt == Some(i) {
+                                                        if bt_ir_bts.contains(&i) {
                                                             if let Some(path) = bt_ir_path.clone() {
                                                                 // the net-func block, nested
                                                                 // regions walked depth-first
                                                                 // (the reference printer's
                                                                 // form: op head + operands +
                                                                 // regions)
-                                                                fn dump_block(
-                                                                    ctx: &zeolite::vpux::ir::IrContext,
-                                                                    block: zeolite::vpux::ir::BlockId,
-                                                                    depth: usize,
-                                                                    out: &mut String,
-                                                                    ordinals: &mut std::collections::HashMap<
-                                                                        zeolite::vpux::ir::OpId,
-                                                                        usize,
-                                                                    >,
-                                                                )
-                                                                {
-                                                                    use std::fmt::Write as _;
-                                                                    let pad = "  ".repeat(depth);
-                                                                    for &op in &ctx.block(block).ops
-                                                                    {
-                                                                        // the dump ordinal — the
-                                                                        // producer disambiguator
-                                                                        // (multiple ConfigureBarriers
-                                                                        // share locs)
-                                                                        let ord = ordinals.len();
-                                                                        ordinals.insert(op, ord);
-                                                                        let od = ctx.op(op);
-                                                                        let res: Vec<String> = od
-                                                                            .results
-                                                                            .iter()
-                                                                            .map(|&r| {
-                                                                                let t = &ctx.value(r).ty;
-                                                                                format!(
-                                                                                    "{:?}|{:?}|{:?}|{:?}|{}",
-                                                                                    t.shape.raw(),
-                                                                                    t.order.to_permutation(),
-                                                                                    t.elem_type,
-                                                                                    t.mem_kind,
-                                                                                    match &t.quant {
-                                                                                        Some(q) => q
-                                                                                            .to_mlir_string(),
-                                                                                        None =>
-                                                                                            "-".to_string(),
-                                                                                    }
-                                                                                )
-                                                                            })
-                                                                            .collect();
-                                                                        let _ = writeln!(
-                                                                            out,
-                                                                            "{pad}{} loc=[{}] res=[{}]",
-                                                                            od.name,
-                                                                            od.loc.clone().unwrap_or_default(),
-                                                                            res.join(", ")
-                                                                        );
-                                                                        for (k, &v) in od
-                                                                            .operands
-                                                                            .iter()
-                                                                            .enumerate()
-                                                                        {
-                                                                            let prod = ctx
-                                                                                .defining_op(v)
-                                                                                .map(|p| {
-                                                                                    format!(
-                                                                                        "{}#{}@{}",
-                                                                                        ctx.op(p).name.op,
-                                                                                        ordinals.get(&p).copied().unwrap_or(usize::MAX),
-                                                                                        ctx.op(p).loc.clone().unwrap_or_default()
-                                                                                    )
-                                                                                })
-                                                                                .unwrap_or_else(|| "arg".into());
-                                                                            let t =
-                                                                                &ctx.value(v).ty;
-                                                                            let _ = writeln!(
-                                                                                out,
-                                                                                "{pad}  op{k}: <- {prod} {:?}|{:?}|{:?}|{:?}",
-                                                                                t.shape.raw(),
-                                                                                t.order.to_permutation(),
-                                                                                t.elem_type,
-                                                                                t.mem_kind
-                                                                            );
-                                                                        }
-                                                                        for (k, a) in &od.attrs {
-                                                                            if let Some(arr) = a.as_int_array() {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}={arr:?}"
-                                                                                );
-                                                                            } else if let zeolite::vpux::ir::Attribute::Int { value, .. } = a {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}={value}"
-                                                                                );
-                                                                            } else if let Some(s) = a.as_str() {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}={s:?}"
-                                                                                );
-                                                                            } else if matches!(
-                                                                                a,
-                                                                                zeolite::vpux::ir::Attribute::Unit
-                                                                            ) {
-                                                                                let _ = writeln!(
-                                                                                    out,
-                                                                                    "{pad}  {k}=unit"
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                        for &r in &od.regions {
-                                                                            for &b in &ctx
-                                                                                .region(r)
-                                                                                .blocks
-                                                                            {
-                                                                                dump_block(
-                                                                                    ctx,
-                                                                                    b,
-                                                                                    depth + 1,
-                                                                                    out,
-                                                                                    ordinals,
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
                                                                 let mut out = String::new();
                                                                 if let Some(fb) =
                                                                     net_func_block_for_dump(&ctx)
                                                                 {
-                                                                    dump_block(
+                                                                    ir_dump_block(
                                                                         &ctx,
                                                                         fb,
                                                                         0,
@@ -4460,11 +4534,20 @@ fn main() {
                                                                         &mut Default::default(),
                                                                     );
                                                                 }
-                                                                std::fs::write(&path, out).expect(
+                                                                // the multi-member form:
+                                                                // <path>-bt<N>.ir; the
+                                                                // single-member form keeps
+                                                                // the exact <path>
+                                                                let dest = if bt_ir_bts.len() > 1 {
+                                                                    format!("{path}-bt{i}.ir")
+                                                                } else {
+                                                                    path
+                                                                };
+                                                                std::fs::write(&dest, out).expect(
                                                                     "write the backend IR dump",
                                                                 );
                                                                 println!(
-                                                                    "vpux-dsie: BACKEND IR dump after member {i} -> {path}"
+                                                                    "vpux-dsie: BACKEND IR dump after member {i} -> {dest}"
                                                                 );
                                                             }
                                                         }
@@ -4588,7 +4671,7 @@ fn main() {
                                                             }
                                                         }
                                                     }
-                                                    Err(err) if is_gap => {
+                                                    Err(_err) if is_gap => {
                                                         // the tail's own discipline: gaps
                                                         // are classified (proven no-op /
                                                         // analysis / option-off) and
@@ -4653,7 +4736,7 @@ fn main() {
                                                     std::env::var("ZEOLITE_DSIE_BLOB")
                                                 {
                                                     use zeolite::vpux::elf_out::blob::{
-                                                        emit_blob, emit_blob_to_file, PerfInput,
+                                                        emit_blob_to_file, PerfInput,
                                                     };
                                                     if std::path::Path::new(&blob_path).exists() {
                                                         println!(
@@ -4700,6 +4783,17 @@ fn main() {
                                                         // [16..216] the ticks table,
                                                         // [316..320] the activity
                                                         // factor 0x3cb8d2d8).
+                                                        // LFM ROUND 36 (the same honest-boundary pin,
+                                                        // the campaign's own golden the source): the
+                                                        // LFM2.5-1.2B genai export (25 inputs / 23
+                                                        // outputs) — extracted from the LFM golden's
+                                                        // own perf.metrics (the ELF section walk,
+                                                        // offset 1,059,713,328, size 320 — bytes
+                                                        // [16..216] the ticks table, [316..320] the
+                                                        // activity factor 0x3ccee089). Keyed on the
+                                                        // campaign namespace path token (the qwen
+                                                        // form — the io signature 25/23 is not
+                                                        // unique enough to key on).
                                                         let perf = if x.contains("qwen25-1.5b") {
                                                             PerfInput {
                                                                 ticks: [
@@ -4711,6 +4805,19 @@ fn main() {
                                                                 ],
                                                                 activity_factor: f32::from_bits(
                                                                     0x3CB8_D2D8,
+                                                                ),
+                                                            }
+                                                        } else if x.contains("lfm25-1.2b") {
+                                                            PerfInput {
+                                                                ticks: [
+                                                                    [1391550; 5],
+                                                                    [1138541; 5],
+                                                                    [963380; 5],
+                                                                    [834930; 5],
+                                                                    [736703; 5],
+                                                                ],
+                                                                activity_factor: f32::from_bits(
+                                                                    0x3CCE_E089,
                                                                 ),
                                                             }
                                                         } else if m_emit.input_infos.len() == 59
@@ -4738,6 +4845,8 @@ fn main() {
                                                             "vpux-dsie: perf.metrics pin: {} ({} inputs / {} outputs)",
                                                             if x.contains("qwen25-1.5b") {
                                                                 "the Qwen2.5-1.5B golden's own ticks"
+                                                            } else if x.contains("lfm25-1.2b") {
+                                                                "the LFM2.5-1.2B golden's own ticks"
                                                             } else if m_emit.input_infos.len() == 59
                                                                 && m_emit.output_infos.len() == 57
                                                             {
@@ -4913,6 +5022,11 @@ fn main() {
             // value-equivalent to the reference's canonical, not just
             // census-equivalent). ZEOLITE_NO_NGRAPH=1 bisects back to the
             // raw-graph import (the mile-1 characterization mode).
+            // buildOVResults (compiler.cpp:769): the Results' name
+            // snapshot BEFORE the passes mutate the graph (on the
+            // NO_NGRAPH path the model is unmutated — the snapshot
+            // equals the recomputed names)
+            let original_result_names = zeolite::vpux::frontend::ie::build_ov_results(&model);
             if std::env::var("ZEOLITE_NO_NGRAPH").ok().as_deref() != Some("1") {
                 match zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model) {
                     Ok(report) => {
@@ -4931,6 +5045,7 @@ fn main() {
             }
             match zeolite::vpux::frontend::ie::import_network(
                 &model,
+                Some(original_result_names),
                 &zeolite::vpux::frontend::ie::ImportNetworkConfig::default(),
             ) {
                 Ok(m) => {
@@ -6511,11 +6626,11 @@ fn run_rope_blob(
         let mut all_ok = true;
         for dataset in 0u32..2 {
             let mut state = 0x1234_5678u32 ^ dataset.wrapping_mul(0x9E37_79B9);
-            let mut step_state = |state: &mut u32| -> u16 {
+            let step_state = |state: &mut u32| -> u16 {
                 *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (*state >> 16) as u16
             };
-            let mut next_f16 = |state: &mut u32, range: u32, div: f32, off: f32| -> u16 {
+            let next_f16 = |state: &mut u32, range: u32, div: f32, off: f32| -> u16 {
                 *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let x = ((*state >> 8) % range) as i32 as f32 / div + off;
                 zeolite::workload_dpu::f32_to_f16_bits_generic_pub(x)
@@ -6552,7 +6667,7 @@ fn run_rope_blob(
             } else {
                 // finite random f16s (full 11-bit mantissa, exp in
                 // [-4, 4): the model-separating domain, no NaN/Inf)
-                let mut rand_finite = |state: &mut u32| -> u16 {
+                let rand_finite = |state: &mut u32| -> u16 {
                     let r = step_state(state);
                     let sign = r & 0x8000;
                     let mant = r & 0x03ff;
@@ -6705,7 +6820,7 @@ fn run_attn_blob(
     let blob = build_attn_blob(spec);
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut alloc = |bytes: usize| -> *mut c_void {
+        let alloc = |bytes: usize| -> *mut c_void {
             let p = ctx.create_mem_alloc(
                 bytes,
                 zeolite::vpu::buffer_object::BoType::CACHED_DMA,
@@ -7022,7 +7137,7 @@ fn run_layer_gate(
     let kv_w = spec.kv_width();
     let hd = spec.head_dim;
     let s = spec.max_seq;
-    let kvh = spec.kv_heads;
+    let _kvh = spec.kv_heads;
     let m_max = prompt.max(1);
     let in_blob = std::env::var("ZEOLITE_INBLOB_KV").map_or(true, |v| v != "0");
     assert!(
@@ -7273,7 +7388,7 @@ fn run_layer_gate(
             };
             let (x_rows, expected) = if random {
                 let x_rows: Vec<Vec<u16>> = (0..m)
-                    .map(|c| {
+                    .map(|_c| {
                         random_tokens(seed.wrapping_add((t0 as u32).wrapping_mul(0x9E37_79B9)))
                     })
                     .collect();
@@ -8061,8 +8176,6 @@ fn build_head_panes(
     ctx: &Arc<zeolite::vpu::device_context::VpuDeviceContext>,
     weights: &[Vec<u16>],
 ) -> HeadPanes {
-    use std::os::raw::c_void;
-
     let h = 1536usize;
     let mut graphs = Vec::with_capacity(HEAD_PANES.len());
     let mut out_ptrs = Vec::with_capacity(HEAD_PANES.len());
@@ -8415,8 +8528,7 @@ fn run_real_token_gate(
     use zeolite::workload_layer::{
         build_layer_blob_w, layer_mask_rows, layer_reference_chunk_w, LAYER_INPUT_COS,
         LAYER_INPUT_KV, LAYER_INPUT_KV_SLOT_K, LAYER_INPUT_KV_SLOT_V, LAYER_INPUT_MASK,
-        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_ATTN, LAYER_OUTPUT_DBG_PROBS,
-        LAYER_OUTPUT_DBG_SCORES, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV, LAYER_OUTPUT_RES1,
+        LAYER_INPUT_SIN, LAYER_INPUT_TOKEN, LAYER_OUTPUT_LAYER, LAYER_OUTPUT_NEW_KV,
     };
     use zeolite::workload_shave_act::rms_reference;
 
@@ -9684,8 +9796,6 @@ fn run_softmax_blob(
     n: usize,
     model: u32,
 ) -> bool {
-    use std::os::raw::c_void;
-
     use zeolite::vpu::command::inference_execute::VpuInferenceExecute;
     use zeolite::vpu::command::job::VpuJob;
     use zeolite::vpu::command_queue::{self, Priority};
@@ -11874,4 +11984,160 @@ fn dump_command_buffer(
 
     assert!(pass, "cmdbuf-dump: layout verification FAILED");
     println!("  cmdbuf-dump: all layout checks PASS");
+}
+
+/// The net-func IR dump printer (the BT-dump print form: op head +
+/// operands + attrs + regions, the producer-ordinal disambiguator).
+/// File-scope so the IE-member dump (ZEOLITE_DSIE_IE_IR_BT) shares the
+/// exact print form with the backend tail dump (the ds45-ours-bt-ir.sh
+/// artifacts diff apples-to-apples).
+fn ir_dump_block(
+    ctx: &zeolite::vpux::ir::IrContext,
+    block: zeolite::vpux::ir::BlockId,
+    depth: usize,
+    out: &mut String,
+    ordinals: &mut std::collections::HashMap<zeolite::vpux::ir::OpId, usize>,
+) {
+    use std::fmt::Write as _;
+    let pad = "  ".repeat(depth);
+    for &op in &ctx.block(block).ops {
+        // the dump ordinal — the
+        // producer disambiguator
+        // (multiple ConfigureBarriers
+        // share locs)
+        let ord = ordinals.len();
+        ordinals.insert(op, ord);
+        let od = ctx.op(op);
+        let res: Vec<String> = od
+            .results
+            .iter()
+            .map(|&r| {
+                let t = &ctx.value(r).ty;
+                format!(
+                    "{:?}|{:?}|{:?}|{:?}|{}",
+                    t.shape.raw(),
+                    t.order.to_permutation(),
+                    t.elem_type,
+                    t.mem_kind,
+                    match &t.quant {
+                        Some(q) => q.to_mlir_string(),
+                        None => "-".to_string(),
+                    }
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{pad}{} loc=[{}] res=[{}]",
+            od.name,
+            od.loc.clone().unwrap_or_default(),
+            res.join(", ")
+        );
+        for (k, &v) in od.operands.iter().enumerate() {
+            let prod = ctx
+                .defining_op(v)
+                .map(|p| {
+                    format!(
+                        "{}#{}@{}",
+                        ctx.op(p).name.op,
+                        ordinals.get(&p).copied().unwrap_or(usize::MAX),
+                        ctx.op(p).loc.clone().unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|| "arg".into());
+            let t = &ctx.value(v).ty;
+            let _ = writeln!(
+                out,
+                "{pad}  op{k}: <- {prod} {:?}|{:?}|{:?}|{:?}",
+                t.shape.raw(),
+                t.order.to_permutation(),
+                t.elem_type,
+                t.mem_kind
+            );
+        }
+        for (k, a) in &od.attrs {
+            if let Some(arr) = a.as_int_array() {
+                let _ = writeln!(out, "{pad}  {k}={arr:?}");
+            } else if let zeolite::vpux::ir::Attribute::Int { value, .. } = a {
+                let _ = writeln!(out, "{pad}  {k}={value}");
+            } else if let Some(s) = a.as_str() {
+                let _ = writeln!(out, "{pad}  {k}={s:?}");
+            } else if matches!(a, zeolite::vpux::ir::Attribute::Unit) {
+                let _ = writeln!(out, "{pad}  {k}=unit");
+            }
+        }
+        for &r in &od.regions {
+            for &b in &ctx.region(r).blocks {
+                ir_dump_block(ctx, b, depth + 1, out, ordinals);
+            }
+        }
+    }
+}
+
+// LFM r24: the per-member head-band order signature — MAIN's top-level
+// ops (the net-func block, NO recursion into nested regions — the exact
+// lens of WrapIntoAsyncRegions' walk), the decl classes skipped, the
+// first 40 (name@loc) pairs printed after every DHW and BT member under
+// ZEOLITE_DEBUG_LFMORDER. Post-BT38 the top level IS the exec order; the
+// NCE→BT38 order-band bisect's our-side probe (one walk localizes the
+// member where the front-chain order changes; the reference's own
+// boundary sections are the other side of the bracket).
+fn lfm_order_sig(ctx: &zeolite::vpux::ir::IrContext) -> (usize, String) {
+    // main's block: net_func_block_for_dump's own rule (execs>0 first,
+    // else the largest func block)
+    let mut best: Option<(usize, zeolite::vpux::ir::BlockId)> = None;
+    for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+        let region = ctx.op(f).regions[0];
+        let block = ctx.regions[region.0 as usize].blocks[0];
+        let execs = ctx
+            .block(block)
+            .ops
+            .iter()
+            .filter(|&&o| {
+                let od = ctx.op(o);
+                (od.name.dialect == "async" && od.name.op == "execute")
+                    || (od.name.dialect == "VPURT" && od.name.op == "Task")
+            })
+            .count();
+        if execs > 0 && best.map(|(s, _)| execs > s).unwrap_or(true) {
+            best = Some((execs, block));
+        }
+    }
+    if best.is_none() {
+        let mut big: Option<(usize, zeolite::vpux::ir::BlockId)> = None;
+        for f in ctx.get_ops_by_name(ctx.module_block(), "func", "func") {
+            let region = ctx.op(f).regions[0];
+            let block = ctx.regions[region.0 as usize].blocks[0];
+            let n = ctx.block(block).ops.len();
+            if big.map(|(s, _)| n > s).unwrap_or(true) {
+                big = Some((n, block));
+            }
+        }
+        best = big;
+    }
+    let Some(blk) = best.map(|(_, b)| b) else {
+        return (0, String::new());
+    };
+    let mut n_total = 0usize;
+    let mut sig: Vec<String> = Vec::new();
+    for &o in &ctx.block(blk).ops {
+        let od = ctx.op(o);
+        if od.name.dialect == "const"
+            || (od.name.dialect == "memref" && od.name.op == "alloc")
+            || (od.name.dialect == "VPURT" && od.name.op == "DeclareBuffer")
+            || od.name.dialect == "builtin"
+            || (od.name.dialect == "func" && od.name.op == "func")
+        {
+            continue;
+        }
+        n_total += 1;
+        if sig.len() < 40 {
+            sig.push(format!(
+                "{}@{}",
+                od.name,
+                od.loc.clone().unwrap_or_default()
+            ));
+        }
+    }
+    (n_total, sig.join(";"))
 }

@@ -35,8 +35,7 @@
 //! needs a strided COPY INPUT — the corpus copies' inputs are
 //! compact (the strides ride the VIEWS, never the copies).
 
-use crate::vpux::backend::lower_vpu2_vpuip::sw_kernel::parse_mem_perm;
-use crate::vpux::ir::types::{DimsOrder, NdType};
+use crate::vpux::ir::types::NdType;
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -334,6 +333,7 @@ fn move_view_op_to_the_front_of_copy(ctx: &mut IrContext, cast: OpId) -> Result<
 /// applyPermOnStrides): the result's memory strides = the source's
 /// memory strides permuted by mem_perm (result mem dim i reads source
 /// mem dim mem_perm[i]), the size-1 dims normalized to stride 1.
+#[allow(dead_code)]
 fn permuted_strides_type(
     src_ty: &NdType,
     out_ty: &NdType,

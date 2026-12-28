@@ -2,8 +2,6 @@
 //! handed out through zeDriverGetExtensionFunctionAddress
 //! (ze_driver.cpp:295-306 CHECK_PRIVATE_FUNCTION).
 
-use std::ffi::c_void;
-
 use crate::l0::context::Context;
 use crate::l0::graph::get_disk_cache;
 use crate::l0::handles::*;

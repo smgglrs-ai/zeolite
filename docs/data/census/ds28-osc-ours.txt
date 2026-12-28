@@ -1,4 +1,4 @@
-memref.alloc                       25456
+memref.alloc                       23175
 VPUIP.Copy                         18092
 const.Declare                      10237
 VPUIP.SubView                      9906

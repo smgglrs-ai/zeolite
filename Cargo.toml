@@ -5,6 +5,12 @@ edition = "2021"
 description = "Rust-native Intel NPU stack: /dev/accel (intel_vpu KMD) submission, workload ELF emission"
 license = "MIT"
 
+# The Kani harnesses ride `#[cfg(kani)]` (scripts/run-kani.sh builds with
+# the kani toolchain's --cfg); stable rustc doesn't know the cfg — declare
+# it so `cargo build` doesn't warn on the guarded-out proof bodies.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dependencies]
 libc = "0.2"
 

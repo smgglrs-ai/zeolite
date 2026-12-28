@@ -396,7 +396,7 @@ fn apply_c_tiling(
 /// form (VPU.ApplyTiling, tiling_general_algorithm.cpp:15-34 — the
 /// attr is REMOVED from the original before the clones are built, so
 /// no tile carries it and the pattern cannot re-fire).
-pub fn apply_tiling(
+fn apply_tiling(
     ctx: &mut IrContext,
     op: OpId,
     dim: usize,
@@ -652,6 +652,175 @@ pub fn apply_strategy_eltwise(
             Ok(ops)
         },
         &|_ctx, _clone, _tile| {},
+    )
+}
+
+/// LFM r13 — VPU.ApplyTiling's DEPTHWISE C-arm: the DW conv's OC tile
+/// slices the input's C as well (the depthwise binding in.C == out.C —
+/// backInferConvTile's per-group form; the FFN-gating [8192,16,1,1]
+/// weights class). The filter takes the OC-slice on dim 0 and the
+/// trailing OC-indexed tables their dim-0 slices — the conv C-arm's
+/// own operands, with the input C-SLICED instead of shared.
+pub fn apply_strategy_dw_conv_c(
+    ctx: &mut IrContext,
+    op: OpId,
+    n_tiles: i64,
+) -> Result<(), PassError> {
+    let input = ctx.op(op).operands[0];
+    let filter = ctx.op(op).operands[1];
+    let input_sizes = ctx.value_type(input).shape.raw().to_vec();
+    let filter_ty = ctx.value_type(filter).clone();
+    let tables: Vec<ValueId> = ctx.op(op).operands[2..].to_vec();
+    let table_tys: Vec<crate::vpux::ir::types::NdType> =
+        tables.iter().map(|&v| ctx.value_type(v).clone()).collect();
+    let mut divisors = vec![1i64; input_sizes.len()];
+    divisors[1] = n_tiles;
+    let alignment = vec![1i64; divisors.len()];
+    apply_tiling(
+        ctx,
+        op,
+        1,
+        &divisors,
+        &alignment,
+        &|ctx, tile| {
+            // operand 0: the input C-slice (offsets/shape mirror the
+            // output tile's C — the depthwise binding)
+            let mut in_sizes = input_sizes.clone();
+            in_sizes[1] = tile.shape[1];
+            let mut in_offsets = vec![0i64; in_sizes.len()];
+            in_offsets[1] = tile.offsets[1];
+            let input_v = make_tile(ctx, op, input, &in_offsets, &in_sizes)?;
+            // operand 1: the filter, OC := tile C
+            let mut f_sizes = filter_ty.shape.raw().to_vec();
+            f_sizes[0] = tile.shape[1];
+            let mut f_offsets = vec![0i64; f_sizes.len()];
+            f_offsets[0] = tile.offsets[1];
+            let filter_v = make_tile(ctx, op, filter, &f_offsets, &f_sizes)?;
+            let mut operands = vec![input_v, filter_v];
+            // the trailing OC-indexed tables (dim 0 is the OC index —
+            // the conv C-arm's own form: the tile's OC count)
+            for (i, ty) in table_tys.iter().enumerate() {
+                let mut t_sizes = ty.shape.raw().to_vec();
+                if t_sizes.is_empty() {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: "a scalar table operand under the DW conv \
+                                  tiling — no reference form"
+                            .to_string(),
+                    });
+                }
+                t_sizes[0] = tile.shape[1];
+                let mut t_offsets = vec![0i64; t_sizes.len()];
+                t_offsets[0] = tile.offsets[1];
+                operands.push(make_tile(ctx, op, tables[i], &t_offsets, &t_sizes)?);
+            }
+            Ok(operands)
+        },
+        &|ctx, clone, tile| {
+            // adjustAttrs: the rawFilterShape's OC follows the tile
+            let mut rfs = ctx
+                .get_attr(clone, "static_raw_filter_shape")
+                .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
+                .unwrap_or_else(|| filter_ty.shape.raw().to_vec());
+            if !rfs.is_empty() {
+                rfs[0] = tile.shape[1];
+                ctx.set_attr(
+                    clone,
+                    "static_raw_filter_shape",
+                    crate::vpux::ir::Attribute::IntArray(rfs),
+                );
+            }
+        },
+    )
+}
+
+/// LFM r13 — VPU.ApplyTiling's POOL W-arm: the 1x1/stride-1/unpadded
+/// NCE.MaxPool (the SDPA mask pool) — every operand takes the output
+/// tile verbatim (backInferPoolTile with kernel 1: the input tile IS
+/// the output tile).
+pub fn apply_strategy_pool_w(
+    ctx: &mut IrContext,
+    op: OpId,
+    dim: usize,
+    n_tiles: i64,
+) -> Result<(), PassError> {
+    apply_strategy_eltwise(ctx, op, dim, n_tiles)
+}
+
+/// LFM r13 — VPU.ApplyTiling's NCE.MatMul G-arm: the grouped 5-D form
+/// ([G,H,N,W,C]) tiled over the G dim — the input and the weights take
+/// the G-slice (backInferMatMulTile's per-group form: input
+/// [G,...]→[g,...], weights [G,M,K,1,1]→[g,M,K,1,1]) and the trailing
+/// G-indexed weights table its dim-0 slice.
+pub fn apply_strategy_matmul_g(
+    ctx: &mut IrContext,
+    op: OpId,
+    n_tiles: i64,
+) -> Result<(), PassError> {
+    let input = ctx.op(op).operands[0];
+    let weights = ctx.op(op).operands[1];
+    let input_sizes = ctx.value_type(input).shape.raw().to_vec();
+    let weights_ty = ctx.value_type(weights).clone();
+    let tables: Vec<ValueId> = ctx.op(op).operands[2..].to_vec();
+    let table_tys: Vec<crate::vpux::ir::types::NdType> =
+        tables.iter().map(|&v| ctx.value_type(v).clone()).collect();
+    let mut divisors = vec![1i64; ctx.value_type(ctx.op(op).results[0]).shape.raw().len()];
+    divisors[0] = n_tiles;
+    let alignment = vec![1i64; divisors.len()];
+    apply_tiling(
+        ctx,
+        op,
+        0,
+        &divisors,
+        &alignment,
+        &|ctx, tile| {
+            // operand 0: the input G-slice
+            let mut in_sizes = input_sizes.clone();
+            in_sizes[0] = tile.shape[0];
+            let mut in_offsets = vec![0i64; in_sizes.len()];
+            in_offsets[0] = tile.offsets[0];
+            let input_v = make_tile(ctx, op, input, &in_offsets, &in_sizes)?;
+            // operand 1: the weights G-slice (dim 0 IS the G index)
+            let mut w_sizes = weights_ty.shape.raw().to_vec();
+            w_sizes[0] = w_sizes[0] / n_tiles;
+            let mut w_offsets = vec![0i64; w_sizes.len()];
+            w_offsets[0] = tile.offsets[0];
+            let weights_v = make_tile(ctx, op, weights, &w_offsets, &w_sizes)?;
+            let mut operands = vec![input_v, weights_v];
+            // the trailing table ([G,M,1,1,4] — dim 0 IS the G index):
+            // the G-slice mirrors the output tile's G offset directly
+            for (i, ty) in table_tys.iter().enumerate() {
+                let mut t_sizes = ty.shape.raw().to_vec();
+                if t_sizes.is_empty() {
+                    return Err(PassError {
+                        pass: PASS,
+                        message: "a scalar table operand under the MatMul \
+                                  G tiling — no reference form"
+                            .to_string(),
+                    });
+                }
+                t_sizes[0] = t_sizes[0] / n_tiles;
+                let mut t_offsets = vec![0i64; t_sizes.len()];
+                t_offsets[0] = tile.offsets[0];
+                operands.push(make_tile(ctx, op, tables[i], &t_offsets, &t_sizes)?);
+            }
+            Ok(operands)
+        },
+        &|ctx, clone, tile| {
+            // adjustAttrs: the rawFilterShape's G follows the tile
+            let mut rfs = ctx
+                .get_attr(clone, "static_raw_filter_shape")
+                .and_then(|a| a.as_int_array().map(|a| a.to_vec()))
+                .unwrap_or_else(|| weights_ty.shape.raw().to_vec());
+            if !rfs.is_empty() {
+                rfs[0] = tile.shape[0];
+                ctx.set_attr(
+                    clone,
+                    "static_raw_filter_shape",
+                    crate::vpux::ir::Attribute::IntArray(rfs),
+                );
+            }
+        },
     )
 }
 

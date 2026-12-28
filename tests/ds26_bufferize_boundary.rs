@@ -49,7 +49,7 @@ fn bufferize_boundary_characterization() {
     // ngraph passes normalize the attr forms the IE pipeline reads
     // (e.g. the Broadcast mode's Enum-printed form)
     zeolite::vpux::frontend::ngraph_passes::run_ngraph_passes(&mut model).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
 
@@ -79,7 +79,7 @@ fn bufferize_boundary_characterization() {
         .run(&mut ctx, &pc)
         .expect("ConvertLayers2VPU");
     let mut hw_failed: Vec<String> = Vec::new();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         if let Err(err) = e.run(&mut ctx, &pc) {
             hw_failed.push(format!("{}: {}", err.pass, err.message));
         }

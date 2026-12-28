@@ -68,7 +68,7 @@ fn run_front_chain(name: &str) -> (IrContext, IeModule<'static>) {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
     let model = read_model(&xml, &bin).expect("read_model");
-    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn Pass>> = vec![
@@ -140,7 +140,7 @@ fn run_front_chain(name: &str) -> (IrContext, IeModule<'static>) {
     for mut s in stages.drain(..) {
         s.run(&mut ctx, &pc).unwrap();
     }
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -189,7 +189,7 @@ fn task_segments(
 #[test]
 fn zdec11_wlm_state() {
     std::fs::create_dir_all("/tmp/opencode").unwrap();
-    let dir = corpus_dir().join("corpus");
+    let _dir = corpus_dir().join("corpus");
     let (mut ctx, _module) = run_front_chain("zdec2");
     let pc = PassContext::default();
     let mut out = String::new();
@@ -351,7 +351,7 @@ fn zdec11_wlm_state() {
 /// THE FULL-BLOB DIFF (the mission gate, probe form at this HEAD).
 #[test]
 fn zdec11_the_full_blob_diff() {
-    let dir = corpus_dir().join("corpus");
+    let _dir = corpus_dir().join("corpus");
     let (mut ctx, module) = run_front_chain("zdec2");
     let pc = PassContext::default();
     for entry in build_vpuip_default_hw_pipeline_40xx(&Arch40xxDefaultHwOptions::default()) {

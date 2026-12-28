@@ -648,6 +648,8 @@ pub type MemStrides = Vec<Bit>;
 /// VPU::MemoryKind — the memory-space enum
 /// (tblgen/vpux/compiler/dialect/VPU/types.td def VPU_MemoryKind).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+// the .td spellings (CMX_NN...) kept verbatim
+#[allow(non_camel_case_types)]
 pub enum MemoryKind {
     DDR,
     CMX_NN,
@@ -1679,6 +1681,39 @@ impl NdType {
     /// getTotalAllocSize .count() — total size in bytes (type_interfaces).
     pub fn total_alloc_size(&self) -> Byte {
         ((self.total_size_bits() + 7) / 8) as Byte
+    }
+
+    /// MemRefNDTypeInterface::getTotalAllocSize
+    /// (core/interfaces/type_interfaces.cpp:588-655) — the STRIDE-SPAN
+    /// allocation size: the window's REACH in its backing buffer,
+    /// `elem + Σ (dim[i] − 1) · memStride[i]` in bits, byte-aligned.
+    /// This is the form `VPUIP::getRequiredCMXSize` sums (utils.cpp:
+    /// 2384 → VPU::getRequiredCMXSize → getTotalAllocSize): a strided
+    /// view type counts its full span, not the compact shape product.
+    /// The arms this substrate never models stay unexercised and
+    /// recorded: the MemRefAttr allocSize override (:595-600), the
+    /// dynamic-shape bounds re-derivation (:608-620), the sparsity-
+    /// compression / swizzling / compression-state adjustments
+    /// (:644-662). The rank-0 arm (:604-606) is carried; a 0-extent
+    /// dim returns 0 (:635-637); a 0 major-most stride (a broadcast
+    /// view) leaves the size 0 (:631-641 — the `if` never runs).
+    pub fn total_alloc_size_span(&self) -> Byte {
+        if self.shape.rank() == 0 {
+            return (((self.elem_type.bit_width() as i64) + 7) / 8) as Byte;
+        }
+        let mem_shape = self.mem_shape();
+        let mem_strides = self.get_mem_strides();
+        if mem_strides.is_empty() || mem_strides[0] == 0 {
+            return 0;
+        }
+        let mut span_bits = self.elem_type.bit_width() as i64;
+        for (i, &d) in mem_shape.iter().enumerate() {
+            if d == 0 {
+                return 0;
+            }
+            span_bits += (d - 1) * mem_strides[i];
+        }
+        ((span_bits + 7) / 8) as Byte
     }
 
     /// getCompactAllocSize — compact allocation size in bytes

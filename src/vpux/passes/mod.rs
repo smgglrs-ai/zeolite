@@ -32,6 +32,7 @@
 
 use crate::vpux::ir::{IrContext, OpName};
 
+pub mod adapt_odu_permute;
 pub mod adapt_shapes_for_scale_shift;
 pub mod adjust_convolution_input_shape;
 pub mod adjust_convolution_weights;
@@ -41,17 +42,77 @@ pub mod adjust_layouts;
 pub mod batch_op_processing;
 pub mod broadcast_input_for_add;
 pub mod canonicalizer;
+pub mod const_transforms;
 pub mod conversion;
 pub mod convert_batched_layer_to_1n;
+pub mod convert_bilinear_to_strided_concat_and_conv;
 pub mod convert_branches_concat_to_conv;
 pub mod convert_broadcast_to_tile;
 pub mod convert_fc_to_conv;
 pub mod convert_gqa_to_attention_dma;
+pub mod convert_groupconv_to_conv;
+pub mod convert_grouptransposedconv_to_groupconv;
+pub mod convert_grouptransposedconv_to_transposedconv;
 pub mod convert_nce_ops_to_4d;
+pub mod convert_nearest_to_broadcast_or_strided_concat;
+pub mod convert_negative_pad_to_slice;
+pub mod convert_non_constant_pad_to_slice_and_concat;
+pub mod convert_pad_to_concat;
+pub mod convert_paddings_to_floor_mode;
 pub mod convert_precision_to_fp;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A): the
+// buildConvertToEfficientOps small conversions — the Split-then-Concat
+// round trip that only re-associates dims (pipelines.cpp:488)
+pub mod convert_split_concat_to_affinereshape;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 2): the two-Multiply
+// associativity rewrite (pipelines.cpp:480 — the reference's own NOTE
+// declares it runs after IE.convert-divide-to-multiply)
+pub mod reassociate_multiply;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 3): the DepthToSpace/ScaleShift
+// swap (pipelines.cpp:505 — the td name SwapD2SAndScaleShift)
+pub mod swap_d2s_scale_shift;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 4): the DepthToSpace/ScaleShift
+// swap's small sibling — the Pad/Transpose swap (pipelines.cpp:492,
+// the td name SwapPadLayer)
+pub mod swap_pad;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 5): the GRN -> NormalizeL2
+// rewrite (pipelines.cpp:494, the td name convert-grn-to-normalizel2)
+pub mod convert_grn_to_normalize_l2;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK A 6): the Subtract -> Add/DW-conv
+// rewrite (pipelines.cpp:482; the cpp kept its historical
+// convert_subtract_to_negative_add.cpp filename)
+pub mod convert_subtract_to_negative_add;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 1): the Concat-of-Transposes
+// swap (pipelines.cpp:483 — the buildConvertToEfficientOps member; the
+// pass ALSO runs at buildAdjustLayoutPipeline :226, still a gap there)
+pub mod swap_transpose_with_concat;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 2): the option-gated D2S ->
+// TransposedConv conversion (pipelines.cpp:501-503;
+// enableD2SToTransposedConvConversion defaults TRUE under the NPU40XX
+// DefaultHW — the golden-config resolution recorded in the module doc)
+pub mod convert_d2s_to_transpose_conv;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 3): the INDEX-mode Reverse ->
+// H*W depthwise GroupConvolution rewrite (pipelines.cpp:505 — the
+// buildConvertToEfficientOps TAIL member)
+pub mod convert_reverse_to_dw_conv;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 4): the GatherElements -> Gather
+// pair (pipelines.cpp:480 — the chunked flat-Gather form + the Tile
+// pattern)
+pub mod convert_gather_elements_to_gather;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 5): the Interpolate/Roll spatial
+// transposes (pipelines.cpp:481 — the non-spatial interpolation into
+// the H/W frame + the SEPtrs-gated roll transpose + the slice-concat
+// decompose)
+pub mod convert_to_spatial_op;
+// PASS-COVERAGE ROUND 4 (UNIT-BLOCK B 6): the Divide -> Multiply pair
+// (pipelines.cpp:474 — the builder's FIRST member: the const inverse,
+// the FQ-backed re-FQ, the DQ-backed rescaled-quant chain, the
+// non-const Divide(1, x) form)
+pub mod convert_divide_to_multiply;
 // GQA2 RECONCILE: member 89 — the si64->si32 boundary pass (new module,
 // the shared convert_op_types machinery in convert_precision_to_fp)
 pub mod convert_const_dynamic_dequantize_to_dequantize;
+pub mod convert_depth2space;
 pub mod convert_dq_raw_data_type_to_quantized;
 pub mod convert_dynamic_dequantize_to_fakequantize;
 pub mod convert_precision_to_i32;
@@ -60,8 +121,10 @@ pub mod dequantize_const;
 // LUT (:70) + the MixedFloatInQuantWeights mixed-precision arm (:72)
 pub mod convert_scaleshift_to_depthwise;
 pub mod convert_scatter;
+pub mod convert_space2depth;
 pub mod convert_to_mixed_precision;
 pub mod convert_to_palletization_lut;
+pub mod convert_transposedconv_to_conv;
 pub mod convert_weights_to_i8;
 // MILE-9 DSIE: the Deq propagation ENABLER (:53 — moves the Dequantize
 // below the weight-side AffineReshape so the absorption can match)
@@ -77,6 +140,7 @@ pub mod convert_reorder_to_permute_quantize;
 pub mod convert_shape_to_4d;
 pub mod convert_to_mem_permute;
 pub mod convert_to_scale_shift;
+pub mod convert_upsampling_to_strided_concat;
 pub mod decompose_attention;
 pub mod drivers;
 pub mod expand_activation_channels;
@@ -93,10 +157,13 @@ pub mod handle_large_kernels;
 pub mod group_query_attention_decomposition;
 pub mod ie;
 pub mod initial_low_precision_transformations;
+pub mod insert_reorder_before_concat;
+pub mod legalize_dilated_conv;
 pub mod legalize_nd_mempermute;
 pub mod mem_permute_processing;
 pub mod merge_parallel_fully_connected;
 pub mod move_permute_post_eltwise;
+pub mod optimize_op_slice;
 pub mod optimize_reduce_ops_with_mem_permute;
 pub mod optimize_reorders;
 pub mod optimize_slice_expand;
@@ -110,12 +177,18 @@ pub mod resolve_scatter_update_by_transpose;
 pub mod resolve_strided_slice;
 pub mod shrink_matmul_groups;
 pub mod split_fake_quant;
+pub mod swap_convert_with_reshape_kind_ops;
 pub mod swap_convert_with_sw_op;
 pub mod swap_operations;
+pub mod swap_operations_with_gather_and_slice;
 pub mod swap_view_op_and_clamp;
 pub mod transpose_to_permute_cast;
+// LFM ROUND-16: the mask-window marshalling root's own member (IE 205
+// — the SliceUpstreamWithAffineReshape firing on the [69] restore
+// chain; round 15's BT-42 stop's owner)
 pub mod unroll_fully_connected;
 pub mod unroll_group_quantize;
+pub mod upstream_slice;
 // MNIST2 RECONCILE: the net-user-type boundary restoration (IE member
 // 90 — the mnist input/output Convert pair's owner)
 pub mod use_user_precision;

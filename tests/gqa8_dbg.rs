@@ -29,14 +29,14 @@ fn emit_gqa_ctx() -> (zeolite::vpux::ir::IrContext, IeModule<'static>) {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in stages() {
         s.run(&mut ctx, &pc).unwrap();
     }
     ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -58,14 +58,14 @@ fn gqa8_expand_spaces() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in stages() {
         s.run(&mut ctx, &pc).unwrap();
     }
     ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -78,7 +78,7 @@ fn gqa8_expand_spaces() {
     // expanded buffers (loc expand_copy / expand_subview / the allocs)
     use zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx;
     use zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions;
-    use zeolite::vpux::backend::BackendEntry;
+
     use zeolite::vpux::ir::OpName;
     // bisect mode (GQA8_BISECT=1): after EVERY tail entry, print the
     // pad_filter expanded-buffer mem kind (the alloc feeding the

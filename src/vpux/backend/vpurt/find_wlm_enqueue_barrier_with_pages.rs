@@ -42,7 +42,7 @@
 //! operand-segment churn in the barrier analyses; the serialization
 //! (elf_out) resolves it. Recorded judgment, byte gate arbitrates.
 
-use crate::vpux::core::barrier_info::{get_executor_kind, BarrierInfo};
+use crate::vpux::core::barrier_info::BarrierInfo;
 use crate::vpux::core::execution_group_analysis::ExecutorKind;
 use crate::vpux::ir::{IrContext, OpId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
@@ -311,7 +311,7 @@ impl Pass for FindWlmEnqueueBarrierWithPagesPass {
             > = std::collections::BTreeMap::new();
             let mut enqueue_barrier_per_task: Vec<Option<usize>> = Vec::with_capacity(num_tasks);
             for task_ind in 0..num_tasks {
-                let task_op = barrier_info.get_task_op_at_index(module, task_ind);
+                let _task_op = barrier_info.get_task_op_at_index(module, task_ind);
                 // :3511 — the handler's getTaskQueueType (:344-352): the
                 // BarrierInfo MAP lookup FIRST, and when the map does not
                 // know the queue (SHAVE_ACT with fifo-per-engine off, or
@@ -501,7 +501,7 @@ mod tests {
 
             // 3 DMA tasks: the start SyncDMA, the input copy, the result
             let t0 = build_task_op(b.ctx(), body, "NNDMA", vec![], vec![start_val]);
-            let t1 = build_task_op(b.ctx(), body, "NNDMA", vec![start_val], vec![in_val]);
+            let _t1 = build_task_op(b.ctx(), body, "NNDMA", vec![start_val], vec![in_val]);
             let t2 = build_task_op(b.ctx(), body, "NNDMA", vec![in_val], vec![]);
             let _ = (t0, t2, net_input);
 

@@ -27,7 +27,7 @@
 //! corpus graph — their patterns are translated but unexercised.
 
 use crate::vpux::ir::rewriter::{PatternRewriter, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
 use crate::vpux::ir::{IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
 use crate::vpux::passes::ie::func_bodies;
@@ -1204,6 +1204,7 @@ impl Pass for AdjustForOptimizedLayersPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::types::{Dim, MemoryKind};
     use crate::vpux::ir::OpBuilder;
 

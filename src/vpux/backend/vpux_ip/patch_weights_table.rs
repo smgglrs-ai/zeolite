@@ -438,6 +438,11 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     // config — auto_padding_utils.cpp:66-82), one cluster, offsets [0]
     let oc_count = num_entries / NUM_ELEM_PER_OC;
     let compression_was = compression.is_some();
+    // LFM ROUND 21 (the CSE identity): the transform's params are
+    // captured BEFORE the arm consumes the numElems vec — the chain
+    // key embeds them (the reference's ContentAttr carries the
+    // SparsityCompressionAttr, numElems + alignment together)
+    let compression_key: Option<Vec<i64>> = compression.clone();
     if let Some(num_elems) = compression {
         // the compression arm (:308-337): the per-OC align'd steps
         let mut ptr_offset: i64 = 0;
@@ -528,18 +533,91 @@ fn patch_task(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
     if let Some(key) = ctx.get_attr(table_const, "swizzlingKey").cloned() {
         ctx.set_attr(new_const, "swizzlingKey", key);
     }
-    // THE CSE KEY (mile-34): the reference's patch product carries a
-    // real ContentAttr (the source chain + the RelocateWeightsTable
-    // transform) — two tasks patching the SAME shared source with the
-    // same relocate parameters produce IDENTICAL ContentAttrs, and the
-    // hardware-adaptation canonicalizer's OperationFolder MERGES them
-    // (pipelines.cpp:38-39/:46 — the [2,128]/[2,1152] MatMul tables:
-    // the reference's ONE shared patched const fetched by ~26 per-layer
-    // DMAs). This substrate's key is the structural fnv over the
-    // patched bytes (content_attr_of's DENSE-ATTR regime) — stamped
-    // as `content` so the folder sees it; `content_bytes` stays for
-    // the byte-window consumers.
+    // THE CSE IDENTITY (mile-34 → LFM ROUND 21): the reference's patch
+    // product carries the COMPOSED ContentAttr —
+    // `cstOp.getContentAttr().transform().relocateWeightsTablePointers(
+    // weightsPtrPerCluster, sparsityPtr, ShapeRef(offsets),
+    // weightTableSize, weightsElemBitSize, weightsCompression,
+    // channelOffset, originalOC)` (patch_weights_table.cpp:145-152) —
+    // and the OperationFolder merges on the FULL-CHAIN equality (the
+    // ContentAttr's base + every transform's params), NOT on the
+    // materialized bytes: two products over the same source with the
+    // same relocate params merge (the golden's shared tables), while
+    // two products whose CHAINS differ never merge even when their
+    // patched bytes coincide (the golden's SDPA class carries 8
+    // distinct tables over 6 byte-classes — byte-equal slots at
+    // distinct pool positions, the r20 pool decode's own evidence).
+    // The mile-34 byte-fnv key (the patched bytes as `content`)
+    // over-merged that class (ours 3 vs the golden's 8 on the LFM
+    // graph). The chain key = the source's IDENTITY (its recorded
+    // fold chain, or — for a chainless fusion product — its BYTE
+    // identity: the reference's own OperationFolder has already CSE'd
+    // byte-equal fused sources by the time PatchWeightsTable runs, so
+    // they are ONE source in the chain composition —
+    // content_identity_of's form; the DS golden's ONE 6,144-B table
+    // fetched by ~26 per-layer DMAs, the mile-34 pin) + the relocate
+    // params; `content` stays as the payload bytes for the
+    // byte-window consumers (the same form the fold products carry).
+    //
+    // LFM ROUND 29 (the temporal-conv kernel class): the byte base
+    // covers the source's FULL payload, never the patch window alone.
+    // The r21 windowed form (`num_entries * 4`) equals the full
+    // payload for every STANDALONE-table source (the DS SDPA tables,
+    // the [8192,1,1,4] windows — their extent IS the patch window),
+    // so this is the same key there; but for a FUSED [table][data]
+    // source it must cover the data section too — the reference's
+    // identity is the whole fuse composition (`ContentAttr::fuse`
+    // composes the weights' ContentAttr inside), and the windowed key
+    // merged the LFM layers 6/9 temporal blobs onto 13/15's: the
+    // shared placeholder-table bytes + the schedule's equal CMX
+    // addresses made the identities equal while the KERNEL sections
+    // differed (the golden's 10 distinct kernel hashes vs ours 8, the
+    // two blobs' readers re-pointed at the surviving product).
+    //
+    // LFM ROUND 33 (the one-table residue, −32,768 B): the base key
+    // PREFERS the source's RECORDED CHAIN (content_attr_of — the
+    // folder's own ContentAttr-equality key) and falls back to the
+    // byte identity ONLY for chainless sources. The reference's
+    // product identity is the SOURCE'S FULL CONTENTATTR with the
+    // relocate transform appended (patch_weights_table.cpp:145-153),
+    // and the OperationFolder merges products on the FULL-CHAIN
+    // equality — two sources whose PATCHED WINDOWS are byte-equal but
+    // whose chains differ NEVER merge in the reference: the golden's
+    // [2048,1,1,4] population is 40 consts (10 plain conv tables +
+    // 30 FFN SubView products) including the weightsPtr=98304 PAIR —
+    // cst_2946 (the plain [2048] conv table shared by the
+    // {L0.M2, L1.M3, L4.M3, L15.M3} chains) AND cst_2974 (the
+    // layers.15.feed_forward table as SubView<[0,0,0,0],[2048,1,1,4]>
+    // of its [8192,1,1,4] base — same serialized 32,768-B bytes, a
+    // DISTINCT ContentAttr chain). The byte-only key merged the pair
+    // (ours 39 consts, 3,112 pool slots vs the golden's 40/3,113 —
+    // the missing early-copy slot at pool 1,311,232); the chain arm
+    // restores the reference's partition. The chainless arms keep the
+    // recorded behavior: the DS golden's ~26-reader fused table (the
+    // r21 pin — fused sources carry no content_attr) and the LFM
+    // temporal-kernel blobs (r29: the full-payload byte window).
+    let base_key = crate::vpux::passes::canonicalizer::content_attr_of(ctx, table_const)
+        .or_else(|| {
+            crate::vpux::passes::canonicalizer::content_identity_of(ctx, table_const, usize::MAX)
+        })
+        .unwrap_or_else(|| Attribute::Opaque(format!("op{}", table_const.0)));
+    // THE SIZE TERM: the reference's `weightsTableSize` param is the
+    // STANDALONE table's own extent (getWeightTableSize's unfused arm
+    // — the type's total size); this substrate's fused-blob arithmetic
+    // (`weights_ptr − base_offset`) is per-layer-distinct bookkeeping
+    // that does not shape the product (the patch extent is
+    // `num_entries` words either way — the DS layers 0+27 pair: equal
+    // 4,096-B products, equal params, distinct fused-root offsets).
+    // The key carries the EFFECTIVE extent (the words actually
+    // patched), restoring the reference's merge semantics.
+    let patched_extent = num_entries * 4;
+    let identity = Attribute::Opaque(format!(
+        "{base_key:?}|relocate_weights_table::ptr={weights_ptr_val},sparsity={sparsity_ptr},\
+         size={patched_extent},bits={weights_elem_bit_size},comp={compression_key:?},\
+         align={alignment},ch=0,oc=0"
+    ));
     ctx.set_attr(new_const, "content", Attribute::Bytes(shared));
+    ctx.set_attr(new_const, "content_attr", identity);
     let old_result = ctx.op(table_const).results[0];
     let new_result = ctx.op(new_const).results[0];
     // cstLoadOp->setOperand(0, newConstOp.getOutput())
@@ -850,6 +928,60 @@ mod tests {
     #[test]
     fn is_a_named_pass() {
         assert_eq!(PatchWeightsTablePass.name(), PASS);
+    }
+
+    /// LFM ROUND 29 (the temporal-conv kernel class): the patch
+    /// product's byte base covers the source's FULL payload. Two
+    /// fused [table][kernel] sources sharing the placeholder-table
+    /// bytes (the first 32,768 B) but carrying DIFFERENT kernels must
+    /// key differently — the r21 windowed form (`num_entries * 4`)
+    /// made their identities equal and the OperationFolder merged the
+    /// LFM layers 6/9 temporal blobs onto 13/15's (the golden's 10
+    /// distinct kernel hashes vs ours 8). For a STANDALONE-table
+    /// source the full payload IS the patch window, so the key is
+    /// unchanged there (the DS SDPA class).
+    #[test]
+    fn the_patch_identity_covers_the_full_fused_source() {
+        let (mut ctx, body) = module_with_func();
+        let (a, b) = {
+            let mut b = crate::vpux::ir::OpBuilder::new(&mut ctx);
+            let ty = NdType::new(
+                Shape(vec![1, 1, 1, 128]),
+                DimsOrder::NCHW,
+                ElemType::F16,
+                MemoryKind::DDR,
+            );
+            let a = b.create(
+                OpName::new("const", "Declare"),
+                vec![],
+                vec![ty.clone()],
+                body,
+            );
+            let c2 = b.create(OpName::new("const", "Declare"), vec![], vec![ty], body);
+            // the shared 32-word table section, different kernel tails
+            let mut pa = vec![0x11u8; 32 * 4];
+            pa.extend(vec![0xAAu8; 64]);
+            let mut pb = vec![0x11u8; 32 * 4];
+            pb.extend(vec![0xBBu8; 64]);
+            b.ctx()
+                .set_attr(a, "content", crate::vpux::ir::Attribute::Bytes(pa.into()));
+            b.ctx()
+                .set_attr(c2, "content", crate::vpux::ir::Attribute::Bytes(pb.into()));
+            (a, c2)
+        };
+        let full_a =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, a, usize::MAX)
+                .unwrap();
+        let full_b =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, b, usize::MAX)
+                .unwrap();
+        assert_ne!(full_a, full_b, "different kernels must key differently");
+        // the windowed form (the r21 key) — what over-merged the class
+        let win_a =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, a, 32 * 4).unwrap();
+        let win_b =
+            crate::vpux::passes::canonicalizer::content_identity_of(&mut ctx, b, 32 * 4).unwrap();
+        assert_eq!(win_a, win_b, "the windowed key cannot see the kernel tail");
     }
 
     #[test]

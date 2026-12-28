@@ -262,11 +262,24 @@ impl<'m, 'a> ShapeEval<'m, 'a> {
         let axis = axis as usize;
         let outer: i64 = data.shape[..axis].iter().product();
         let inner: i64 = data.shape[axis + 1..].iter().product();
-        let idx_count = idx.iter().map(|&d| d.max(0)).product::<i64>();
+        let idx_count = idx.len() as i64;
         let mut shape = data.shape[..axis].to_vec();
         shape.extend_from_slice(&indices.shape);
         shape.extend_from_slice(&data.shape[axis + 1..]);
         let data_len = (outer * data.shape[axis] * inner) as usize;
+        // gather.hpp:42-48 — the negative-index wrap + the zero-filled
+        // out-of-bound read (the ngraph_passes::gather twin)
+        let dim = data.shape[axis];
+        let norm_idx = |mut i: i64| -> Option<i64> {
+            if i < 0 {
+                i += dim;
+            }
+            if i < 0 || i >= dim {
+                None
+            } else {
+                Some(i)
+            }
+        };
         match &data.data {
             EvalData::Ints(v) => {
                 if data_len != v.len() {
@@ -280,7 +293,11 @@ impl<'m, 'a> ShapeEval<'m, 'a> {
                 for o in 0..outer {
                     for &i in idx {
                         for n in 0..inner {
-                            out.push(v[((o * data.shape[axis] + i.max(0)) * inner + n) as usize]);
+                            let e = match norm_idx(i) {
+                                Some(i) => v[((o * dim + i) * inner + n) as usize],
+                                None => 0,
+                            };
+                            out.push(e);
                         }
                     }
                 }
@@ -301,7 +318,11 @@ impl<'m, 'a> ShapeEval<'m, 'a> {
                 for o in 0..outer {
                     for &i in idx {
                         for n in 0..inner {
-                            out.push(v[((o * data.shape[axis] + i.max(0)) * inner + n) as usize]);
+                            let e = match norm_idx(i) {
+                                Some(i) => v[((o * dim + i) * inner + n) as usize],
+                                None => 0.0,
+                            };
+                            out.push(e);
                         }
                     }
                 }

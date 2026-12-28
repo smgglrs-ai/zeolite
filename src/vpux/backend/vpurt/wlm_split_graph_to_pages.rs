@@ -80,7 +80,7 @@ pub fn order_execution_tasks_and_barriers(
     let mut front: Vec<(
         crate::vpux::core::execution_group_analysis::TaskQueueType,
         usize,
-    )> = task_op_queues.iter().map(|(t, v)| (*t, 0usize)).collect();
+    )> = task_op_queues.iter().map(|(t, _v)| (*t, 0usize)).collect();
     let mut new_task_order: Vec<usize> = Vec::new();
     let mut new_barrier_order: Vec<usize> = Vec::new();
     let mut new_barrier_order_set: std::collections::BTreeSet<usize> =
@@ -459,7 +459,7 @@ impl Pass for WlmSplitGraphToPagesPass {
                 barrier_to_page[bar_ind] = page_ind;
                 barriers_in_page += 1;
             }
-            let page_count = page_ind + 1;
+            let _page_count = page_ind + 1;
 
             // initializeTaskToPageAssignment (:302-341) — task page =
             // max(wait-barrier page, previous task's page on the same

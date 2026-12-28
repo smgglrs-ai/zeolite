@@ -233,7 +233,7 @@ pub unsafe extern "C" fn vclCompilerGetProperties(
 pub unsafe extern "C" fn vclQueryNetworkCreate(
     compiler: vcl_compiler_handle_t,
     desc: vcl_query_desc_t,
-    query: *mut vcl_query_handle_t,
+    _query: *mut vcl_query_handle_t,
 ) -> vcl_result_t {
     // vcl_bridge.cpp:232-262
     let p_compiler = &*(compiler as *const CompilerL0);

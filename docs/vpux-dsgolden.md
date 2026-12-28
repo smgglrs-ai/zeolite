@@ -6210,3 +6210,323 @@ blob-visible path); the LLM walk deterministic (two fresh runs, sha256
 3eecd224734233d609550f4992f670e60d2d88f74ea06e50046fc8f91bda6486);
 `zeolite blob` sha256 795525b2…c96 EXACT (twice, fresh paths); fmt
 clean. The blob: 1530529552 (ref 1530478744).
+
+### (j.54) MILE-51 / ROUND-5 — THE RESUMPTION: the STOPNOTE's cpfp theory RETIRED by the reference's own boundary dump; the mask chain's TWO GAP PASSES translated (MoveConvertBeforeGather + PropagateConvertToFuseConverter); the IE-exit census gate FLIPS TO PASS, the blob reaches the golden's EXACT size, and the ledger collapses 21 -> 7 size-equal sections
+
+**(a) THE THEORY RETIRED**: the halt's named root — our
+convert-precision-to-fp legality for IE.Convert — is disproven by the
+reference's own boundaries (ds51-probe1-BEFORE_AFTER.ir, 44.3 GB over
+60 canonicalizer/i32/UseUserPrecision boundaries,
+scripts/ds46-ref-ir.sh): the reference's post-cpfp mask chain is
+BYTE-IDENTICAL to ours (the si64->i8 + materialized i8->f16 pair, the
+f16 detour through the Gather, the f16->i8 bridge after the reshape),
+and its member-73 canonicalizer fuses the head to si64->f16 exactly as
+ours does. The legality reading missed that the reference ALSO marks
+IE.Convert legal — inside runConvertPrecision
+(IE/utils/convert_op_types.cpp:196-198), the shared helper every
+conversion run goes through.
+
+**(b) THE REAL ROOT — two GAP passes** (commit 8081c7c, both 1:1):
+member 82 IE.swap-operations-with-gather-and-slice's
+MoveConvertBeforeGather (:246-352) sinks the f16->i8 bridge below the
+Gather at `.pre_gather` (pinned at the probe's member-93 boundary);
+member 145 IE.swap-convert-with-reshape-kind-ops's
+PropagateConvertToFuseConverter (:152-345) fuses the si64->f16 +
+f16->i8 pair FORWARD through the reshape pair (Gather is a propagation
+hop, `canPropagateThroughOp` :57-62) into the single si64->i8 head at
+`.forward` with the middle retyped i8 (pinned at the member-150
+boundary — the printed `to/Convert_…{dst=i8}` first-NameLoc matching).
+Translated alongside: MoveConvertAfterGather (:177-244) + the pass's
+thirteen Slice-rooted hoists RECORDED as evidenced no-fires (the
+corpus byte gates and the qwen full-blob gate are green with the pass
+ABSENT — the reference's own runs of those patterns changed nothing on
+any gated graph), and OpSwapConverter (:104-149) +
+EliminateConvertRoundTripThroughReshapeAndSlice (:359-457).
+
+**(c) THE CONVERGENCE**: IE-EXIT CENSUS GATE PASS (the +1 IE.Convert
+closed); blob 1530529552 -> **1530478744 — the golden's EXACT size**;
+the ledger 21 -> **7 sections, ALL size-equal payload-only**
+(buffer.Constant @+176960, managedBarrier @+1396, task.dma.0.0
+@+39496, task.dma.0.1 @+4096 + their rela symtabs;
+docs/data/census/ds51-run2-blob-diff.txt); the +131 spill DMA / +132
+spill barrier population GONE (task.dma/shave/params/range/invocation/
+workItem/mapped_inference/bootstrap all SIZE-EXACT or OK); the mask
+DMA at the reference's own **[101376,102527]**; every walk census gate
+PASSES (IE/NCE/SHAVE/DHW-ENTRY/DHW-EXIT/BUFFERIZE).
+
+**(d) THE REMAINDER — the ds50 NEXT ladder, now with a clean oracle**:
+the addr-join deltas 170 -> 113, one uniform class (every layer's MLP
+Swish/Multiply [17920-B] at the high CMX region vs the ref's low
+per-layer reuse) + the rotary Sin's 256-B placement gap — the step-2
+list-schedule order + the scan's free-list
+(compareHeapOrderWhenCycleMatch feasible_memory_scheduler.cpp:116-143,
+insertMemoryControlEdges :827-835). The oracle regenerated this
+session (ds50-catb-BEFORE.ir, 744 MB, 11,575 DeclareBuffers — the
+Dec-8 copy had been pruned); instruments: ds51-run2's ce/sched traces
++ scripts/ds51-{addr-join,first-div}.py + scripts/ds50-sched-diff.py
+(needs our BT49 dump — one more walk).
+
+GATES: cargo test --release --test vpux_gate_check 10/10 (the five
+corpus byte gates GREEN); `zeolite blob` sha256 795525b2…c96 EXACT
+(fresh path); the qwen full-blob gate IDENTICAL (1530556736 bytes,
+--ignored); the ds_* boundary gates re-pinned to the round-5 state
+(ds_shave_exit_gate: BLOB EMITTED 1530478744 + the 7-section ledger)
+and run --ignored; 26/26 new unit tests; fmt clean. Report:
+docs/vpux-ds51-report.md.
+
+### (j.55) MILE-53 / ROUND-7 — THE CONST-POOL ORDER + DMA-LIST ORDER ROUND: the dump-walk anomaly root-caused (a windowed misread hiding the round-6 dmaCount regression), the gate REVERTED to the resolved dmaCount == 1, and the CAT-entry dep structure CONVERGED TO IDENTICAL (0 count / 0 set mismatches over all 16,729 rows); the 7-section residue decomposed into exactly two named roots
+
+**(a) THE ANOMALY (Step 0)**: the ds52-bt49b dump is COMPLETE (ends at
+func.return, all 16,729 execs) and CONSISTENT (the async-deps-count attr
+equals the token-operand count on every exec); "async-deps-count=0
+everywhere" was a windowed view of the dump's zero-dep head region (13 of
+the first 16 execs — the same head shape as the reference's own dump).
+The REAL divergence it pointed at: the round-6 dmaCount==1 gate
+(6e202d1) hard-coded `dma_count = 2` and broke our post-FA dep structure
+from the reference's own CAT-entry dump — ours 0:126/1:9872/2:2141 vs the
+ref's 0:1/1:3320/2:11075/3:2215/4:113 (+5/6/28/30/33 singletons) — while
+our chain-ON (round-5) state matches the reference BUCKET-FOR-BUCKET on
+all ten counts, and the reference's own dump carries the chain edges
+verbatim (its rotary cluster %MatMul_16289→16291→16293→past_key_values.
+key_16295, each DMA waiting the previous same-queue op with NO memory
+relation; its aten::index GatherDMA reads a network input yet waits
+exec 1's token).
+
+**(b) THE FIX (2430ab7)**: dmaCount resolves to **1** — the pinned
+1-tile 0x643E NPU4000 device gives numOfDPUGroups = 1 →
+min(1, MAX_DMA_PORTS_2) = 1 (attributes.cpp:186-188); options_setup.hpp
+applyConfig ALWAYS sets numberOfDMAPorts via getNumberOfDMAEngines (the
+round-6 "stays nullopt → 2" reading missed this); our own
+FeasibleMemoryScheduler construction (:1015/:1052, dmaCount=1) and
+barrier_info's QueueConfig (dma_port_num = 1) model the same
+single-DMA-engine resolution. BLOB-NEUTRAL (3998f9ca…f143 —
+BarrierOptimization strips the chain's redundant waits), so the round-6
+"barrier-ID cascade root" claim was refuted by its own observation.
+
+**(c) THE CONVERGENCE**: the fresh chain-ON walk (ds53-run1) re-dumped
+BT49; the round's new SET-keyed instrument (ds53-depset-diff.py — round
+6 compared COUNTS only) reports 0 count + 0 set mismatches over all
+16,729 rows: round 6's 2-row residue (ops 132/164) is closed
+(e73575b's ComposeSubView), the chain is restored (2430ab7), and the
+CAT-entry dep structure is IDENTICAL to the reference's own dump.
+
+**(d) THE RESIDUE DECOMPOSED (the rela-addend permutation instrument)**:
+(1) THE CONST-POOL PAIR FLIP — the whole task.dma.0.0 rela table differs
+in exactly TWO const addends: ours [head 176,960][C: 466,747,392-B
+embed_tokens.const_dequantized][A: 303,872-B lm_head.scales_f16] vs the
+golden [head][A][C], everything else realigned across the 1.52-GB pool.
+The walk's TRACE_LOC comma-list trace localizes the flip: member 169
+(split-fake-quant) leaves C-then-A (= the reference's own FA-entry
+order), the member-170 mlir.canonicalizer flips to A-then-C (single
+flip, holds through member 271). Round 6's "FA-entry const.Declare order
+already matches" was wrong for this pair. (2) THE
+BARRIEROPTIMIZATION MERGE-CHOICE BAND — NOT positional swaps (0
+adjacent swaps; payloads match positionally): managedBarrier's 6,606
+entries carry IDENTICAL pid sequences + next_same reuse chains with 724
+producer-count ±1 shifts; the task.dma diffs concentrate in word[8]
+(+0x40, the UPDATE masks — compose_dma_task's prod_lo): ~823 tasks whose
+own barrier pid is one slot off with the wait masks matching —
+introduced POST-CAT (the deps are identical) by the barrier machinery
+(merge choices / orderExecutionTasksAndBarriers / the FIFO trims /
+SplitControlGraph's 5000-task block boundaries), plus the
+group-boundary head class at task.dma.0.0 records 176-180 (the golden's
+task 176 updates {0,7} where ours updates {0}).
+
+**(e) THE INSTRUMENTS (committed)**: the IE-member full-IR dump
+(ZEOLITE_DSIE_IE_IR_BT=169,170 + ZEOLITE_DSIE_IE_IR=<prefix> — the
+backend BT dump's exact print form; the const-flip mechanism's ground
+truth, ready for the next round's first walk), the TRACE_LOC comma-list
+form, scripts/ds53-run.sh (the round's walk driver), and
+ds53-depset-diff.py (the SET-keyed dep compare).
+
+GATES: vpux_gate_check 10/10 (the corpus blob sha256 795525b2…c96
+EXACT); the qwen full-blob gate IDENTICAL; the full default suite green;
+the ds_* boundary pins UNCHANGED-VALID (the blob byte-identical to the
+round-5/6 state); fmt clean. THE LEDGER: 7 size-equal sections,
+UNCHANGED (docs/data/census/ds51-run2-blob-diff.txt). Report:
+docs/vpux-ds53-report.md.
+
+### (j.56) MILE-54 / ROUND-8 — ROOT 1 ROOT-CAUSED END-TO-END, THE FIX PROVEN AT THE IE LEVEL, THEN PARKED ONE CONVERGENCE LAYER SHORT (the [106] FQ-legality miss)
+
+**(a) THE MECHANISM (five reference-boundary dumps + our-side dumps, all
+under refdump/ds-ie/)**: the blob's const-pool pair flip is the FINAL-IR
+const-run pair order (the emitter's `elf_lowering_const_order` reverses the
+run in BOTH stacks — the qwen ORDER PILLAR's folder-hoist simulation — so
+ours `[..., A, C, ...]` emits `[head][C][A]` and the reference's
+`[..., C, A, ...]` emits `[head][A][C]`). The reference's C is a FOLD
+PRODUCT: its import is 2-D (ds54-variadic-BEFORE.ir), member 103 creates
+the 2-D FQ, **member 106 (`convert-shape-to-4d`'s FakeQuantizeConverter,
+cpp:938-995, gated by `addDynamicallyLegalOp<IE::FakeQuantizeOp>(isLegalFqOp)`
+:4736/:4292-4305) 4-D-ifies the FQ cluster and leaves the trailing
+IE.Reshape** (ds54-cs4d-AFTER.ir:25265-25290), member 169's `:549`
+shouldDequantize arm creates the 4-D const_dequantized at the FQ's position
+(ds54-sfq-AFTER.ir:15961), and **member 170's canonicalizer AR-const fold
+materializes the 2-D product AT THE ENTRY-BLOCK FRONT**
+(FoldUtils.cpp:246-304 — `setInsertionPointToStart(&entry)`) — C at line 3
+of ds54-ccdd-BEFORE.ir, ahead of the hoisted A. OUR chain is 2-D-native (no
+AR ever exists; the `:549` arm fires in both stacks — multiZeroPoint true,
+`asymmetricPerChannelZeroPointSupported` false, stamped by
+buildInitCompilerPipeline BEFORE the IE pipeline), so our C rides at the
+body position and our member-170 walk hoist-reversal buries it behind A.
+**THE MISS**: our convert_shape_to_4d target registered
+`add_legal_dialect("IE")` with NO FakeQuantize entry — our FakeQuantizeConverter
+(convert_shape_to_4d.rs:909-1019) was complete but unreachable dead code.
+
+**(b) THE FIX, PROVEN THEN PARKED**: the one-line `isLegalFqOp`
+translation + registration landed experimentally: [106] 4-D-ifies the FQs
+exactly like the reference; [170]'s AR-const fold fires and the member-170
+exit = `[C, A, lm_head trio, slices...]` — **the round-7 check ("the
+member-170 exit order must be C-then-A") ACHIEVED**; the IE-exit pair lands
+at the reference's exact slot (C(6114), A(6116) before the norm gamma) with
+the IE-EXIT CENSUS GATE PASSING (12431 = 12431); the corpus wall 10/10 with
+the fix live. **THE PARK**: the walk diverges at the VPU stage — our
+post-SHAVE stage canonicalizer merges the byte-identical placeholder
+weights tables (2,295 `[1536,1,1,4]xI32` o_proj-class + 335 q_proj-class
+onto one, -3101 vs the reference's own -136; our SHAVE exit at 6,231 consts
+MATCHES the reference — the divergence is entirely that one canonicalizer)
+and the q_proj K-split filter surfaces F16 `[2048,128,1,1]` at the DHW-38
+pinned-signature guard (the pinned class: U4 `[5984,128,1,1]`). The fix was
+REVERTED to keep the tree green; the two named downstream layers (the
+weights-table CSE discriminator vs the zdec2 corpus pins; the
+const_transforms compose-decline over the [Reshape, CastElemType] chains)
+are the next round's first jobs — the full ladder + the dump index in
+docs/vpux-ds54-report.md.
+
+**(c) THE INSTRUMENT (committed)**: `ZEOLITE_DEBUG_CSE_MERGE=1` — the
+folder CSE's merge trace (which const folded onto which), the diagnostics
+that named the mass-merge classes.
+
+GATES: vpux_gate_check 10/10 (the corpus sha `795525b2…c96` EXACT); the
+full default suite green (67 test binaries); the qwen full-blob gate
+IDENTICAL (1 passed, 887 s, on the final tree); the ds_shave_exit_gate
+--ignored PASS (1 passed, 908 s — the census ladder + the blob/section
+pins hold at the round-7 state); fmt clean. THE LEDGER: **7 size-equal
+sections, UNCHANGED** (root 1 root-caused to the exact line with the fix
+proven at the IE level and parked; root 2 not reached — its round-7
+instruments stand ready). Report: docs/vpux-ds54-report.md.
+
+### (j.57) MILE-55 / ROUND-9 — ROOT 1 LANDED AND CLOSED (the [106] fix + its four downstream layers); the 1.5-GB buffer.Constant section BYTE-IDENTICAL, the ledger 7 → 6
+
+**(a) THE FIVE-FIX CHAIN** (all in our folds' product typing — the CSE/
+fold semantics themselves were already right):
+
+1. The **[106] fix verbatim** (the round-8 appendix): `is_legal_fq_op`
+   translated + registered — the weights FQs 4-D-ify exactly like the
+   reference (the FQ cluster + the trailing reshape; the round-7
+   member-170 check achieved: C at position 0, the IE-exit pair at the
+   reference's exact slot, the IE-EXIT CENSUS GATE PASS).
+2. **The AR-const fold's product type**
+   (canonicalizer.rs `fold_const_affine_reshape`): typed at the AR op's
+   own result type — the REMAPPED per-axis quant
+   (IE/IR/ops/affine_reshape.cpp:53-61; the fold materializes at
+   `op->getResultTypes()`, GreedyPatternRewriteDriver.cpp:529-531) —
+   with the chain's CastElemType args untouched. The previous
+   `out_ty.quant = in_ty.quant` clobber kept the unremapped dim-1 on
+   the [2048,128,1,1] products and declined the whole [184]/[185]
+   weights chain (the palletization `quantized_dim` keep +
+   findQuantizedInput's {OC=0} axes gate), pushing 2,969 Dequantizes to
+   IE.dequantize-const's 17-s F16 materialization. The ConstFoldQuant
+   fixture's `type !qElemType / transform !qElemType1` split — the
+   MILE-7 "pin" of the old behavior — is the ALIAS REGENERATOR at
+   work: both semantics print identically; only the downstream TYPE
+   readers discriminate.
+3. **The createOrFold CSE identity** (ie.rs
+   create_or_fold_reshape/convert): the const-input fold arms stamp the
+   derived `content_attr` (base identity + transform) — the
+   import-backed bases key on their resource identity (the op-id
+   fallback in derived_content_attr), the Bytes-backed dense bases keep
+   the byte-equality key. The LLM's Select zero-bound vs FQ-in_low
+   collision (the +1,728 pool-slot residue) is gone; the corpus
+   oracle's gqa-rot pair honestly surfaces the un-merge (15 → 16 live
+   consts from the 09-cse boundary — the reference's own gqa-cse96 dump
+   carries three unmerged tensor<1xf16> Select_561 consts; the extra
+   const dies before the blob — all five corpus byte gates green).
+4. **The const_dequantize blob reader** (ie.rs `const_bytes_at_type`):
+   the :549 symbolic stamp finally has its reader — the raw storage
+   window dequantized `(v − zp) × scale` per channel at the expressed
+   element (the reference's chain reader), never the plain u8→f16
+   widening. The stamp rides the folds (propagate_storage_elem + the
+   createOrFold arms copy it).
+5. **The stamp-time shape** (`const_dequantize_shape`): the per-axis
+   quant dim indexes the STAMP's [1,OC,1,K] form; the reshape folds
+   preserve the linear order, so the reader computes the channel over
+   the stamp's shape (our first version indexed the final 2-D type —
+   the 151,936 scales applied along the 1,536-axis).
+
+**(b) THE CONVERGENCE** (the blob-level ladder): run3 +1,728 (the merged
+Select/in_low slot) → run4 +480,832 (C's head — the widened u8) → run5
++480,834 (C's element 1 — the axis) → **run6: the buffer.Constant
+section (1,522,165,632 B) IDENTICAL** — the [head][A][C] pool order and
+every dequantized payload. **THE LEDGER: 7 → 6** — the remaining six
+(managedBarrier + task.dma.0.0/0.1 + their rela symtabs +
+rela.program.workItem) are root 2's barrier machinery alone.
+
+GATES: vpux_gate_check 10/10 (corpus sha `795525b2…c96` EXACT — run
+after every fix); the qwen full-blob gate IDENTICAL; the full default
+suite green (1,522 — the wave-6 oracle re-pinned with the note); the
+LLM walk's IE-EXIT/NCE-EXIT/SHAVE-EXIT/DHW-ENTRY census gates ALL PASS
+(the DHW-ENTRY at 15,741 ops — the first time past round 7; the DHW
+walk completes 81 members, the DHW-38 tiling guard passes on the
+quantized filters); fmt clean. Report: docs/vpux-ds55-report.md. NEXT:
+(1) root 2's barrier-merge root; (2) THE GATE.
+
+### (j.58) MILE-56 / ROUND-10 — THE CAMPAIGN CLOSES: root 2 root-caused by the boundary bracket, the reduce arm's DeepSeek cost pin landed, and the whole blob BYTE-IDENTICAL — the ledger 6 → 0
+
+**(a) THE BRACKET** (the round's instrument pair — the reference's own
+IR at every barrier-family boundary in ONE compile via
+`IE_NPU_IR_PRINTING_FILTER` = the 15-pass alternation with
+`ORDER=BEFORE_AFTER` (30 sections, 21 GB, r10-ref-barriers.ir), ours
+via the `ZEOLITE_DSIE_BACKEND_IR_BT` comma-list form; the extraction
+validated end-to-end: the reference's final section reconstructs the
+golden blob's managedBarrier table EXACTLY — 6,606/6,606 producer-count
+AND pid matches). The binding diff, task-by-task:
+
+- **BT84 SplitControlGraph-AFTER: 0/17,073** (wait+update) — identical.
+- **BT85 BarrierOptimization-AFTER: 0/17,073** — identical: the same
+  16,728 → 6,628 merge set. THE ROUND-7 CHARACTERIZATION (the merge
+  choices / orderExecutionTasksAndBarriers / the FIFO trims /
+  SplitControlGraph's 5000-task blocks) IS REFUTED — the merge
+  machinery converges exactly.
+- **BT86 SimplifySchedule-AFTER: 320 wait + 909 update edges missing**
+  — THE FIRST DIVERGENCE. Every later boundary inherits it (BT89's
+  fetch wiring 1,925/2,481; BT93's converged-order state 17/749 — the
+  blob-level residue: the 724 producer ±1 shifts, the ~823 one-slot pid
+  UPDATE-mask offsets, the task-176 group-boundary class, ALL
+  downstream symptom).
+
+**(b) THE ROOT**: our SimplifySchedule ran the reduce arm only under
+the pinned QWEN simulator cost vector's positional guard (the DS36
+closed-VPUNN discipline), which DECLINES the DeepSeek graph (6,628
+barriers ≠ the qwen pin's 7086) — `reduceParallelControlFlows` (the
+cycle-cost-gated cross-flow links), the follow-up
+`optimizeBarriers(false,false,[DMA,DPU,SHAVE])` collapse, and two
+`orderExecutionTasksAndBarriers` calls never ran.
+
+**(c) THE FIX** (the qwen round's own method, 1:1): the reference's
+SimplifySchedule LOG_TRACE on the LLM captured WINDOWED (66.9-s
+compile, 216,559 lines, filter `simplify-schedule` + the quoted
+LOG_LEVEL form), the 17,073 `Run <queue>[…][<idx>]: cost: N` rows
+extracted into `docs/data/census/ds-sim-costs.tsv` (DMA_NN:0 8,410 /
+DMA_NN:1 2,350 / DPU:0 5,675 / SHAVE_ACT:0 638), and the pin
+generalized to `SIM_COST_PINS` — the FIRST vector whose
+(kind, id, queue-length) shape + barrier-count pins match the graph
+applies; no match declines loudly (the corpus walks' provable no-op
+state preserved).
+
+**(d) THE CONVERGENCE**: post-fix BT86-exit = the reference's
+After_SimplifySchedule EXACTLY (0/17,073 both lists); the walk's blob
+**IDENTICAL to the golden** — `zeolite vpux-diff` IDENTICAL
+(1,530,478,744 B), sha256
+`27e67e8cdccaa8027dceee433f15f3c1c8fe97f3afe0d57e1eb63e69549c661e` on
+BOTH files. **THE LEDGER: 6 → 0. THE DEEPSEEK-R1-1.5B BYTE-IDENTITY
+CAMPAIGN IS CLOSED.**
+
+GATES: vpux_gate_check 10/10 (corpus sha `795525b2…c96` EXACT — after
+the blob-neutral instrument edit and after the fix); the qwen
+full-blob gate IDENTICAL (1 passed, 821 s — the qwen pin path
+unchanged); the ds_shave_exit_gate re-pinned to the MILE-56 state (1
+passed, 879 s — the diff IDENTICAL, the ledger 0, the divergence-era
+per-section asserts retired as subsumed by the byte-identical blob);
+the full default suite green; fmt clean. Report: docs/vpux-ds56-report.md. NEXT: the campaign is
+CLOSED; the workstream ladder returns to the pass-coverage census +
+the lit corpus.

@@ -387,6 +387,25 @@ impl AsyncDepsInfo {
         }
     }
 
+    /// The r23 debug instrument: the per-exec deps rows (async_deps_info
+    /// rows) — appended to $ZEOLITE_DEBUG_ADEPS with a phase tag.
+    pub fn debug_dump_rows(&self, ctx: &IrContext, phase: &str) {
+        let Ok(path) = std::env::var("ZEOLITE_DEBUG_ADEPS") else {
+            return;
+        };
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open the ZEOLITE_DEBUG_ADEPS file");
+        for i in 0..self.exec_op_count {
+            let row = Self::get_deps_vec(&self.deps_map[i]);
+            let loc = ctx.op(self.all_exec_ops[i]).loc.clone().unwrap_or_default();
+            let _ = writeln!(f, "{phase} {i} [{loc}] {row:?}");
+        }
+    }
+
     /// async_deps_info.cpp:322-335 insertNewExecOpToDepsMap.
     pub fn insert_new_exec_op_to_deps_map(&mut self, ctx: &mut IrContext, exec_op: OpId) -> usize {
         let data_struct_size = self.all_exec_ops.len();

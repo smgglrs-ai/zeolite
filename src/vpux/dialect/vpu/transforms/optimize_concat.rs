@@ -77,6 +77,7 @@ impl RewritePattern for EliminateConcat {
     fn root_op(&self) -> Option<OpName> {
         Some(OpName::new("VPU", "Concat"))
     }
+    #[allow(unused_assignments)]
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
         let out_ty = rw.ctx.value_type(rw.ctx.op(op).results[0]).clone();
         let rank = out_ty.shape.raw().len();

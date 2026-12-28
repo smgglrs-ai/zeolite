@@ -41,7 +41,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
+use crate::vpux::ir::types::{NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, Use, ValueId};
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;

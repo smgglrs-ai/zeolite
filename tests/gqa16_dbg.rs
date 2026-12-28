@@ -25,7 +25,7 @@ fn base_ctx() -> zeolite::vpux::ir::IrContext {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     module.to_substrate()
 }
 
@@ -125,7 +125,7 @@ fn gqa16_sw_operand_def_chains() {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass
@@ -204,7 +204,7 @@ fn gqa16_final_task_barrier_graph() {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass
@@ -290,7 +290,7 @@ fn gqa16_region_costs_at_feasible_alloc() {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass
@@ -369,7 +369,7 @@ fn gqa16_async_region_order() {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass
@@ -452,7 +452,7 @@ fn gqa16_window_vpu_exit() {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     dump_window(&ctx, "VPUX");

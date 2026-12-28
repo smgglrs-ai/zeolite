@@ -1091,6 +1091,7 @@ const ENABLE_WEIGHTS_DYNAMIC_DEQUANTIZATION: bool = false;
 /// decompose_multi_zp_quantization_pattern.cpp:103-208 — the pattern
 /// ops `initializePatternOps` extracts from a WD chain (the structure
 /// both set-1 rewriters need before their shape gates).
+#[allow(dead_code)] // the set-2 rewriter fields the shape gates read; the recorded-gap arms do not
 struct DecomposePatternOps {
     weights: OpId,
     subtract: OpId,

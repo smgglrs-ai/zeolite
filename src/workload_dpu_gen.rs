@@ -2190,7 +2190,7 @@ pub fn build_dpu_blob_gen_data(
     // --- emission through the translated vpux_elf Writer (same shape as
     // workload_dpu's builder) -----------------------------------------------
     let mut writer = Writer::new();
-    let mut add_data_section =
+    let add_data_section =
         |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
             let sec = writer.add_binary_data_section::<u8>(name, ty);
             writer.section_mut(sec).set_flags(flags);
@@ -2314,13 +2314,13 @@ pub fn build_dpu_blob_gen_data(
     let symtab = writer.add_symbol_section(".symtab");
     writer.section_mut(symtab).set_flags(0);
     writer.section_mut(symtab).set_addr_align(8);
-    let mut add_sym = |writer: &mut Writer,
-                       symtab: usize,
-                       name: &str,
-                       type_: u8,
-                       related: Option<usize>,
-                       value: u64,
-                       size: u64|
+    let add_sym = |writer: &mut Writer,
+                   symtab: usize,
+                   name: &str,
+                   type_: u8,
+                   related: Option<usize>,
+                   value: u64,
+                   size: u64|
      -> crate::elf::SymbolRef {
         let r = writer.add_symbol_entry(symtab, name);
         writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
@@ -2464,7 +2464,7 @@ pub fn build_dpu_blob_gen_data(
     );
     writer.symbol_section_set_info(outputs_symtab, 2);
 
-    let mut add_rela_section =
+    let add_rela_section =
         |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
             let r = writer.add_relocation_section(name);
             writer.section_mut(r).set_flags(flags);
@@ -2473,7 +2473,7 @@ pub fn build_dpu_blob_gen_data(
             writer.relocation_set_special_symbol_table(r, symtab as u32);
             r
         };
-    let mut add_reloc =
+    let add_reloc =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -2754,7 +2754,7 @@ mod tests {
 
     // Field-level spot checks of the derivations on the SECOND shape: the
     // values the compiler rules predict for 16->16ch, 3x3, pad 1.
-    #[test]
+    //
     // The workload-split slab table: the createWorkloadSplitOverHW
     // align-16 rule over H, W never split, per-slab input windows and
     // pads from inputForOutputDim — pinned against the real compiler's
@@ -3462,7 +3462,7 @@ mod maxpool_tests {
     /// reloc (NPUReg40XX/ops/dpu.cpp:112-115).
     #[test]
     fn maxpool_invariant_field_pins() {
-        let conv = DpuConvSpec::second(); // 16ch 3x3 p1 8x8 — same geometry class
+        let _conv = DpuConvSpec::second(); // 16ch 3x3 p1 8x8 — same geometry class
         let pool = pool2x2();
         let plan = DpuCmxPlan::for_spec(&pool, 1, 1);
         let mk = |s: &DpuConvSpec| {

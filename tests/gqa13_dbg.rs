@@ -28,7 +28,6 @@ use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::IrContext;
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
-use zeolite::vpux::passes::ie::func_bodies;
 use zeolite::vpux::passes::{Pass, PassContext};
 
 mod gqa_stages {
@@ -60,7 +59,7 @@ fn gqa13_band_bisect() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (name, mut s) in gqa_stages::stages() {
@@ -71,7 +70,7 @@ fn gqa13_band_bisect() {
     println!("BAND @ after IE stages (pre c2v): {:?}", band(&ctx));
     ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
     println!("BAND @ after c2v: {:?}", band(&ctx));
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let before = band(&ctx);
         let _ = e.run(&mut ctx, &pc);
         let after = band(&ctx);
@@ -103,7 +102,7 @@ fn gqa13_late4d_op_order() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (name, mut s) in gqa_stages::stages() {
@@ -142,14 +141,14 @@ fn gqa13_const_payload_diff() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in gqa_stages::stages() {
         s.run(&mut ctx, &pc).unwrap();
     }
     ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();
@@ -202,14 +201,14 @@ fn gqa13_eac_out_diff() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in gqa_stages::stages() {
         s.run(&mut ctx, &pc).unwrap();
     }
     ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

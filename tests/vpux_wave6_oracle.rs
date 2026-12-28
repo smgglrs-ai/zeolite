@@ -47,7 +47,7 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
     let xml = std::fs::read(corpus_dir().join(format!("{name}.xml"))).ok()?;
     let bin = std::fs::read(corpus_dir().join(format!("{name}.bin"))).ok()?;
     let model = read_model(&xml, &bin).expect("read_model");
-    let m = import_network(&model, &ImportNetworkConfig::default())
+    let m = import_network(&model, None, &ImportNetworkConfig::default())
         .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
     Some(m.to_substrate())
 }
@@ -334,6 +334,16 @@ fn stages() -> Vec<(&'static str, Box<dyn Pass>)> {
 fn build_characterization() -> String {
     let mut out = String::new();
     out.push_str("# vpux wave-6 oracle — per-op-class inventory at each pinned pipeline\n");
+    out.push_str("# STAGE55-DS55 (2026-12-23): the gqa-rot const.Declare 15 -> 16 from the\n");
+    out.push_str("# 09-cse boundary onward (one pair of equal-valued createOrFold\n");
+    out.push_str("# products no longer CSE-merges). ROOT-1's createOrFold CSE identity\n");
+    out.push_str("# fix: the fold products now stamp the derived content_attr (the base\n");
+    out.push_str("# const's identity + the transform), matching the reference's\n");
+    out.push_str("# ContentAttr-keyed folder — two products of DIFFERENT import consts\n");
+    out.push_str("# with equal values stay apart there too (the reference's own\n");
+    out.push_str("# gqa-cse96 dump carries three unmerged tensor<1xf16> Select_561\n");
+    out.push_str("# consts). The extra const dies before the blob (all five corpus\n");
+    out.push_str("# byte gates green) — a live-count pin change only.\n");
     out.push_str("# STAGE46-DS27 (2026-12-05): the MILE-27 bufferization patterns — the\n");
     out.push_str("# SPARSE arm of allocateBuffers at Copy bufferization\n");
     out.push_str("# (allocate_buffers.cpp:76-91) LANDED: a Copy over a grouped value\n");
@@ -669,7 +679,7 @@ fn build_characterization() -> String {
             line.push_str(&format!("{n}={c} "));
         }
         out.push_str(&format!("26-vpu-default-hw-prefix-skip: {line}\n"));
-        let mut tail: Vec<(&'static str, Box<dyn Pass>)> = vec![
+        let tail: Vec<(&'static str, Box<dyn Pass>)> = vec![
             (
                 "27-one-shot-bufferize-vpu2vpuip",
                 Box::new(zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass)

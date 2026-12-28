@@ -49,6 +49,7 @@ const IE_GATHER: fn() -> OpName = || OpName::new("IE", "Gather");
 const IE_ROPE: fn() -> OpName = || OpName::new("IE", "RoPE");
 const EXPAND: fn() -> OpName = || OpName::new("IE", "Expand");
 const SLICE: fn() -> OpName = || OpName::new("IE", "Slice");
+const IE_STRIDED_SLICE: fn() -> OpName = || OpName::new("IE", "StridedSlice");
 
 /// replaceOpWithNewOp<VPU::XOp> — the shared DRR-rename core: same
 /// operands (through the driver mapping), the IE op's result types
@@ -318,6 +319,21 @@ drr_rename!(
     "conversion/rewriters/convert_layers_to_VPU.td:1483-1494",
     SLICE,
     vpu::SLICE
+);
+// :1493-1507 — IE.StridedSlice -> VPU.StridedSlice
+// (RewriteStridedSlice: createStridedSliceOp carries all twelve args
+// verbatim — the 1:1 rename). LFM ROUND-14 (the StridedSlice pairing,
+// the third piece): the ConvertConstToAttr canonicalizer (piece 2)
+// surfaces the attr-form StridedSlices the resolve sites decline (the
+// dynamic windows); the survivors cross here and the bufferize
+// pattern (bufferize_vpu_ops_interface.cpp:192-212, piece 4) owns
+// them — the four pieces land as one unit, the qwen wall arbitrates.
+drr_rename!(
+    RewriteStridedSlice,
+    "RewriteStridedSlice",
+    "conversion/rewriters/convert_layers_to_VPU.td:1493-1507",
+    IE_STRIDED_SLICE,
+    vpu::STRIDED_SLICE
 );
 // :354-373 — IE.MaxPool -> VPU.MaxPool (createMaxPoolOp carries input,
 // kernel_size, strides, pads_begin, pads_end, rounding_type, post_op,
@@ -912,6 +928,7 @@ impl Pass for ConvertLayers2VPUPass {
                 Box::new(RewriteRoPE),
                 Box::new(RewriteExpand),
                 Box::new(RewriteSlice),
+                Box::new(RewriteStridedSlice),
                 Box::new(RewriteMaxPool),
                 Box::new(RewriteShapeCast),
                 Box::new(RewriteScaleShift),
@@ -1084,8 +1101,11 @@ mod tests {
         );
     }
 
-    /// The full-conversion hard fail: an IE op with no pattern (Reorder)
-    /// fails the pass by name — the honest IE-tail dependency marker.
+    /// The full-conversion hard fail: an IE op with no pattern (a
+    /// NON-identity Reorder — the identity form now folds away in the
+    /// conversion driver's BeforePatterns arm, DialectConversion.cpp:
+    /// 2595-2601, exactly as in the reference) fails the pass by name
+    /// — the honest IE-tail dependency marker.
     #[test]
     fn unconverted_ie_op_fails_loudly() {
         let mut ctx = IrContext::default();
@@ -1093,12 +1113,15 @@ mod tests {
         {
             let arg = ctx.add_block_arg(body, f16(vec![1, 8, 4, 4]));
             let mut b = OpBuilder::new(&mut ctx);
-            let ro = b.create(
-                N::new("IE", "Reorder"),
-                vec![arg],
-                vec![f16(vec![1, 8, 4, 4])],
-                body,
+            let out_ty = crate::vpux::ir::types::NdType::new(
+                crate::vpux::ir::types::Shape(vec![1, 8, 4, 4]),
+                crate::vpux::ir::types::DimsOrder::NHWC,
+                crate::vpux::ir::types::ElemType::F16,
+                crate::vpux::ir::types::MemoryKind::DDR,
             );
+            let ro = b.create(N::new("IE", "Reorder"), vec![arg], vec![out_ty], body);
+            b.ctx()
+                .set_attr(ro, "dst_order", Attribute::Opaque("#NHWC".into()));
             let rv = b.ctx().op(ro).results[0];
             b.create(N::new("func", "return"), vec![rv], vec![], body);
         }

@@ -260,6 +260,64 @@ pub fn clone_op_into_block_pub(
     clone_op_deep(ctx, op, target, vmap)
 }
 
+/// The insertion-point-aware form — the spilling pass's view-chain
+/// injection (`builder.setInsertionPointToStart(body)`,
+/// feasible_memory_scheduler_spilling.cpp:1722-1723): the clones land
+/// at the BLOCK START, ahead of the body ops and its terminator (the
+/// BlockEnd form puts them after the async.yield — the malformed
+/// bodies BT 51's terminator check rejects).
+pub fn clone_op_into_block_at(
+    ctx: &mut IrContext,
+    op: OpId,
+    pos: crate::vpux::ir::InsertPos,
+    vmap: &mut std::collections::HashMap<ValueId, ValueId>,
+) -> OpId {
+    let (name, attrs, loc, result_tys, old_regions) = {
+        let od = ctx.op(op);
+        (
+            od.name.clone(),
+            od.attrs.clone(),
+            od.loc.clone(),
+            od.results
+                .iter()
+                .map(|&v| ctx.value(v).ty.clone())
+                .collect::<Vec<_>>(),
+            od.regions.clone(),
+        )
+    };
+    let operands: Vec<ValueId> = ctx
+        .op(op)
+        .operands
+        .iter()
+        .map(|&v| *vmap.get(&v).unwrap_or(&v))
+        .collect();
+    let id = crate::vpux::ir::create_op_at(ctx, name, operands, result_tys, loc, pos);
+    ctx.op_mut(id).attrs = attrs;
+    for (&old, &new) in ctx.op(op).results.iter().zip(ctx.op(id).results.iter()) {
+        vmap.insert(old, new);
+    }
+    for &r in &old_regions {
+        let nr = ctx.create_region(Some(id));
+        ctx.op_mut(id).regions.push(nr);
+        let old_blocks = ctx.region(r).blocks.clone();
+        for &b in &old_blocks {
+            let nb = ctx.create_block(nr);
+            ctx.regions[nr.0 as usize].blocks.push(nb);
+            let old_args = ctx.block(b).args.clone();
+            for &a in &old_args {
+                let ty = ctx.value(a).ty.clone();
+                let na = ctx.add_block_arg(nb, ty);
+                vmap.insert(a, na);
+            }
+            let old_ops = ctx.block(b).ops.clone();
+            for &o in &old_ops {
+                clone_op_deep(ctx, o, nb, vmap);
+            }
+        }
+    }
+    id
+}
+
 fn clone_op_deep(
     ctx: &mut IrContext,
     op: OpId,
@@ -528,7 +586,7 @@ fn move_wait_results(ctx: &mut IrContext, wait_op: OpId) -> Result<(), PassError
     let producer_exec_op = ctx
         .defining_op(future_val)
         .filter(|&o| ctx.op(o).name.dialect == "async" && ctx.op(o).name.op == "execute");
-    let producer_exec_op = producer_exec_op.ok_or_else(|| PassError {
+    let _producer_exec_op = producer_exec_op.ok_or_else(|| PassError {
         pass: "VPUIP.MoveWaitResultToAsyncBlockArgs",
         message: "'async.await' operand is produced by unsupported operation".to_string(),
     })?;
@@ -776,7 +834,7 @@ mod tests {
         let (mut ctx, _func, body) = module_with_func();
         let (producer, consumer, await_op) = {
             let mut b = OpBuilder::new(&mut ctx);
-            let (producer, inner1) =
+            let (producer, _inner1) =
                 b.create_with_body(OpName::new("async", "execute"), vec![], vec![buf(4)], body);
             let future = b.ctx().op(producer).results[0];
             let await_op = b.create(

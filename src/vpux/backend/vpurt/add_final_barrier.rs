@@ -50,6 +50,7 @@ fn task_executor_kind(ctx: &IrContext, task: OpId) -> Result<&'static str, PassE
                 | "SyncDMA"
                 | "FetchDMA"
                 | "PerAxisTileDMA"
+                | "ExpandDMA"
         ) =>
         {
             Ok("DMA_NN")

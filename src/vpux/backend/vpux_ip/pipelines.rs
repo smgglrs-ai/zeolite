@@ -174,11 +174,12 @@ pub fn build_dma_unrolling_pipeline() -> Vec<BackendEntry> {
             "dialect/VPUIP/transforms/passes/unroll_upsampling_dma.cpp",
             6,
         ),
-        gap(
-            "VPUIP.UnrollExpandDMA",
-            "dialect/VPUIP/transforms/passes/unroll_expand_dma.cpp",
-            6,
-        ),
+        // LFM ROUND 21: UnrollExpandDMA TRANSLATED — the ExpandDMA
+        // descriptor/port stamping (BT3's product's downstream; the
+        // UnrollDMAAnalysis gate + the SingleCluster arm)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::unroll_expand_dma::UnrollExpandDMAPass,
+        )),
         gap(
             "VPUIP.UnrollPerAxisTileDMA",
             "dialect/VPUIP/transforms/passes/unroll_per_axis_tile_dma.cpp",
@@ -210,11 +211,16 @@ pub fn build_optimize_copies_pipeline(enable_ops_as_dma: bool) -> Vec<BackendEnt
         BackendEntry::Pass(Box::new(
             crate::vpux::backend::vpux_ip::optimize_copies::OptimizeCopiesPass,
         )),
-        gap(
-            "VPUIP.OptimizeConcatViewCopies",
-            "dialect/VPUIP/transforms/passes/optimize_concat_view_copies.cpp",
-            6,
-        ),
+        // :75 — OptimizeConcatViewCopies (TRANSLATED, LFM round 20 — THE
+        // 2→5 WINDOWING: the (j.36b) md5 no-op was the DS graph only;
+        // the LFM graph's own LOG_TRACE shows 16 firings, all the
+        // OptimizeDDR2DDRCopyInputsOfConcatView SubView-and-Copy-Users
+        // arm at the FFN-gating `.as_scaleshift` concats — the
+        // [8192,16,1,1] DDR staging rebuilt as the per-tile
+        // [2048,16,1,1] CMX concats with the windowed pad consts)
+        BackendEntry::Pass(Box::new(
+            crate::vpux::backend::vpux_ip::optimize_concat_view_copies::OptimizeConcatViewCopiesPass,
+        )),
         // pipelines.cpp:77 — FuseDDRCopiesIntoConcats (TRANSLATED, the
         // mile-31 (b) round: the DDR2DDR-copy pair into a concat fuses
         // to one copy reading the inner copy's input; corpus no-op —

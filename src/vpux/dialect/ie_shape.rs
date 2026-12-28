@@ -290,7 +290,7 @@ pub fn get_dim_merge_map_with_2_inputs(input1: &[i64], input2: &[i64]) -> Result
         2 => {
             // expandMapTo3D (convert_shape_to_4d.cpp:331-337): split the
             // multi-dim group at the balanced index.
-            let mut expand_map_to_3d = |map_it: usize, dims: &mut MergeMap| {
+            let expand_map_to_3d = |map_it: usize, dims: &mut MergeMap| {
                 let sub_shape: Vec<i64> = dims_map_sub_shape(max_shape, &dims[map_it]);
                 let new_reshape_dim = get_balanced_dim_index(&sub_shape);
                 let dim_tmp: Vec<i64> = dims[map_it][..new_reshape_dim].to_vec();

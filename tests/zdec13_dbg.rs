@@ -12,7 +12,6 @@ use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
-use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux::ir::IrContext;
 use zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass;
@@ -100,7 +99,7 @@ fn zdec13_op_order_per_stage() {
     let xml = std::fs::read(dir.join("zdec2.xml")).expect("xml");
     let bin = std::fs::read(dir.join("zdec2.bin")).expect("bin");
     let model = read_model(&xml, &bin).expect("read_model");
-    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     std::fs::write(
@@ -206,7 +205,7 @@ fn zdec13_op_order_per_stage() {
     .unwrap();
 
     let mut j = 0usize;
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let tag = e.name().replace('.', "_");
         let _ = e.run(&mut ctx, &pc);
         std::fs::write(

@@ -41,7 +41,7 @@ use crate::vpux::core::async_deps_info::AsyncDepsInfo;
 use crate::vpux::core::control_edge_generator::{
     EResRelation, ResourceView, ScheduledOpOneResource,
 };
-use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler, ScanHandler};
+use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler};
 use crate::vpux::core::mem_live_range_info::{is_buf_alloc_op, MemLiveRangeInfo};
 use crate::vpux::ir::{IrContext, MemoryKind, OpId, ValueId};
 
@@ -102,7 +102,7 @@ pub fn run_linear_scan(
     func_block: crate::vpux::ir::BlockId,
     live_range_info: &mut MemLiveRangeInfo,
     aliases_info: &AliasesInfo,
-    deps_info: &AsyncDepsInfo,
+    _deps_info: &AsyncDepsInfo,
     mem_kind: MemoryKind,
     max_mem_size: u64,
     reserved: &[(u64, u64)],
@@ -202,6 +202,18 @@ pub fn run_linear_scan(
         let cycle_begin = get_async_execute_cycle_begin(ctx, exec_op);
         let cycle_end = get_async_execute_cycle_end(ctx, exec_op);
 
+        // LFM r36 (ZEOLITE_PART_TRACE): the exec marker — the scan's
+        // processing position, the schedule attrs, and the loc; every
+        // alloc/free line up to the next marker belongs to this exec's
+        // bucket drain + batch.
+        {
+            let op_index = AsyncDepsInfo::get_index(ctx, exec_op);
+            let loc = ctx.op(exec_op).loc.clone().unwrap_or_default();
+            crate::vpux::core::linear_scan::part_trace(&format!(
+                "exec {op_index} {cycle_begin} {cycle_end} {loc}"
+            ));
+        }
+
         // :165-180 — free the dead-by-cycle buckets (or everything
         // when the current set cannot fit)
         let used_bufs = live_range_info.get_used_buffers(exec_op);
@@ -250,6 +262,23 @@ pub fn run_linear_scan(
         }
     }
 
+    // LFM r36 (ZEOLITE_PART_TRACE): the scan-end manifest — every
+    // allocated buffer's (ValueId, addr, size, loc, type), joined to the
+    // exec markers above by ValueId. The gold-side comparison surface is
+    // the final-IR DeclareBuffer table (r17-ref-final.ir).
+    for (&val, &addr) in scan.handler().allocated_entries() {
+        let size = scan.handler().get_size(val);
+        let loc = ctx
+            .defining_op(val)
+            .and_then(|d| ctx.op(d).loc.clone())
+            .unwrap_or_default();
+        let ty = ctx.value_type(val);
+        crate::vpux::core::linear_scan::part_trace(&format!(
+            "final v{val:?} {addr} {size} {loc} {:?}x{:?}",
+            ty.shape.0, ty.elem_type
+        ));
+    }
+
     (scan.handler().clone(), scheduled_ops_resources)
 }
 
@@ -273,7 +302,7 @@ pub fn update_scheduled_ops_resources_for_control_edge(
     let mut output_operands: Vec<ValueId> = Vec::new();
 
     // populateTargetBuffers (:175-183)
-    let mut populate = |buffers: Vec<ValueId>, target: &mut Vec<ValueId>| {
+    let populate = |buffers: Vec<ValueId>, target: &mut Vec<ValueId>| {
         for buffer in buffers {
             if ctx.value_type(buffer).mem_kind != mem_kind {
                 continue;
@@ -295,7 +324,10 @@ pub fn update_scheduled_ops_resources_for_control_edge(
                     | "SyncDMA"
                     | "PerAxisTileDMA"
                     | "ReadOnlyDMA"
-                    | "PerAxisTileDMA"
+                    // LFM ROUND 21 (BT3's product): the ExpandDMA is a
+                    // TaskOp-class LayerOp (ops.td:2316) — the control-edge
+                    // resource accounting's LayerOpInterface walk
+                    | "ExpandDMA"
             ))
             || (n.dialect == "VPUIP" && n.op == "SW.Kernel")
             || (n.dialect == "VPUIP" && n.op == "NCEClusterTask");

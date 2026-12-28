@@ -70,11 +70,12 @@ fn import_to_substrate(name: &str) -> Option<IrContext> {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).ok()?;
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).ok()?;
     let model = read_model(&xml, &bin).expect("read_model");
-    let m = import_network(&model, &ImportNetworkConfig::default())
+    let m = import_network(&model, None, &ImportNetworkConfig::default())
         .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
     Some(m.to_substrate())
 }
 
+#[allow(dead_code)]
 fn inventory(ctx: &IrContext) -> BTreeMap<String, u32> {
     let mut counts = BTreeMap::new();
     for op in ctx.walk_block(ctx.module_block()) {

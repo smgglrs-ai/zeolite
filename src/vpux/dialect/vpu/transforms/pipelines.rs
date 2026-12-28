@@ -234,6 +234,7 @@ impl VpuEntry {
     }
 }
 
+#[allow(dead_code)]
 fn gap(id: &'static str, citation: &'static str) -> VpuEntry {
     VpuEntry::Gap(UntranslatedPass {
         id,
@@ -478,6 +479,7 @@ fn op_prefix_exists_in(
 /// `VPU::SparseOpInterface` op that `supportsSparseWeights` (which
 /// requires `VPU::NCEOpInterface` with a weights-table operand and
 /// ≥8-bit weights). No VPU.NCE* op ⇒ the walk finds nothing.
+#[allow(dead_code)]
 fn no_nce_op(ctx: &IrContext) -> bool {
     !op_prefix_exists(ctx, "VPU", "NCE")
 }
@@ -485,6 +487,7 @@ fn no_nce_op(ctx: &IrContext) -> bool {
 /// wrap_vf_rewriter (v1):11-42 — `opNeedsTobeWrapped` requires the op to
 /// implement `VPU::VerticalFusionOpInterface`; on the corpus only
 /// RoPE/Add do (see VF_INTERFACE_CORPUS_OPS).
+#[allow(dead_code)]
 fn no_vf_interface_op(ctx: &IrContext) -> bool {
     !VF_INTERFACE_CORPUS_OPS
         .iter()
@@ -510,6 +513,7 @@ fn no_vertical_fusion_region(ctx: &IrContext) -> bool {
         .all(|o| ctx.op(o).name.op != "VerticalFusion")
 }
 
+#[allow(dead_code)]
 fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
     !(op_exists(ctx, "VPU", "Dequantize")
         || op_exists(ctx, "VPU", "SoftMax")
@@ -540,6 +544,7 @@ fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
 ///   ≥8 Slice users.
 /// The pass-created Converts are si32→i64 with Reshape producers —
 /// every precondition fails (dump-proven on gqa-rot).
+#[allow(dead_code)]
 fn no_move_convert_firing_form(ctx: &IrContext) -> bool {
     for &o in &ctx.walk_block(ctx.module_block()) {
         let od = ctx.op(o);
@@ -612,12 +617,14 @@ fn no_move_convert_firing_form(ctx: &IrContext) -> bool {
 /// barrier_info.rs's QueueConfig carries). The zdec2 declinations
 /// below hold for the whole NPU40XX shave-count family (every count is
 /// far below the 16/256 tile dims involved).
+#[allow(dead_code)]
 const NUM_ACT_SHAVES: i64 = 2;
 
 /// adjustForMultiShaveOptGeneric (:226-255) — the shape gather on the
 /// tile dim. Succeeds (=> the adjustment fires) only when dim N != 1 OR
 /// the highest non-trivial dim is smaller than the shave count and not
 /// the whole tensor.
+#[allow(dead_code)]
 fn multi_shave_generic_fires(shape: &[i64], order: &DimsOrder, num_act_shaves: i64) -> bool {
     if order.canonical_name() != "NCHW" && order.canonical_name() != "NHWC" {
         return false;
@@ -634,6 +641,7 @@ fn multi_shave_generic_fires(shape: &[i64], order: &DimsOrder, num_act_shaves: i
     !(shape[dim_n] == 1 && (shape_at_tile >= num_act_shaves || shape_at_tile == max_possible))
 }
 
+#[allow(dead_code)]
 fn no_adjust_for_optimized_layers_firing_form(ctx: &IrContext) -> bool {
     for &o in &ctx.walk_block(ctx.module_block()) {
         let od = ctx.op(o);

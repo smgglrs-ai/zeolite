@@ -31,7 +31,7 @@
 //! PWLM_V0_1 — the mode constant this pass would need is not
 //! representable here; recorded as the loud no-path arm).
 
-use crate::vpux::core::barrier_info::{get_task_queue_type, BarrierInfo, TaskSet};
+use crate::vpux::core::barrier_info::{get_task_queue_type, BarrierInfo};
 use crate::vpux::core::execution_group_analysis::{
     ExecutionGroupAnalysis, ExecutionGroupListMap, ExecutorKind, TaskQueueType,
 };
@@ -408,7 +408,7 @@ mod tests {
         variants: usize,
     ) -> Vec<OpId> {
         let mut tasks = Vec::new();
-        for g in 0..k_groups {
+        for _g in 0..k_groups {
             let wait_val = {
                 let mut b = OpBuilder::new(ctx);
                 let bar = b.create(

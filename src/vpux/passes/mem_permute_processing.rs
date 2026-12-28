@@ -388,6 +388,7 @@ fn innermost_non_trivial_mem_dim_size(ty: &NdType) -> Option<i64> {
 /// pure view ops (QuantizeCast excluded) that preserve the innermost
 /// non-trivial memory dim, until a Convolution (optionally behind a
 /// C-axis Slice).
+#[allow(unused_assignments)]
 fn retrieve_conv_op_through_view_ops(ctx: &IrContext, mp: OpId) -> Option<ConvOpResult> {
     let mut slice_op = None;
     let mut view_ops_cnt = 0i64;
@@ -751,7 +752,7 @@ fn get_nhwc_output_layout(mem_permute: &DimsOrder) -> DimsOrder {
 
 /// utils/permute_utils.cpp:286-301 `inferNewTypeWithMemPerm` (the
 /// non-quant arm — the corpus is f16).
-fn infer_new_type_with_mem_perm(
+pub(crate) fn infer_new_type_with_mem_perm(
     old: &NdType,
     mem_perm: &DimsOrder,
     dst_order: &DimsOrder,
@@ -765,7 +766,7 @@ fn infer_new_type_with_mem_perm(
 /// utils/permute_utils.cpp:305-360 `tryToFindPermutationForPermuteCast`
 /// — a mem permutation P with applyPerm(inMem, P) == outMem, matching
 /// dims by size (unique sizes; equal sizes keep their relative order).
-fn try_to_find_permutation_for_permute_cast(
+pub(crate) fn try_to_find_permutation_for_permute_cast(
     in_ty: &NdType,
     out_order: &DimsOrder,
     out_shape: &[i64],
@@ -1017,8 +1018,10 @@ impl RewritePattern for ConvertMemPermuteWithPermuteCast {
             return Ok(false);
         };
         // :226-238 — build PC -> MP -> PC
+        let orig_loc = rw.ctx.op(op).loc.clone();
         let in_pc = {
             let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![input], vec![new_in.clone()]);
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1046,6 +1049,7 @@ impl RewritePattern for ConvertMemPermuteWithPermuteCast {
                 vec![rw.ctx.op(new_mp).results[0]],
                 vec![out_ty.clone()],
             );
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1090,12 +1094,18 @@ impl RewritePattern for ConvertMemPermuteToMaxPool {
         if !is_legal_convert_to_pool(&in_ty, &out_ty, &mem_perm) {
             return Ok(false);
         }
+        // :69-71 — origOp.getLoc() stamps every product (the in/out
+        // PermuteCasts :97-98/:141-142, the ShapeCast :146-147); the
+        // MaxPool composes appendLoc(input.getLoc(), "to_maxpool")
+        // (pooling_utils.cpp:59) over the stamped inPermuteCast.
+        let orig_loc = rw.ctx.op(op).loc.clone();
         // :83-90 — the target input shape in NCHW order of dims
         let in_mem: Vec<i64> = in_ty.mem_shape().to_vec();
         // :94-98 — the inPermuteCast to NHWC with the identity mem_perm
         let in_pc = {
             let ty = infer_new_type_with_mem_perm(&in_ty, &DimsOrder::NCHW, &DimsOrder::NHWC);
             let o = rw.create_before(op, ie::PERMUTE_CAST(), vec![input], vec![ty]);
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1140,6 +1150,7 @@ impl RewritePattern for ConvertMemPermuteToMaxPool {
                 vec![rw.ctx.op(latest_pooling).results[0]],
                 vec![ty],
             );
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx.set_attr(
                 o,
                 "dst_order",
@@ -1164,6 +1175,7 @@ impl RewritePattern for ConvertMemPermuteToMaxPool {
                 vec![out_pc],
                 vec![out_ty.clone()],
             );
+            rw.ctx.op_mut(o).loc = orig_loc.clone();
             rw.ctx
                 .set_attr(o, "shape", Attribute::IntArray(out_ty.shape.raw().to_vec()));
             rw.ctx.op(o).results[0]

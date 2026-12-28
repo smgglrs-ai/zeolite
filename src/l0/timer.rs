@@ -3,8 +3,6 @@
 //! synchronize paths are built on these (cmdqueue.cpp:367, fence.cpp:39,
 //! event.cpp:85).
 
-use std::time::Instant;
-
 /// timer.cpp:40-59 getAbsoluteTimeoutNanoseconds.
 pub fn get_absolute_timeout_nanoseconds(user_timeout: u64) -> i64 {
     let timeout = if user_timeout > i64::MAX as u64 {
@@ -64,6 +62,7 @@ pub fn monotonic_ns() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn absolute_timeout() {

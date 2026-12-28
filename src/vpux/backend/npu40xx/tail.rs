@@ -29,8 +29,8 @@ use crate::vpux::backend::npu40xx::pipelines::{
     build_vpuip_default_hw_pipeline_40xx, Arch40xxDefaultHwOptions,
 };
 use crate::vpux::backend::vpux_ip::ops::PURE_VIEW_OPS;
-use crate::vpux::ir::{IrContext, OpId, ValueDef};
-use crate::vpux::passes::{PassContext, PassError, UntranslatedPass};
+use crate::vpux::ir::{IrContext, ValueDef};
+use crate::vpux::passes::{PassContext, UntranslatedPass};
 
 /// One member's fire-analysis outcome.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,11 +70,9 @@ impl TailReport {
 /// The pattern ROOT-OP tables — one entry per member whose roots can be
 /// scanned for. Citations are the pattern classes in the member's .cpp.
 const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
-    (
-        "VPUIP.WrapWithPermuteAsNNDMA",
-        &[("VPUIP", "PermuteCast")],
-        "wrap_with_permute_as_nn_dma.cpp — the pattern roots on VPUIP.PermuteCast ops",
-    ),
+    // LFM ROUND 21: WrapWithPermuteAsNNDMA (BT3) left the gap world —
+    // TRANSLATED (its ExpandDMA product's downstream, UnrollExpandDMA,
+    // followed it out)
     (
         "VPUIP.OptimizeExpandSubview",
         &[("VPUIP", "Expand"), ("VPUIP", "SubView")],
@@ -94,11 +92,6 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
         "VPUIP.InsertCopyForEltwiseInPlaceInput",
         &[("VPU", "Add"), ("IE", "Add")],
         "insert_copy_for_eltwise_in_place_input.cpp — roots on eltwise ops",
-    ),
-    (
-        "VPUIP.OptimizeConcatViewCopies",
-        &[("VPUIP", "ConcatView")],
-        "optimize_concatview_copies.cpp — roots on VPUIP.ConcatViewOp",
     ),
     (
         "VPUIP.OptimizeTileOpAsNNDMA",
@@ -150,11 +143,10 @@ const ROOT_ABSENT: &[(&str, &[(&str, &str)], &str)] = &[
         &[("VPUIP", "UpsamplingDMA")],
         "the DMA-unrolling family roots on its own DMA kind",
     ),
-    (
-        "VPUIP.UnrollExpandDMA",
-        &[("VPUIP", "ExpandDMA")],
-        "the DMA-unrolling family roots on its own DMA kind",
-    ),
+    // UnrollExpandDMA (LFM ROUND 21): the ExpandDMA root NOW EXISTS on
+    // the LFM graph (BT3's FuseExpandWithCopy product) — the member is
+    // TRANSLATED (the UnrollDMAAnalysis gate + the SingleCluster
+    // stamping arm); see src/vpux/backend/vpux_ip/unroll_expand_dma.rs
     (
         "VPUIP.UnrollPerAxisTileDMA",
         &[("VPUIP", "PerAxisTileDMA")],
@@ -391,36 +383,17 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
                 None
             }
         }
-        // WrapWithPermuteAsNNDMA (BT3): the (j.38) member probe — the
-        // reference's own BEFORE/AFTER dumps (ds33-wwp-{before,after}.
-        // ir) have BYTE-IDENTICAL censuses (TOTAL 86565): the member
-        // is a no-op on the reference's own LLM graph. Supporting
-        // per-graph facts: the pattern set roots on MemPermute/
-        // PerAxisTile/SpaceToDepth/DepthToSpace SW kernels and Expand
-        // ops — the BT3-entry population carries NONE of those kernels
-        // and a single Expand that matches no fuse pattern.
-        "VPUIP.WrapWithPermuteAsNNDMA" => Some(
-            "member-probe no-op on the reference's own LLM graph (j.38: the \
-             ds33-wwp-{before,after}.ir censuses byte-identical, TOTAL 86565) — \
-             no MemPermute/PerAxisTile/SpaceToDepth/DepthToSpace SW kernel and \
-             no matching Expand fuse pattern at BT3-entry \
-             (wrap_with_permute_as_nndma.cpp)",
-        ),
-        // OptimizeConcatViewCopies (BT15): the (j.36b) MD5 NO-OP
-        // PROOF — the reference's own member-boundary section bodies
-        // at BT14-exit / BT15 / BT16 on the LLM graph are
-        // md5-IDENTICAL (30c3c2b1..., the two-section probe
-        // ds31-fdc-sections.ir): the reference's OptimizeConcatViewCopies
-        // changes NOTHING on its own LLM graph. Unconditional on this
-        // substrate: the corpus byte gates arbitrate the no-op there
-        // (the one-dma sha256 is unchanged), and the LLM blob is the
-        // only other walk input.
-        "VPUIP.OptimizeConcatViewCopies" => Some(
-            "md5-proven no-op on the reference's own LLM graph (j.36b: the member's \
-             BEFORE/AFTER section bodies are byte-identical, 30c3c2b1) — the \
-             reference itself changes nothing at this boundary; the corpus byte \
-             gates arbitrate the no-op there",
-        ),
+        // WrapWithPermuteAsNNDMA (BT3): TRANSLATED (LFM ROUND 21, the
+        // (j.38) correction — the naming-artifact trap, twice proven).
+        // The DS-era member-probe no-op ("the reference's own
+        // ds33-wwp-{before,after}.ir censuses byte-identical, TOTAL
+        // 86565") held for the DeepSeek graph ONLY: its single rotary
+        // Expand (pads_end=[15,0,0,0]) declines at
+        // hasPadAndPadAtChannel, so the translated member PASSES with
+        // ZERO census delta there (the (j.38) no-op verified on OUR
+        // side); the LFM graph FIRES the FP16 arm once (the reference's
+        // own r21-wwp-probe census). No member_proof arm remains — the
+        // pass runs.
         // ConvertVPUIPCopyToSWCopy: the dynamically-legal gate returns
         // true (legal = keep as Copy) unless the element type is i4/u4
         // (convert_VPUIP_copy_to_SW_copy.cpp:272-278)
@@ -653,8 +626,6 @@ mod tests {
             "VPUIP.ComputeSESizes",
             "VPUIP.ConvertVPUIPCopyToSWCopy",
             "VPUIP.ConvertToDMA",
-            "VPUIP.OptimizeConcatViewCopies",
-            "VPUIP.WrapWithPermuteAsNNDMA",
             "VPUIP.MovePureViewOpBeforeCopy",
         ]
     }

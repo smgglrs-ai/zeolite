@@ -403,7 +403,22 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                         is_[ih],
                         geom.pad_top,
                         geom.pad_bottom,
-                    )?;
+                    )
+                    .map_err(|mut e| {
+                        e.message = format!(
+                            "{} — op {} at {:?} (out_end {:?}, in {:?}, kernel \
+                             {}x{}, pad {:?})",
+                            e.message,
+                            name.op,
+                            ctx.op(op).loc,
+                            out_end,
+                            is_,
+                            geom.ky,
+                            geom.kx,
+                            [geom.pad_left, geom.pad_right, geom.pad_top, geom.pad_bottom],
+                        );
+                        e
+                    })?;
                     let (in_x_begin, in_x_end) = input_for_output_dim(
                         0,
                         out_end[0] + 1,
@@ -412,7 +427,22 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                         is_[iw],
                         geom.pad_left,
                         geom.pad_right,
-                    )?;
+                    )
+                    .map_err(|mut e| {
+                        e.message = format!(
+                            "{} — op {} at {:?} (out_end {:?}, in {:?}, kernel \
+                             {}x{}, pad {:?})",
+                            e.message,
+                            name.op,
+                            ctx.op(op).loc,
+                            out_end,
+                            is_,
+                            geom.ky,
+                            geom.kx,
+                            [geom.pad_left, geom.pad_right, geom.pad_top, geom.pad_bottom],
+                        );
+                        e
+                    })?;
                     let full_ic = channels(&in_ty)?;
                     let alignment = 16i64;
                     let mut z_starts = Vec::new();
@@ -478,7 +508,24 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                     is_[ih],
                     geom.pad_top,
                     geom.pad_bottom,
-                )?;
+                )
+                .map_err(|mut e| {
+                    e.message = format!(
+                        "{} — op {} at {:?} (out {:?}, in {:?}, kernel {}x{} \
+                         stride {}x{} pad {:?})",
+                        e.message,
+                        name.op,
+                        ctx.op(op).loc,
+                        out_end,
+                        is_,
+                        geom.ky,
+                        geom.kx,
+                        geom.sy,
+                        geom.sx,
+                        [geom.pad_left, geom.pad_right, geom.pad_top, geom.pad_bottom],
+                    );
+                    e
+                })?;
                 let (in_x_begin, in_x_end) = input_for_output_dim(
                     0,
                     out_end[0] + 1,
@@ -487,7 +534,24 @@ impl Pass for ComputeNCEInputWorkloadsPass {
                     is_[iw],
                     geom.pad_left,
                     geom.pad_right,
-                )?;
+                )
+                .map_err(|mut e| {
+                    e.message = format!(
+                        "{} — op {} at {:?} (out {:?}, in {:?}, kernel {}x{} \
+                         stride {}x{} pad {:?})",
+                        e.message,
+                        name.op,
+                        ctx.op(op).loc,
+                        out_end,
+                        is_,
+                        geom.ky,
+                        geom.kx,
+                        geom.sy,
+                        geom.sx,
+                        [geom.pad_left, geom.pad_right, geom.pad_top, geom.pad_bottom],
+                    );
+                    e
+                })?;
                 // the channel rules (:33-90)
                 let full_ic = channels(&in_ty)?;
                 let out_c = out_end[2] + 1;

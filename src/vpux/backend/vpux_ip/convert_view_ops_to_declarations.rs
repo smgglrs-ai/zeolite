@@ -53,7 +53,6 @@
 //!   fires; recorded.
 
 use crate::vpux::core::aliases_info::AliasesInfo;
-use crate::vpux::ir::types::MemoryKind;
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -170,6 +169,7 @@ struct ViewPlan {
     op: OpId,
     /// the replaced value (the result; NonDistributedCast's operand —
     /// :188)
+    #[allow(dead_code)]
     orig_val: ValueId,
     /// the result whose type the new declaration carries (:209)
     out_val: ValueId,
@@ -387,7 +387,7 @@ fn inside_sw_kernel(ctx: &IrContext, op: OpId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vpux::ir::types::{DimsOrder, ElemType, NdType, Shape};
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
     use crate::vpux::ir::{create_op_at, OpBuilder, OpName};
 
     fn buf(shape: Vec<i64>, mem: MemoryKind) -> NdType {

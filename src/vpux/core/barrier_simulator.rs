@@ -291,7 +291,7 @@ impl BarrierSimulator {
                     !self.is_dynamic_barriers,
                     "Can't have both dynamic and static barriers at the same time"
                 );
-                let vid = self.barriers.len();
+                let _vid = self.barriers.len();
                 self.barrier_vid.push(op);
                 let id = ctx.get_attr(op, "id").and_then(|a| a.as_int()).unwrap_or(0);
                 self.barriers.push(BarrierConfig {
@@ -532,6 +532,7 @@ impl BarrierSimulator {
     /// simulateBarriers (cpp:379-606) — the main loop. The
     /// barrier-legalization arm is dead under the assign-pass call
     /// (barrierLegalization unset — see the module doc).
+    #[allow(unused_assignments)]
     pub fn simulate_barriers(&mut self, num_barriers: i64) -> Result<(), String> {
         assert!(
             num_barriers <= self.available_barriers,

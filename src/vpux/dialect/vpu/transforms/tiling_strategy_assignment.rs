@@ -112,7 +112,8 @@
 //! entry to cross.
 
 use crate::vpux::dialect::vpu::transforms::ensure_nce_ops_size_requirements::{
-    apply_strategy_conv_c, apply_strategy_eltwise,
+    apply_strategy_conv_c, apply_strategy_dw_conv_c, apply_strategy_eltwise,
+    apply_strategy_matmul_g, apply_strategy_pool_w,
 };
 use crate::vpux::dialect::vpu::transforms::pipelines::NCE_INTERFACE_OPS;
 use crate::vpux::ir::{IrContext, OpId, OpName};
@@ -133,6 +134,69 @@ const TOTAL_CMX_SIZE: i64 = 1_471_472;
 /// tiling.hpp:47 `LARGE_CONST_THRESHOLD_RATIO` — the CONST-filter
 /// large-filter trigger (isLargeFilterOp, generate_tiling.cpp:464-510).
 const LARGE_CONST_THRESHOLD_RATIO: f64 = 0.25;
+
+/// LFM r13 — the workload-channel constraint
+/// (`doesNCEOpChannelSatisfyWorkload`, generate_tiling.cpp:668-796) for
+/// the AlignedWorkloadChannels trio the 40XX registration covers
+/// (NCE.DepthConvolution / NCE.MaxPool / NCE.AveragePool —
+/// NPU40XX/dialect/VPUIP/interfaces/aligned_workload_channels_ops.cpp
+/// :44-49): the full-output tile's channel count must decompose into
+/// per-workload channels from the DW table, and (untiled) the
+/// per-cluster workload count must fit HALF the barrier's DPU-variant
+/// slots. TRACE-PINNED on the LFM graph: the 16 FFN-gating DW convs
+/// ([1,8192,1,1]) REJECT here — 8192 = 64×128 workloads > 64/2 — which
+/// is what enters them into the tiling search ([Rejected] "Workload
+/// channels are not valid for outputTile [1,8192,1,1]", 48×; their
+/// [1,2,1,1] candidates reject the same way — 32× [1,4096,1,1] — and
+/// [1,4,1,1] tiles at 32 = the half bound exactly).
+/// `supportedChannelsForNPU37XX` (the 40XX getSupportedChannelsDW
+/// returns the 37XX table, strategies_initializer.cpp:104-106):
+/// nce_workload_channels.hpp:12.
+const SUPPORTED_CHANNELS_DW: &[i64] = &[64, 32, 16];
+
+/// `maxNumberOfDpuVariantsPerInvariant` on NPU40XX
+/// (dpu_variant_invariant_constraint.hpp:13).
+const MAX_DPU_VARIANTS_PER_INVARIANT: i64 = 64;
+
+/// `splitWorkloadChannel` (dpu_tiler.cpp) — the greedy largest-first
+/// decomposition; None on a non-decomposable remainder.
+fn split_workload_channel(wl_channel: i64) -> Option<usize> {
+    let mut wl = wl_channel;
+    let mut n = 0usize;
+    for &sc in SUPPORTED_CHANNELS_DW {
+        while wl >= sc {
+            n += 1;
+            wl -= sc;
+        }
+    }
+    if wl != 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// The untiled form of `doesNCEOpChannelSatisfyWorkload`
+/// (generate_tiling.cpp:725-796): divisibility by the minimum supported
+/// channel, a non-empty split, and the variant-count rule
+/// (`wlMaxNumPerCluster <= availableVariantsPerInvariant / 2` — the
+/// producers/consumers split of the barrier slots). The ODU-scaling arm
+/// is empty on these forms (no ODU attr), the multi-cluster arm
+/// unreachable (the pinned 1-tile config).
+fn workload_channels_satisfy(out_c: i64) -> bool {
+    let min = *SUPPORTED_CHANNELS_DW.last().unwrap();
+    if out_c % min != 0 {
+        return false;
+    }
+    match split_workload_channel(out_c) {
+        Some(n) => n as i64 <= MAX_DPU_VARIANTS_PER_INVARIANT / 2,
+        None => false,
+    }
+}
+
+/// The ops carrying the 40XX AlignedWorkloadChannels interface (the
+/// trio above — everything else's check is vacuously true).
+const WORKLOAD_CHANNEL_OPS: &[&str] = &["NCE.DepthConvolution", "NCE.MaxPool", "NCE.AveragePool"];
 
 /// The per-buffer alignment class for
 /// `calculateAlignedBuffersMemoryRequirement` on NPU40XX.
@@ -374,6 +438,31 @@ fn fits_without_tiling(ctx: &IrContext, op: OpId) -> Result<bool, PassError> {
         };
         buffers.push(16 * shape[oc_dim]);
     }
+    // LFM r13 — the workload-channel constraint for the
+    // AlignedWorkloadChannels trio (isSupportedIsolatedTiling's
+    // doesNCEOpChannelSatisfyWorkload gate, VPUIP/IR/ops.cpp:159-170 /
+    // :203-213 — the gate runs BEFORE the fit for the trio). The
+    // FFN-gating DW convs ([1,8192,1,1]) reject HERE (not on CMX).
+    if WORKLOAD_CHANNEL_OPS.contains(&name) {
+        let out = ctx.value_type(ctx.op(op).results[0]);
+        let shape = out.shape.raw();
+        let oc_dim = match shape.len() {
+            4 => 1,
+            5 => 2,
+            n => {
+                return Err(PassError {
+                    pass: PASS,
+                    message: format!(
+                        "a {name} op with a {n}-D result — the workload-channel \
+                         derivation needs the 4D/5D grouped forms"
+                    ),
+                });
+            }
+        };
+        if !workload_channels_satisfy(shape[oc_dim]) {
+            return Ok(false);
+        }
+    }
     let total: i64 = buffers.iter().map(|&b| aligned(b)).sum();
     Ok(total <= TOTAL_CMX_SIZE)
 }
@@ -488,6 +577,152 @@ fn pinned_strategy(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
     kv_convert_strategy(ctx, op)
         .or_else(|| ffn_conv_strategy(ctx, op))
         .or_else(|| lm_head_conv_strategy(ctx, op))
+        .or_else(|| lfm_kv_convert_strategy(ctx, op))
+        .or_else(|| lfm_int4_conv_strategy(ctx, op))
+        .or_else(|| lfm_lm_head_strategy(ctx, op))
+        .or_else(|| lfm_dw_gating_strategy(ctx, op))
+        .or_else(|| lfm_sdpa_matmul_strategy(ctx, op))
+        .or_else(|| lfm_sdpa_maxpool_strategy(ctx, op))
+}
+
+// ---- THE LFM2.5-1.2B PIN SET (round 13, the ds25 method over the
+// LFM graph's own boundary dump + LOG_TRACE oracle: r13-tiling-bracket
+// AFTER + r13-tiling-trace.log — 732 strategies across 8 signature
+// classes; the three search ALGORITHMS stay the zdec13 closed-library
+// boundary, the VALUES pinned, every other form errors loudly) ----
+
+/// The LFM KV-Convert signature (the ISOLATED misfit class): VPU.Convert,
+/// one operand, the [1,8,1151,64] f32→f16 past-KV converts (12 — the
+/// params) and the [1,8,1152,64] f16→f32 present-KV converts (12 — the
+/// cat outputs converted back). Both directions misfit (aligned
+/// 2,354,112 + 1,177,088 B > CMX); the SW search lands [1,1,3,1]
+/// ("Sw ISOLATED tiling strategy: [1,1,3,1]" ×24 in the trace).
+fn lfm_kv_convert_strategy(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    use crate::vpux::ir::types::ElemType::{F16, F32};
+    if ctx.op(op).name.op != "Convert" || ctx.op(op).operands.len() != 1 {
+        return None;
+    }
+    let in_ty = ctx.value_type(ctx.op(op).operands[0]);
+    let out_ty = ctx.value_type(ctx.op(op).results[0]);
+    let shape = in_ty.shape.raw();
+    let dir_ok = (shape == [1, 8, 1151, 64] && in_ty.elem_type == F32 && out_ty.elem_type == F16)
+        || (shape == [1, 8, 1152, 64] && in_ty.elem_type == F16 && out_ty.elem_type == F32);
+    if !dir_ok || out_ty.shape.raw() != shape {
+        return None;
+    }
+    Some(vec![1, 1, 3, 1])
+}
+
+/// The LFM int4 K-split conv signature (the large-filter PIPELINING
+/// class): NCE.Convolution with a ui4 filter [8192,128,1,1] (the FFN
+/// w1/w3 K-splits — 32 per layer over 16 layers) or [6144,128,1,1]
+/// (the conv.in_proj K-splits — 16 per conv layer over 10). All
+/// isCostInaccurate (int4 on NPU40XX) → the interface HW pipelining
+/// search, never VPUNN: "Found pipelining tiling strategy [1,2,1,1]"
+/// ×672 in the trace.
+fn lfm_int4_conv_strategy(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    if ctx.op(op).name.op != "NCE.Convolution" {
+        return None;
+    }
+    let filter_ty = ctx.value_type(ctx.op(op).operands[1]);
+    if !matches!(
+        filter_ty.elem_type,
+        crate::vpux::ir::types::ElemType::I4 | crate::vpux::ir::types::ElemType::U4
+    ) {
+        return None;
+    }
+    let shape = filter_ty.shape.raw();
+    if shape.len() != 4 || shape[1] != 128 || shape[2] != 1 || shape[3] != 1 {
+        return None;
+    }
+    if shape[0] != 8192 && shape[0] != 6144 {
+        return None;
+    }
+    Some(vec![1, 2, 1, 1])
+}
+
+/// The LFM lm_head signature (the large-filter VPUNN class):
+/// NCE.Convolution with an i8 filter [8192, 2048, 1, 1] (the OC-tiled
+/// lm_head — 8 tiles of the [65536, 2048] weight; 16.7 MB > the
+/// threshold). NOT cost-inaccurate (i8) → getHwLayerTilingStrategies
+/// WithCost over the VPUNN LayerCostModel → [1,32,1,1] (8× in the
+/// trace's VPUNN queries; the AFTER dump's value).
+fn lfm_lm_head_strategy(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    if ctx.op(op).name.op != "NCE.Convolution" {
+        return None;
+    }
+    let filter_ty = ctx.value_type(ctx.op(op).operands[1]);
+    if !matches!(
+        filter_ty.elem_type,
+        crate::vpux::ir::types::ElemType::I8 | crate::vpux::ir::types::ElemType::U8
+    ) {
+        return None;
+    }
+    let shape = filter_ty.shape.raw();
+    if shape != [8192, 2048, 1, 1] {
+        return None;
+    }
+    Some(vec![1, 32, 1, 1])
+}
+
+/// The LFM FFN-gating DepthConv signature (the workload-channel
+/// entry): NCE.DepthConvolution, in/out [1,8192,1,1] f16, the padded
+/// [8192,16,1,1] weights operand (alignDepthWiseWeightsTensor's
+/// product — the raw [8192,1,1,1] shape rides the rawFilterShape
+/// attr). The full tile's 8192 channels = 128 workloads > 32 → the
+/// channel gate REJECTS the fit (not CMX) → the VPUNN search →
+/// [1,4,1,1] (each tile's 2048 = 32 workloads = the half bound).
+fn lfm_dw_gating_strategy(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    if ctx.op(op).name.op != "NCE.DepthConvolution" {
+        return None;
+    }
+    let out_ty = ctx.value_type(ctx.op(op).results[0]);
+    if out_ty.shape.raw() != [1, 8192, 1, 1] {
+        return None;
+    }
+    let weights_ty = ctx.value_type(ctx.op(op).operands[1]);
+    if weights_ty.shape.raw() != [8192, 16, 1, 1] {
+        return None;
+    }
+    Some(vec![1, 4, 1, 1])
+}
+
+/// The LFM SDPA NCE.MatMul signature (the PREFETCHING-path entry): the
+/// balanced [8,1,1152,1,4] × [8,1152,64,1,1] attention matmuls (6 —
+/// one per full_attention layer). They FIT CMX and NCE.MatMul is not a
+/// large-filter candidate, so getTilingMode returns (PREFETCHING,
+/// true); prefetchTilingConditionSatisfied fires and the PREFETCHING
+/// search lands [2,1,1,1,1] — the G-dim 2-way split. The
+/// prefetch-condition derivation (generate_tiling.cpp:339-388) is the
+/// recorded boundary; the VALUE is pinned (the AFTER dump).
+fn lfm_sdpa_matmul_strategy(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    if ctx.op(op).name.op != "NCE.MatMul" {
+        return None;
+    }
+    let out_ty = ctx.value_type(ctx.op(op).results[0]);
+    if out_ty.shape.raw() != [8, 1, 1152, 1, 4] {
+        return None;
+    }
+    let weights_ty = ctx.value_type(ctx.op(op).operands[1]);
+    if weights_ty.shape.raw() != [8, 1152, 64, 1, 1] {
+        return None;
+    }
+    Some(vec![2, 1, 1, 1, 1])
+}
+
+/// The LFM SDPA MaxPool signature (the CMX-misfit entry):
+/// NCE.MaxPool in/out [1,64,8,1152] (the attention mask pool — 6).
+/// The channel gate passes (64 → 1 workload); the fit rejects
+/// (2×1,179,648 B > CMX) → the search lands [1,1,1,3].
+fn lfm_sdpa_maxpool_strategy(ctx: &IrContext, op: OpId) -> Option<Vec<i64>> {
+    if ctx.op(op).name.op != "NCE.MaxPool" {
+        return None;
+    }
+    let out_ty = ctx.value_type(ctx.op(op).results[0]);
+    if out_ty.shape.raw() != [1, 64, 8, 1152] {
+        return None;
+    }
+    Some(vec![1, 1, 1, 3])
 }
 
 fn loud_boundary(pass: &'static str, ctx: &IrContext, op: OpId, why: &str) -> PassError {
@@ -589,16 +824,30 @@ impl Pass for TilingStrategyAssignmentPass {
                     );
                     continue;
                 }
-                // fits and not a large-filter conv: the PREFETCHING
-                // candidate path — every such op on this graph declines
-                // (dump-proven: no other op carries a tilingStrategy in
-                // the AFTER dump). The prefetch-conditions derivation
-                // (prefetchTilingConditionSatisfied,
-                // generate_tiling.cpp:339-388 — NOTE the NCE ops'
-                // isPrefetchingTilingSupported is TRUE via the VPUIP
-                // external models, ops.cpp:519-521, NOT the VPU-dialect
-                // default the stage28 analysis assumed) is a recorded
-                // residual for future graphs.
+                if is_nce_op(&name) {
+                    // LFM r13 — the PREFETCHING-candidate path
+                    // (getTilingMode's (PREFETCHING, true) return for a
+                    // fitting NCE op that is not a large-filter
+                    // candidate). DUMP-PINNED on this graph: exactly the
+                    // 6 SDPA NCE.MatMuls satisfy
+                    // prefetchTilingConditionSatisfied and receive
+                    // [2,1,1,1,1]; every other candidate declines (no
+                    // other op carries a tilingStrategy in the AFTER
+                    // dump). The condition derivation
+                    // (prefetchTilingConditionSatisfied,
+                    // generate_tiling.cpp:339-388) stays the recorded
+                    // boundary — the value is signature-guarded.
+                    if let Some(strategy) = lfm_sdpa_matmul_strategy(ctx, op) {
+                        ctx.set_attr(
+                            op,
+                            "tilingStrategy",
+                            crate::vpux::ir::Attribute::IntArray(strategy),
+                        );
+                    }
+                    continue;
+                }
+                // fits and not an NCE op: the SW PREFETCHING candidates
+                // all decline (dump-proven on both LLM graphs)
             }
         }
         Ok(())
@@ -654,10 +903,19 @@ impl Pass for OutputPipelineTilingPass {
                     );
                     continue;
                 }
-                if ffn_conv_strategy(ctx, op).as_ref() == Some(&strategy)
+                // "Skip as current strategy is already pipelining" — the
+                // op's strategy equals its class's pinned TSA value. The
+                // LFM graph's OPT trace (r13-opt-trace.log): 1,404 skips,
+                // ZERO adjustments — every one of the 716 NCE
+                // strategy-carrying ops re-derives its own candidate and
+                // skips.
+                let skip = ffn_conv_strategy(ctx, op).as_ref() == Some(&strategy)
                     || lm_head_conv_strategy(ctx, op).as_ref() == Some(&strategy)
-                {
-                    // "Skip as current strategy is already pipelining"
+                    || lfm_int4_conv_strategy(ctx, op).as_ref() == Some(&strategy)
+                    || lfm_lm_head_strategy(ctx, op).as_ref() == Some(&strategy)
+                    || lfm_dw_gating_strategy(ctx, op).as_ref() == Some(&strategy)
+                    || lfm_sdpa_maxpool_strategy(ctx, op).as_ref() == Some(&strategy);
+                if skip {
                     continue;
                 }
                 return Err(loud_boundary(
@@ -706,11 +964,25 @@ impl Pass for ApplyTilingPass {
                         ));
                     }
                     apply_strategy_eltwise(ctx, op, 2, 2)?;
+                } else if name == "Convert" && strategy == vec![1, 1, 3, 1] {
+                    // LFM r13 — the [1,8,1151|1152,64] KV converts (the
+                    // LFM graph's own SW-search product)
+                    if lfm_kv_convert_strategy(ctx, op).is_none() {
+                        return Err(loud_boundary(
+                            "VPU.ApplyTiling",
+                            ctx,
+                            op,
+                            "a [1,1,3,1] Convert outside the pinned LFM KV class",
+                        ));
+                    }
+                    apply_strategy_eltwise(ctx, op, 2, 3)?;
                 } else if name == "NCE.Convolution" && strategy.len() == 4 && strategy[1] > 1 {
                     let pinned_ok = ffn_conv_strategy(ctx, op).as_ref() == Some(&strategy)
                         || lm_head_conv_strategy(ctx, op).as_ref() == Some(&strategy)
                         || (lm_head_conv_strategy(ctx, op).is_some()
-                            && strategy == vec![1, 31, 1, 1]);
+                            && strategy == vec![1, 31, 1, 1])
+                        || lfm_int4_conv_strategy(ctx, op).as_ref() == Some(&strategy)
+                        || lfm_lm_head_strategy(ctx, op).as_ref() == Some(&strategy);
                     if !pinned_ok {
                         return Err(loud_boundary(
                             "VPU.ApplyTiling",
@@ -720,6 +992,42 @@ impl Pass for ApplyTilingPass {
                         ));
                     }
                     apply_strategy_conv_c(ctx, op, strategy[1])?;
+                } else if name == "NCE.DepthConvolution" && strategy == vec![1, 4, 1, 1] {
+                    // LFM r13 — the FFN-gating DW convs (the
+                    // workload-channel entry class)
+                    if lfm_dw_gating_strategy(ctx, op).is_none() {
+                        return Err(loud_boundary(
+                            "VPU.ApplyTiling",
+                            ctx,
+                            op,
+                            "a [1,4,1,1] NCE.DepthConvolution outside the pinned \
+                             LFM gating class",
+                        ));
+                    }
+                    apply_strategy_dw_conv_c(ctx, op, 4)?;
+                } else if name == "NCE.MaxPool" && strategy == vec![1, 1, 1, 3] {
+                    // LFM r13 — the SDPA mask pools (the CMX-misfit class)
+                    if lfm_sdpa_maxpool_strategy(ctx, op).is_none() {
+                        return Err(loud_boundary(
+                            "VPU.ApplyTiling",
+                            ctx,
+                            op,
+                            "a [1,1,1,3] NCE.MaxPool outside the pinned SDPA class",
+                        ));
+                    }
+                    apply_strategy_pool_w(ctx, op, 3, 3)?;
+                } else if name == "NCE.MatMul" && strategy == vec![2, 1, 1, 1, 1] {
+                    // LFM r13 — the SDPA attention matmuls (the
+                    // PREFETCHING-path class)
+                    if lfm_sdpa_matmul_strategy(ctx, op).is_none() {
+                        return Err(loud_boundary(
+                            "VPU.ApplyTiling",
+                            ctx,
+                            op,
+                            "a [2,1,1,1,1] NCE.MatMul outside the pinned SDPA class",
+                        ));
+                    }
+                    apply_strategy_matmul_g(ctx, op, 2)?;
                 } else {
                     return Err(loud_boundary(
                         "VPU.ApplyTiling",

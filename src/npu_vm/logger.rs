@@ -66,6 +66,7 @@ pub fn get_effective_log_level() -> LogLevel {
 /// recomputes the cached level (the OnceLock above is replaced via a
 /// mutable override used only under cfg(test)).
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn reset_logging_cache() {
     TEST_LEVEL_OVERRIDE.store(u8::MAX, std::sync::atomic::Ordering::SeqCst);
 }

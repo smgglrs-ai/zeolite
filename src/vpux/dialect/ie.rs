@@ -645,7 +645,7 @@ pub fn create_or_fold_reshape(
             ctx,
             OpName::new("const", "Declare"),
             vec![],
-            vec![content_ty],
+            vec![content_ty.clone()],
             Some(loc.to_string()),
             pos,
         );
@@ -664,6 +664,14 @@ pub fn create_or_fold_reshape(
         if let Some(a) = ctx.op(decl).attrs.get("storage_elem").cloned() {
             ctx.set_attr(new, "storage_elem", a);
         }
+        // ...and the :549 dequantize stamp rides the same window (see
+        // propagate_storage_elem)
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize").cloned() {
+            ctx.set_attr(new, "const_dequantize", a);
+        }
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize_shape").cloned() {
+            ctx.set_attr(new, "const_dequantize_shape", a);
+        }
         // the base window's splat count survives a reshape unchanged
         if let Some(a) = ctx.op(decl).attrs.get("lit_splat_count").cloned() {
             ctx.set_attr(new, "lit_splat_count", a);
@@ -679,6 +687,25 @@ pub fn create_or_fold_reshape(
             decl,
             format!("#const.Reshape<[{shape_text}]>"),
         );
+        // The fold product's CSE identity is the base const's identity
+        // + the transform (the reference's ContentAttr: base content
+        // + the appended transform — GreedyPatternRewriteDriver.cpp:
+        // 529-531 materializes the folded attr; the folder's
+        // uniquedConstants key is the ATTR, so resource-backed bases
+        // never merge on equal bytes alone). Without the derived key
+        // the product's `content` rides as materialized Bytes and the
+        // bytes-hash regime merges two createOrFold products of
+        // DIFFERENT import consts whose values happen to be equal (the
+        // LLM's Select zero-bound vs the FQ in_low class).
+        {
+            let tok = ctx.type_token(&content_ty);
+            let key = crate::vpux::passes::canonicalizer::derived_content_attr(
+                ctx,
+                decl,
+                format!("reshape::t{tok}"),
+            );
+            ctx.set_attr(new, "content_attr", key);
+        }
         return ctx.op(new).results[0];
     }
     let shape_attr = out_ty.shape.raw().to_vec();
@@ -741,7 +768,7 @@ pub fn create_or_fold_convert(
             ctx,
             OpName::new("const", "Declare"),
             vec![],
-            vec![out_ty],
+            vec![out_ty.clone()],
             Some(loc.to_string()),
             pos,
         );
@@ -796,6 +823,28 @@ pub fn create_or_fold_convert(
                 crate::vpux::ir::Attribute::Str(in_ty.elem_type.name().to_string()),
             );
             ctx.set_attr(new, "storage_elem", deepest);
+        }
+        // the :549 dequantize stamp rides the window through the cast
+        // (see propagate_storage_elem)
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize").cloned() {
+            ctx.set_attr(new, "const_dequantize", a);
+        }
+        if let Some(a) = ctx.op(decl).attrs.get("const_dequantize_shape").cloned() {
+            ctx.set_attr(new, "const_dequantize_shape", a);
+        }
+        // The fold product's CSE identity: the base const's identity +
+        // the transform (create_or_fold_reshape's comment — the same
+        // ContentAttr-model fix; without it the product's materialized
+        // Bytes content collides two products of different import
+        // consts with equal values).
+        {
+            let tok = ctx.type_token(&out_ty);
+            let key = crate::vpux::passes::canonicalizer::derived_content_attr(
+                ctx,
+                decl,
+                format!("convert::t{tok}"),
+            );
+            ctx.set_attr(new, "content_attr", key);
         }
         return ctx.op(new).results[0];
     }
@@ -965,24 +1014,122 @@ pub fn f16_bits_to_f32_pub(h: u16) -> f32 {
 /// product (every const fold that carries the content window over must
 /// keep the storage — the reference's transforms all operate on
 /// `getStorageElemType()` buffers).
+///
+/// MILE-55 (round 9): the `const_dequantize` stamp (the :549 symbolic
+/// form's quant params) rides the same window — the reference's chain
+/// keeps the quant casts composed through every transform (the FA
+/// chain carries CastElemType<quant.uniform<...>> under the
+/// Reshape/AffineReshape), so a fold product that keeps the raw
+/// window keeps the dequantize too. Without the copy the AR/Reshape
+/// folds orphaned the params and the blob-side reader fell back to
+/// the plain element widening.
 pub fn propagate_storage_elem(ctx: &mut IrContext, new: OpId, from: OpId) {
     if let Some(a) = ctx.op(from).attrs.get("storage_elem").cloned() {
         ctx.set_attr(new, "storage_elem", a);
+    }
+    if let Some(a) = ctx.op(from).attrs.get("const_dequantize").cloned() {
+        ctx.set_attr(new, "const_dequantize", a);
+    }
+    if let Some(a) = ctx.op(from).attrs.get("const_dequantize_shape").cloned() {
+        ctx.set_attr(new, "const_dequantize_shape", a);
     }
 }
 
 /// A const's content bytes materialized at its FINAL element type (the
 /// `getValues<type.elem>` read — the blob-side and sparsify-side form).
+///
+/// MILE-55 (round 9): a const carrying the `const_dequantize` stamp
+/// (the :549 symbolic form — split_fake_quant's const_dequantized)
+/// materializes THROUGH the dequantize: the raw storage window
+/// unpacked at the storage element, `(v - zp) * scale` per channel,
+/// realized at the expressed element — the reference's own chain
+/// reader (getValues over getStorageElemType + the
+/// DequantizeTransformation composed in the ContentAttr). The plain
+/// element widening below is NOT that read: it maps u8 232 to f16
+/// 232.0 where the chain maps it to (232 - zp) * scale.
 pub fn const_bytes_at_type(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
     let bytes = ctx
         .get_attr(op, "content_bytes")
         .or_else(|| ctx.get_attr(op, "content"))?
         .as_byte_slice()?;
-    let to = ctx.value(ctx.op(op).results[0]).ty.elem_type;
-    match storage_elem_of(ctx, op) {
-        Some(from) if from != to => Some(materialize_elem_bytes(&bytes, from, to)),
-        _ => Some(bytes.to_vec()),
+    let ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let to = ty.elem_type;
+    if let Some(crate::vpux::ir::Attribute::Str(spelling)) = ctx.get_attr(op, "const_dequantize") {
+        if let Ok(q) = crate::vpux::ir::types::parse_quantized_type(spelling) {
+            let storage_elem = storage_elem_of(ctx, op).or_else(|| match q.storage() {
+                crate::vpux::ir::types::QuantStorage::Elem(e) => Some(*e),
+                _ => None,
+            })?;
+            let vals =
+                crate::vpux::passes::split_fake_quant::unpack_storage_values(bytes, storage_elem)?;
+            // The quant axis indexes the STAMP-TIME shape (the
+            // [1,OC,1,K] form the :549 arm stamped); the reshape
+            // folds preserve the linear element order, so the channel
+            // is computed over that shape — the final reshaped type's
+            // dim-1 names a different axis.
+            let shape: Vec<i64> = ctx
+                .get_attr(op, "const_dequantize_shape")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .unwrap_or_else(|| ty.shape.raw().to_vec());
+            let (scales, zps, qdim) = match &q {
+                crate::vpux::ir::types::QuantizedType::Uniform {
+                    scale, zero_point, ..
+                } => (vec![*scale], vec![*zero_point], 0usize),
+                crate::vpux::ir::types::QuantizedType::UniformPerAxis {
+                    scales,
+                    zero_points,
+                    quantized_dim,
+                    ..
+                } => (scales.clone(), zero_points.clone(), *quantized_dim as usize),
+                _ => return None,
+            };
+            return Some(expand_splat_window(
+                crate::vpux::passes::split_fake_quant::dequantize_values(
+                    &vals, &shape, &scales, &zps, qdim, to,
+                ),
+                &ty,
+            ));
+        }
     }
+    match storage_elem_of(ctx, op) {
+        Some(from) if from != to => Some(expand_splat_window(
+            materialize_elem_bytes(&bytes, from, to),
+            &ty,
+        )),
+        _ => Some(expand_splat_window(bytes.to_vec(), &ty)),
+    }
+}
+
+/// `Content::copyTo`'s `fillBuf` (const/utils/content.cpp:95-110): a
+/// one-element window IS the splat form — the read fills
+/// type.numElements() values with the single element cast to the
+/// final elem (`std::fill_n(dstPtr, dst.size() / VALUE_BYTE_SIZE,
+/// doCast(src.front()))` over the copyTo target, whose size is
+/// `getBinarySize` = `content.getType().getTotalAllocSize()`,
+/// VPUASM/ops/const_buffer.cpp:18-26). The fold products keep a splat
+/// SYMBOLIC — create_const_content stamps the one-element window with
+/// `lit_splat_count` riding the base metadata, and the
+/// affine_reshape fold drops the count — so the expansion keys on the
+/// window-vs-type arity, the reference's own splat test
+/// (`src.size() == 1`). Sub-byte elements pack through
+/// copySubByteContent's own fill (content.cpp:116-133) — untouched
+/// here (the recorded scoping).
+fn expand_splat_window(bytes: Vec<u8>, ty: &crate::vpux::ir::types::NdType) -> Vec<u8> {
+    let elem = ty.elem_type;
+    if elem.bit_width() < 8 {
+        return bytes;
+    }
+    let width = (elem.bit_width() / 8) as usize;
+    let count = ty.num_elements() as usize;
+    if count <= 1 || bytes.len() != width {
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(count * width);
+    for _ in 0..count {
+        out.extend_from_slice(&bytes);
+    }
+    out
 }
 
 /// vpux::getValueLocation (utils/locations.cpp:28-52): the producing op's
@@ -1076,7 +1223,10 @@ pub fn create_reorder(
 /// (specialized.td def IE_PermuteCastOp; result type from
 /// VPU::inferPermuteReturnTypes, dialect/VPU/utils/type_infer.cpp:139-165:
 /// outMemShape = applyPerm(inMemShape, memPerm); outShape =
-/// outOrder.toLogicalOrder(outMemShape)).
+/// outOrder.toLogicalOrder(outMemShape)). The mem_perm rides as the
+/// permutation ORDER (DimsOrder::fromAffineMap of the reference's
+/// AffineMapAttr) — canonical orders print their name, the rest print
+/// the affine_map alias the lit printer assigns.
 pub fn create_permute_cast(
     ctx: &mut IrContext,
     pos: crate::vpux::ir::InsertPos,
@@ -1086,16 +1236,13 @@ pub fn create_permute_cast(
     mem_perm: DimsOrder,
 ) -> Result<OpId, String> {
     let in_ty = ctx.value(input).ty.clone();
-    // applyPerm(inMemShape, memPerm) — the only memPerm this translation
-    // builds is the minor identity (transpose_to_permute_cast.cpp:71-73);
-    // a non-identity memPerm is a loud gap.
-    let out_mem = if mem_perm.is_identity() {
-        in_ty.mem_shape()
-    } else {
-        return Err(format!(
-            "applyPerm with a non-identity mem_perm ('{mem_perm}') is not translated"
-        ));
-    };
+    // applyPerm(inMemShape, memPerm) — outMem[i] = inMem[perm[i]]
+    let in_mem = in_ty.mem_shape();
+    let out_mem: crate::vpux::ir::types::MemShape = mem_perm
+        .to_permutation()
+        .iter()
+        .map(|d| in_mem[d.0 as usize])
+        .collect();
     let out_shape = dst_order.to_logical_order(&out_mem);
     let out_ty = NdType::new(out_shape, dst_order, in_ty.elem_type, in_ty.mem_kind);
     let op = crate::vpux::ir::create_op_at(
@@ -1106,12 +1253,35 @@ pub fn create_permute_cast(
         Some(loc.to_string()),
         pos,
     );
+    // the mem_perm spelling: the BARE canonical name (the
+    // parse_order_attr readers' form) or the perm-array spelling for
+    // non-canonical orders — the printer resolves both to the #NAME /
+    // #map alias forms
+    let mem_perm_text = {
+        let name = mem_perm.canonical_name();
+        if !name.is_empty() {
+            name.to_string()
+        } else {
+            let perm: Vec<i64> = mem_perm
+                .to_permutation()
+                .iter()
+                .map(|d| d.0 as i64)
+                .collect();
+            format!(
+                "[{}]",
+                perm.iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    ctx.set_attr(op, "mem_perm", Attribute::Opaque(mem_perm_text));
     ctx.set_attr(
         op,
         "dst_order",
         Attribute::Opaque(order_attr_str(&dst_order)),
     );
-    ctx.set_attr(op, "mem_perm", Attribute::Opaque(order_attr_str(&mem_perm)));
     // the resolved-permutation shadows (the parse stamps the same pair
     // — the patterns read the IntArray form)
     let perm_of = |o: &DimsOrder| {
@@ -1531,4 +1701,87 @@ pub fn find_single_op_from_largest_input(
         }
     }
     Some(target_def)
+}
+
+#[cfg(test)]
+mod const_bytes_at_type_tests {
+    use super::const_bytes_at_type;
+    use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+    use crate::vpux::ir::{Attribute, IrContext, OpBuilder, OpName};
+
+    fn f16_4d(shape: Vec<i64>) -> NdType {
+        NdType::new(
+            Shape(shape),
+            DimsOrder::NCHW,
+            ElemType::F16,
+            MemoryKind::DDR,
+        )
+    }
+
+    fn declare_with_bytes(
+        ctx: &mut IrContext,
+        ty: NdType,
+        bytes: Vec<u8>,
+    ) -> crate::vpux::ir::OpId {
+        let mb = ctx.module_block();
+        let body = {
+            let mut b = OpBuilder::new(ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            body
+        };
+        let c = {
+            let mut b = OpBuilder::new(ctx);
+            let c = b.create(OpName::new("const", "Declare"), vec![], vec![ty], body);
+            let _ = b.create(OpName::new("func", "return"), vec![], vec![], body);
+            c
+        };
+        let shared: std::sync::Arc<[u8]> = bytes.into();
+        ctx.set_attr(c, "content", Attribute::Bytes(shared.clone()));
+        ctx.set_attr(c, "content_bytes", Attribute::Bytes(shared));
+        c
+    }
+
+    /// LFM ROUND 30 (the pad-window class): the const read expands a
+    /// SYMBOLIC splat to the result type's extent — `Content::copyTo`
+    /// reads through `fillBuf` (const/utils/content.cpp:95-110), whose
+    /// `src.size() == 1` arm fills type.numElements() values with the
+    /// single element at the final elem; the copyTo target's size is
+    /// the content type's total alloc size (VPUASM/ops/const_buffer.cpp
+    /// :18-26). The pass-created pad consts carry the one-element
+    /// window under the FULL type ([1,1,1,1151] f16 — the
+    /// create_const_content form whose `lit_splat_count` the
+    /// affine_reshape fold drops), so the pool packs 2,302 B of the
+    /// splat value, not the 2-B base window.
+    #[test]
+    fn splat_window_expands_to_the_type_extent() {
+        let mut ctx = IrContext::default();
+        // the pad const: a 2-B f16 splat base under [1,1,1,1151]
+        let c = declare_with_bytes(&mut ctx, f16_4d(vec![1, 1, 1, 1151]), vec![0, 0]);
+        let out = const_bytes_at_type(&ctx, c).unwrap();
+        assert_eq!(out.len(), 2_302, "the splat fills the type extent");
+        assert!(out.iter().all(|&b| b == 0), "the splat value fills");
+
+        // the same splat over an f32 storage: the materialize cast
+        // runs on the single element, THEN the fill (the fold chain's
+        // f32-base form)
+        let c32 = declare_with_bytes(&mut ctx, f16_4d(vec![1, 1, 1, 1151]), vec![0; 4]);
+        ctx.set_attr(c32, "storage_elem", Attribute::Str("f32".into()));
+        let out32 = const_bytes_at_type(&ctx, c32).unwrap();
+        assert_eq!(out32.len(), 2_302, "the cast splat element fills");
+        assert!(out32.iter().all(|&b| b == 0));
+
+        // a one-element TYPE keeps its window verbatim (count 1)
+        let unit = declare_with_bytes(&mut ctx, f16_4d(vec![1, 1, 1, 1]), vec![0x10, 0x20]);
+        let out_unit = const_bytes_at_type(&ctx, unit).unwrap();
+        assert_eq!(out_unit, vec![0x10, 0x20]);
+
+        // a DENSE window passes through unchanged
+        let dense = declare_with_bytes(
+            &mut ctx,
+            f16_4d(vec![1, 1, 1, 4]),
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+        );
+        let out_dense = const_bytes_at_type(&ctx, dense).unwrap();
+        assert_eq!(out_dense, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
 }

@@ -42,6 +42,14 @@ pub struct IEPipelineOptions {
     /// ReferenceSW alone overwrites it false (options_setup.hpp:221);
     /// the NPU40XX DefaultHW keeps the default.
     pub enable_convert_fc_to_conv: bool,
+    /// passes.hpp:635-637 — `enableD2SToTransposedConvConversion`,
+    /// default TRUE (llvm::cl::init(true)). The only overwrite to
+    /// false is the HOST dynamic-shape default (options_setup.hpp:246,
+    /// setupHostDynamicShapeDefaults — DepthToSpace as a SHAVE op for
+    /// HostCompile); the NPU40XX DefaultHW keeps the default, so the
+    /// buildConvertToEfficientOps :501-503 member RUNS under the
+    /// golden config.
+    pub enable_d2s_to_transposed_conv_conversion: bool,
 }
 
 impl Default for IEPipelineOptions {
@@ -50,6 +58,7 @@ impl Default for IEPipelineOptions {
             enable_grouped_matmul: true,
             force_attention_decomposition: true,
             enable_convert_fc_to_conv: true,
+            enable_d2s_to_transposed_conv_conversion: true,
         }
     }
 }
@@ -280,8 +289,12 @@ fn softmax_to_4d(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
 /// matmuls to tb=true by materializing an explicit Transpose on the
 /// non-transposed side, clearing both flags on the clone.
 fn rmmi_transpose_inputs(rw: &mut PatternRewriter, op: OpId) -> Result<bool, String> {
-    // :111-113 — only the tb=false form (isMatmulWithRHSTransposition)
-    if ie::matmul_transpose_a(rw.ctx, op) || ie::matmul_transpose_b(rw.ctx, op) {
+    // :111-113 — decline the canonical form only
+    // (isMatmulWithRHSTransposition, IE/utils/matmul.cpp:218-220:
+    // !transposeA && transposeB — LFM r13: previously transcribed as
+    // `ta || tb` decline, wrongly skipping the ta-true forms the
+    // canonicalizer may leave when its own sweep is bypassed)
+    if !ie::matmul_transpose_a(rw.ctx, op) && ie::matmul_transpose_b(rw.ctx, op) {
         return Ok(false);
     }
     // :115-126 — the swap-last-two order per input rank (rank < 2 has
@@ -310,14 +323,19 @@ fn rmmi_transpose_inputs(rw: &mut PatternRewriter, op: OpId) -> Result<bool, Str
     } else {
         input1
     };
-    // :141-144 getInput(transposeB, input2, "input_2"): tb=false (the
-    // only form reaching here) → transpose
-    let rank = rw.ctx.value(input2).ty.shape.rank();
-    let Some(perm) = swapped_order(rank) else {
-        return Ok(false);
+    // :141-144 getInput(transposeB, input2, "input_2"): tb=true → keep
+    // (the isTranspose arg); tb=false → transpose
+    let input2 = if ie::matmul_transpose_b(rw.ctx, op) {
+        input2
+    } else {
+        let rank = rw.ctx.value(input2).ty.shape.rank();
+        let Some(perm) = swapped_order(rank) else {
+            return Ok(false);
+        };
+        let v = ie::create_transpose(rw, op, input2, perm);
+        set_created_loc(rw, v, op, "input_2");
+        v
     };
-    let input2 = ie::create_transpose(rw, op, input2, perm);
-    set_created_loc(rw, input2, op, "input_2");
     // :146-148 — cloneMatMulOp(ta=false, tb=true) replaces the op
     let new_mm = ie::clone_matmul(rw, op, input1, input2, Some(false), Some(true));
     let out = rw.ctx.op(new_mm).results[0];
@@ -749,7 +767,7 @@ impl RewritePattern for VariadicSplitRewriter {
         let axis = if axis < 0 { axis + rank as i64 } else { axis } as usize;
         // getInferredSplitLengths: the explicit split_lengths attr, else
         // equal splits from num_splits (the opset1::Split semantics)
-        let split_lengths: Vec<i64> = match rw.ctx.get_attr(op, "split_lengths") {
+        let mut split_lengths: Vec<i64> = match rw.ctx.get_attr(op, "split_lengths") {
             Some(Attribute::IntArray(v)) => v.clone(),
             _ => {
                 let num_splits = rw
@@ -761,6 +779,20 @@ impl RewritePattern for VariadicSplitRewriter {
                 (0..num_splits).map(|_| split_len).collect()
             }
         };
+        // variadic_split.cpp:15-26 `inferLastSplitLength` — the -1
+        // ("infer the rest") entry resolves against the input's axis
+        // size: the -1 rides in the accumulate as -1, +1 corrects.
+        // LFM ROUND-16 (the [1,0,1,1] buffer root): the conv
+        // ListUnpack's (2048, 2048, -1) over [1,6144,1] — without the
+        // inference our third window was [4096, 4095) (the literal -1
+        // in ends), the StridedSlice resolve clamped it to size 0, and
+        // the ten empty gating-multiply buffers reached
+        // FeasibleAllocation's LinearScan as size-0 allocations (the
+        // partitioner's size > 0 assert — BT 42's new stop).
+        if let Some(neg) = split_lengths.iter().position(|&l| l == -1) {
+            let sum: i64 = split_lengths.iter().sum::<i64>() + 1;
+            split_lengths[neg] = in_shape[axis] - sum;
+        }
 
         let mut slice_values: Vec<ValueId> = Vec::with_capacity(split_lengths.len());
         let mut split_offset: i64 = 0;
@@ -776,7 +808,37 @@ impl RewritePattern for VariadicSplitRewriter {
             let strides = vec![1i64; rank];
             // the StridedSlice result type: the split's i-th output type
             let ty = result_tys[index].clone();
-            let slice = rw.create_before(op, ie::STRIDED_SLICE(), vec![input], vec![ty]);
+            // :49-59 — the insertion point is the output's FIRST USER
+            // (TODO #-155244: "We set the insertion point to the user
+            // operation to mimic the exact behaviour of the original
+            // ngraph pass. This is to circumvent a problem in
+            // FeasibleAllocationPass that would generate a different
+            // schedule otherwise.") — getFirstUser (analysis.cpp:21-29):
+            // the earliest user in block order, the op itself when
+            // unused.
+            let anchor = {
+                let users = rw.ctx.users(result_tys_index_value(rw.ctx, op, index));
+                let block = rw.ctx.op(op).block.expect("VariadicSplit has a block");
+                let mut first: Option<OpId> = None;
+                for &u in &users {
+                    let od = rw.ctx.op(u);
+                    if od.block == Some(block) {
+                        match first {
+                            Some(cur) => {
+                                let pos_cur =
+                                    rw.ctx.block(block).ops.iter().position(|&o| o == cur);
+                                let pos_u = rw.ctx.block(block).ops.iter().position(|&o| o == u);
+                                if pos_u < pos_cur {
+                                    first = Some(u);
+                                }
+                            }
+                            None => first = Some(u),
+                        }
+                    }
+                }
+                first.unwrap_or(op)
+            };
+            let slice = rw.create_before(anchor, ie::STRIDED_SLICE(), vec![input], vec![ty]);
             for (k, v) in [
                 ("begins", Attribute::IntArray(begins)),
                 ("ends", Attribute::IntArray(ends)),
@@ -795,6 +857,12 @@ impl RewritePattern for VariadicSplitRewriter {
         rw.replace_op(op, &slice_values);
         Ok(true)
     }
+}
+
+/// The i-th result Value of the VariadicSplit (the op is still live at
+/// the anchor resolution — replace_op runs after the loop).
+fn result_tys_index_value(ctx: &IrContext, op: OpId, index: usize) -> ValueId {
+    ctx.op(op).results[index]
 }
 
 /// convert_variadic_split_to_strided_slice.cpp:96-107 — a partial
@@ -1427,22 +1495,24 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::unroll_fully_connected::UnrollFullyConnectedPass,
     ));
-    for (id, cite) in [
-        (
-            "IE.move-multiply-divide-post-op",
-            "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
-        ),
-        (
-            "IE.swap-operations-with-gather-and-slice",
-            "dialect/IE/transforms/passes/swap_operations_with_gather_and_slice.cpp",
-        ),
-        (
-            "IE.merge-fully-connected",
-            "dialect/IE/transforms/passes/merge_fully_connected.cpp",
-        ),
-    ] {
+    for (id, cite) in [(
+        "IE.move-multiply-divide-post-op",
+        "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
+    )] {
         v.push(gap(id, cite));
     }
+    v.push(pass(
+        crate::vpux::passes::swap_operations_with_gather_and_slice::SwapOperationsWithGatherAndSlicePass,
+    )); // OperationConversion:21 — MILE-51 DSIE: TRANSLATED
+        // (MoveConvertBeforeGather — the attention-mask chain's f16->i8
+        // bridge sinks below the Gather at Reshape_12.pre_gather, the
+        // reference's own pre-[93] mask-chain form; MoveConvertAfterGather
+        // translated alongside; the Slice-rooted hoists are recorded
+        // no-fires on every gated graph — the pass's module doc)
+    v.push(gap(
+        "IE.merge-fully-connected",
+        "dialect/IE/transforms/passes/merge_fully_connected.cpp",
+    ));
     v.push(pass(ConvertMatMulToConvPass)); // OperationConversion:20 — corpus no-op (matcher)
                                            // OperationConversion:21-23 (pipelines.cpp:447-448) — ConvertFCToConv,
                                            // gated by enableConvertFCToConv (passes.td:1337-1339, default TRUE).
@@ -1571,13 +1641,24 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     ));
     // M ConvertToEfficientOps (pipelines.cpp:470-507): the members before
     // convert-shape-to-4d (:477)
-    v.push(gap(
-        "IE.convert-divide-to-multiply",
-        "dialect/IE/transforms/passes/convert_divide_to_multiply.cpp",
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.convert-divide-to-multiply — TRANSLATED (the builder's FIRST
+    // member, pipelines.cpp:474 — the four divisor rewrites: the const
+    // inverse, the FQ-backed re-FQ, the DQ-backed rescaled-quant chain,
+    // and the non-const Divide(1, x) form). The corpus carries no
+    // IE.Divide (the inventory doc's own record) — the byte gates
+    // arbitrate the value-neutrality. The reference's own NOTE at :475
+    // (ReAssociateMultiply relies on this pass) is why the reassociate
+    // member sits directly below.
+    v.push(pass(
+        crate::vpux::passes::convert_divide_to_multiply::ConvertDivideToMultiplyPass,
     ));
-    v.push(gap(
-        "IE.reassociate-multiply",
-        "dialect/IE/transforms/passes/reassociate_multiply.cpp",
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.reassociate-multiply — TRANSLATED (the two-Multiply
+    // associativity rewrite; the reference's own NOTE at :479 declares
+    // the dependency on the convert-divide-to-multiply member above)
+    v.push(pass(
+        crate::vpux::passes::reassociate_multiply::ReassociateMultiplyPass,
     ));
     v.push(pass(ConvertShapeTo4DPass::default())); // :477 — FIRES on every corpus entry
                                                    // QWEN ROUND-2 (pipeline-fidelity debt, all citation-pinned from
@@ -1590,30 +1671,50 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
                                                    // then declines the model-root Add — the reference's own path
     v.push(pass(CanonicalizerPass)); // :479 — "Canonicalizer required after ConvertShapeTo4DPass"
                                      // The remaining M members after convert-shape-to-4d (:478-507)
-    for (id, cite) in [
-        (
-            "IE.convert-gather-elements",
-            "dialect/IE/transforms/passes/convert_gather_elements_to_gather.cpp",
-        ),
-        (
-            "IE.convert-to-spatial-op",
-            "dialect/IE/transforms/passes/convert_to_spatial_op.cpp",
-        ),
-        (
-            "IE.convert-subtract-to-add",
-            "dialect/IE/transforms/passes/convert_subtract_to_add.cpp",
-        ),
-        (
-            "IE.swap-transpose-concat",
-            "dialect/IE/transforms/passes/swap_transpose_with_concat.cpp",
-        ),
-        (
-            "IE.convert-split-concat-to-affinereshape",
-            "dialect/IE/transforms/passes/convert_split_concat_to_affinereshape.cpp",
-        ),
-    ] {
-        v.push(gap(id, cite));
-    }
+                                     // pass-coverage round 4 (unit-block B) FLIP:
+                                     // IE.convert-gather-elements — TRANSLATED (the GatherElements ->
+                                     // Gather pair, pipelines.cpp:480 — the chunked flat-Gather form
+                                     // for the >32768-index DMA-safe class + the Tile pattern)
+    v.push(pass(
+        crate::vpux::passes::convert_gather_elements_to_gather::ConvertGatherElementsToGatherPass,
+    ));
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.convert-to-spatial-op — TRANSLATED (the Interpolate/Roll
+    // spatial transposes, pipelines.cpp:481 — the non-spatial
+    // interpolation into the H/W frame, the SEPtrs-gated roll
+    // transpose, and the slice-concat decompose)
+    v.push(pass(
+        crate::vpux::passes::convert_to_spatial_op::ConvertToSpatialOpPass,
+    ));
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.convert-subtract-to-add — TRANSLATED (the four-scenario
+    // Subtract -> Add/DW-conv rewrite; the cpp lives at
+    // convert_subtract_to_negative_add.cpp — the ctor the site calls
+    // is createConvertSubtractToAddPass)
+    v.push(pass(
+        crate::vpux::passes::convert_subtract_to_negative_add::ConvertSubtractToAddPass,
+    ));
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.swap-transpose-concat — TRANSLATED (the Concat-of-Transposes
+    // swap, pipelines.cpp:483). POSITION CORRECTION (recorded): the
+    // reference runs ConvertSubtractToAdd at :482 BEFORE
+    // SwapTransposeConcat at :483; this marker previously sat one slot
+    // early (before the Subtract flip) — a pre-existing flattening
+    // error against the pinned order (docs/vpux-wave4-ie-inventory.md
+    // line 112 lists them reference-ordered); the flip lands it at its
+    // pinned slot. The pass ALSO runs at buildAdjustLayoutPipeline
+    // :226 (still a gap there — the same Pass type runs twice, the
+    // CanonicalizerPass precedent).
+    v.push(pass(
+        crate::vpux::passes::swap_transpose_with_concat::SwapTransposeConcatPass,
+    ));
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.convert-split-concat-to-affinereshape — TRANSLATED (the
+    // Split-then-Concat round trip that only re-associates dims; the
+    // reassociation-map engine is the shared reshape_utils surface)
+    v.push(pass(
+        crate::vpux::passes::convert_split_concat_to_affinereshape::ConvertSplitConcatToAffineReshapePass,
+    ));
     // MILE-13: TRANSLATED (OptimizeSliceMultiplyConcat — the rotate-half
     // Slice·(−1)/Concat -> 1x1 Convolution chain, the Conv −28 /
     // Multiply(neg) −28 row owner; the GroupConv/Conv concat patterns
@@ -1628,9 +1729,10 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::swap_operations::SwapOperationsPass,
     )); // :486 — the first of the pipeline's THREE swap sites
     v.push(pass(CanonicalizerPass)); // :487 — the post-swap canonicalizer
-    for (id, cite) in [("IE.swap-pad", "dialect/IE/transforms/passes/swap_pad.cpp")] {
-        v.push(gap(id, cite));
-    }
+                                     // pass-coverage round 4 (unit-block A) FLIP: IE.swap-pad-layer —
+                                     // TRANSLATED (the td name SwapPadLayer, passes.td:3581; the old
+                                     // marker's "IE.swap-pad" spelling retires with the flip)
+    v.push(pass(crate::vpux::passes::swap_pad::SwapPadLayerPass));
     // stage38-regdebt FLIP: IE.fuse-scale — TRANSLATED (same
     // registry-debt class; runs in the gqa corpus chain)
     v.push(pass(crate::vpux::passes::fuse_scale::FuseScalePass));
@@ -1644,12 +1746,13 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::broadcast_input_for_add::BroadcastInputForAddPass,
     ));
-    for (id, cite) in [(
-        "IE.convert-grn-to-normalize-l2",
-        "dialect/IE/transforms/passes/convert_grn_to_normalize_l2.cpp",
-    )] {
-        v.push(gap(id, cite));
-    }
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.convert-grn-to-normalizel2 — TRANSLATED (the td name
+    // convert-grn-to-normalizel2, passes.td:2272; the old marker's
+    // "IE.convert-grn-to-normalize-l2" spelling retires with the flip)
+    v.push(pass(
+        crate::vpux::passes::convert_grn_to_normalize_l2::ConvertGRNToNormalizeL2Pass,
+    ));
     // the trace's member 143 — ConvertToScaleShift (the mnist route: the
     // conv-bias Adds become ScaleShift; the member-144 Canonicalizer's
     // FuseConvAndBias then folds them into the convs' bias operands)
@@ -1662,33 +1765,58 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::resolve_scatter_update_by_transpose::ResolveScatterUpdateByTransposePass,
     ));
-    for (id, cite) in [(
-        "IE.convert-groupconv-to-conv",
-        "dialect/IE/transforms/passes/convert_groupconv_to_conv.cpp",
-    )] {
-        v.push(gap(id, cite));
-    }
+    // stage54-adjvpu FLIP: IE.convert-groupconv-to-conv — TRANSLATED
+    // (the buildConvertToEfficientOps member, pipelines.cpp:498; the
+    // reference runs the pass here AND at :393 below — the same Pass
+    // type at both, the CanonicalizerPass precedent)
+    v.push(pass(
+        crate::vpux::passes::convert_groupconv_to_conv::ConvertGroupConvToConvPass,
+    ));
     v.push(pass(
         crate::vpux::passes::swap_operations::SwapOperationsPass,
     )); // :500 — the third swap site ("Required to avoid performance
         // regression related to AddOp"), between ConvertGroupConvToConv
         // and the D2S block
-    for (id, cite) in [
-        (
-            "IE.convert-d2s-to-transposed-conv",
-            "dialect/IE/transforms/passes/convert_d2s_to_transpose_conv.cpp",
-        ),
-        (
-            "IE.swap-d2s-scale-shift",
-            "dialect/IE/transforms/passes/swap_d2s_scale_shift.cpp",
-        ),
-        (
-            "IE.convert-reverse-to-dw-conv",
-            "dialect/IE/transforms/passes/convert_reverse_to_dw_conv.cpp",
-        ),
-    ] {
-        v.push(gap(id, cite));
+        // pass-coverage round 4 (unit-block B) FLIP:
+        // IE.convert-d2s-to-transposed-conv — TRANSLATED (the
+        // buildConvertToEfficientOps member, pipelines.cpp:501-503). THE
+        // OPTION GATE, RESOLVED WITH EVIDENCE: the member is gated by
+        // `enableD2SToTransposedConvConversion`
+        // (include/vpux/compiler/dialect/IE/transforms/passes.hpp:635-637),
+        // `llvm::cl::init(true)` — and the ONLY overwrite-to-false in the
+        // tree is the HOST dynamic-shape default
+        // (pipelines/options_setup.hpp:246,
+        // setupHostDynamicShapeDefaults — "the below options enable
+        // DepthToSpace as a SHAVE operator" for HostCompile); the NPU40XX
+        // DefaultHW setup (dialect_pipeline_strategy.cpp:30-49) touches
+        // neither D2S option, so under the GOLDEN config the option is ON
+        // and the pass RUNS — wired as a normal option-gated push (the
+        // enableConvertFCToConv precedent at OperationConversion:21-23).
+    if options.enable_d2s_to_transposed_conv_conversion {
+        v.push(pass(
+            crate::vpux::passes::convert_d2s_to_transpose_conv::ConvertDepth2SpaceToTransposedConvPass,
+        ));
     }
+    // pass-coverage round 4 (unit-block A) FLIP:
+    // IE.swap-d2s-and-scale-shift — TRANSLATED (the td name
+    // SwapD2SAndScaleShift, passes.td:6018; the old marker's
+    // "IE.swap-d2s-scale-shift" spelling retires with the flip). The
+    // reference's own NOTE declares the dependency on the gated
+    // convert-d2s-to-transposed-conv member above
+    v.push(pass(
+        crate::vpux::passes::swap_d2s_scale_shift::SwapD2SAndScaleShiftPass,
+    ));
+    // pass-coverage round 4 (unit-block B) FLIP:
+    // IE.convert-reverse-to-dw-conv — TRANSLATED (the
+    // buildConvertToEfficientOps TAIL member, pipelines.cpp:505 — the
+    // INDEX-mode Reverse -> H*W depthwise GroupConvolution rewrite).
+    // THE BUILDER IS NOW FULLY CLOSED: zero gap() markers remain in
+    // buildConvertToEfficientOpsPipeline's flattened section (the
+    // second reference builder at complete coverage, after
+    // buildAdjustForVPUPipeline).
+    v.push(pass(
+        crate::vpux::passes::convert_reverse_to_dw_conv::ConvertReverseToDWConvPass,
+    ));
     // buildAdjustForVPUPipeline (pipelines.cpp:377-408) — the flattened
     // member list (trace members 150-171). The walk/conversion passes
     // (150-164) target legalized classes absent from the corpus; the
@@ -1696,31 +1824,113 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     // set — TRANSLATED (the dump-derived round 3): the mnist ReLUs
     // become post_op = #IE.Relu<> on the convs (verified against the
     // member-165 reference dump).
-    v.push(gap(
-        "IE.adjust-for-vpu.legalizations<a>",
-        "dialect/IE/transforms/pipelines.cpp:380-384 (trace members 150-154: LegalizeDilatedConvolution, ConvertPaddingsToFloorMode, ConvertNearestToBroadCastOrStridedConcat, ConvertBilinearToStridedConcatAndConv, ConvertBroadcastToTile — no legalized class exists on the corpus)",
-    ));
-    // QWEN ROUND-2: TRANSLATED (convert-scatter, :387 — the 6th of the
-    // legalizations) — the stateless-export mask ScatterNDUpdate's
-    // full-coverage identity passthrough (the round-1 ledger's
-    // ScatterNDUpdate +1 row; probe q2-scatter-{before,after})
+    v.push(pass(
+        crate::vpux::passes::legalize_dilated_conv::LegalizeDilatedConvolutionPass,
+    )); // :382 — the FIRST legalize-dilated-conv run: legalize the
+        // pre-existing dilated Conv/GroupConv ahead of the conversion
+        // members (the second run sits at :391 below — the same Pass
+        // type pushed twice, the CanonicalizerPass precedent; E#222712)
+    v.push(pass(
+        crate::vpux::passes::convert_paddings_to_floor_mode::ConvertPaddingsToFloorModePass,
+    )); // :383 — the unconditional pool/conv pad retyping (a
+        // floor-rounded pool rewrites identical values — the corpus
+        // byte gates arbitrate the value-neutrality)
+        // :386 — convert-broadcast-to-tile ALSO runs here in the reference;
+        // the pass is translated and registered at its second site
+        // (buildScaleShiftProcessingPipeline :412) and that single run is
+        // value-neutral on every gated graph (the byte gates' own record —
+        // the qwen golden is byte-identical with one run)
+    v.push(pass(
+        crate::vpux::passes::convert_nearest_to_broadcast_or_strided_concat::ConvertNearestToBroadcastOrStridedConcatPass,
+    )); // :384 — the NEAREST resize unwrap: the broadcast-equivalent
+        // form becomes IE.Broadcast over an out_shape const, the
+        // N-times ASYMMETRIC form becomes the strided-concat pair
+        // (the SEPtrs-enabled decline rides the config option)
+    v.push(pass(
+        crate::vpux::passes::convert_bilinear_to_strided_concat_and_conv::ConvertBilinearToStridedConcatAndConvPass,
+    )); // :385 — the bilinear resize unwrap: the strided-concat
+        // nearest core + the depthwise average conv (the 2x2
+        // ASYMMETRIC V2 fast path, the small-channel Reorder/MemPermute
+        // split)
+        // QWEN ROUND-2: TRANSLATED (convert-scatter, :387 — the 6th of the
+        // legalizations) — the stateless-export mask ScatterNDUpdate's
+        // full-coverage identity passthrough (the round-1 ledger's
+        // ScatterNDUpdate +1 row; probe q2-scatter-{before,after})
     v.push(pass(
         crate::vpux::passes::convert_scatter::ConvertScatterPass,
     ));
-    v.push(gap(
-        "IE.adjust-for-vpu.legalizations<b>",
-        "dialect/IE/transforms/pipelines.cpp:388-393 (trace members 156-164: ConvertTransposedConv2DToConv2D, LegalizeDilatedConvolution-2nd, ConvertGroupTransposedConvToGroupConv, ConvertGroupConvToConv, ConvertUpsamplingToStridedConcat, ConvertNegativePadToSlice, ConvertNonConstantPadToSliceAndConcat — no legalized class exists on the corpus)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::convert_transposedconv_to_conv::ConvertTransposedConv2DToConv2DPass,
+    )); // :388 — the transposed-conv unwrap: the IE.Upsampling pad
+        // window ((K-1)*dilation, the output-padding absorption) + the
+        // stride-1 Convolution carrying the ORIG dilations (E#222712)
+        // + the output_shape slice crop + the output FQ re-stamp
+    v.push(pass(
+        crate::vpux::passes::convert_grouptransposedconv_to_groupconv::ConvertGroupTransposedConvToGroupConvPass,
+    )); // :389 — the group form: the 5D filter's 4D reshape (a const
+        // filter folds into the #const.Reshape transform) + the
+        // DIRECT depthwise path (ExpandDilated + the equivalent pads,
+        // E#222712) + the stride-1 GroupConv carrying the groups
+    v.push(pass(
+        crate::vpux::passes::legalize_dilated_conv::LegalizeDilatedConvolutionPass,
+    )); // :391 — the SECOND legalize-dilated-conv run: legalize the
+        // dilated Convs/GroupConvs the two conversion passes above
+        // introduce (E#222712; the same Pass type as :382)
+    v.push(pass(
+        crate::vpux::passes::convert_grouptransposedconv_to_transposedconv::ConvertGroupTransposedConvToTransposedConvPass,
+    )); // :392 — the SE-path splitter: a GroupTransposedConv the SE
+        // model CLAIMS (the REVERSE gate of :388/:389) becomes
+        // per-group TransposedConvs + the C-axis Concat (the
+        // non-depthwise arm) or the block-diagonal weights const +
+        // ONE TransposedConv (the depthwise arm); with the option off
+        // (the corpus form) the pass is a no-op
+        // stage54-adjvpu FLIP: IE.convert-groupconv-to-conv<b> — TRANSLATED
+        // (the AdjustForVU member, pipelines.cpp:393; the same Pass type
+        // as the buildConvertToEfficientOps :498 site above — the reference
+        // runs the pass twice)
+    v.push(pass(
+        crate::vpux::passes::convert_groupconv_to_conv::ConvertGroupConvToConvPass,
+    )); // :393
+    v.push(pass(
+        crate::vpux::passes::convert_upsampling_to_strided_concat::ConvertUpsamplingToStridedConcatPass,
+    )); // :394 — the upsampling unwrap: the per-axis [input, zeros]
+        // strided-concat pair + the oversample slice + the residual
+        // CONSTANT pad (the DMA-able form re-stamps its pads)
+    v.push(pass(
+        crate::vpux::passes::convert_negative_pad_to_slice::ConvertNegativePadToSlicePass,
+    )); // :395 — the negative-pad Slice split
+    v.push(pass(
+        crate::vpux::passes::convert_non_constant_pad_to_slice_and_concat::ConvertNonConstantPadToSliceAndConcatPass,
+    )); // :396 — the EDGE/REFLECT pad unwrap
     v.push(pass(
         crate::vpux::passes::fuse_activation_ops::FuseActivationOpsPass,
     )); // member 165 — the AdjustForVU rewriter executor's
         // fuse-activation-ops set
-    v.push(gap(
-        "IE.adjust-for-vpu.tail",
-        "dialect/IE/transforms/pipelines.cpp:397-405 (trace members 166-168+170: ConvertPadToConcat, ConvertDepth2SpaceLayer, ConvertSpace2DepthLayer, OptimizeOpSlice — no Pad/Depth2Space/Space2Depth on the corpus)",
-    ));
-    v.push(pass(CanonicalizerPass)); // member 169 — the AdjustForVU tail canonicalizer
-    v.push(pass(CanonicalizerPass)); // member 171 — the second tail canonicalizer
+    v.push(pass(
+        crate::vpux::passes::convert_pad_to_concat::ConvertPadToConcatPass,
+    )); // :402 — the CONSTANT-mode pad unwrap: per-axis consts + concats
+        // stage54-adjvpu FLIP: IE.convert-depthToSpace — TRANSLATED
+        // (the AdjustForVU member, pipelines.cpp:403; the DMA-able decline
+        // is the pass's entire behavior at the NPU4000 pin — the op stays
+        // for the DepthToSpaceDMA lowering)
+    v.push(pass(
+        crate::vpux::passes::convert_depth2space::ConvertDepth2SpaceLayerPass,
+    )); // :403
+        // stage54-adjvpu FLIP: IE.convert-spaceToDepth — TRANSLATED
+        // (pipelines.cpp:404; the block_size-vs-max-planes DMA gate
+        // declines on every lit form at the pin)
+    v.push(pass(
+        crate::vpux::passes::convert_space2depth::ConvertSpace2DepthLayerPass,
+    )); // :404
+    v.push(pass(CanonicalizerPass)); // member 169 — the AdjustForVU tail canonicalizer (:405)
+                                     // stage54-adjvpu FLIP: IE.optimize-op-slice — TRANSLATED (the
+                                     // AdjustForVU member, pipelines.cpp:406; the two
+                                     // collectOpsAndApplyPatterns sweeps — ConcatSlice/TileSlice/RMS
+                                     // then the SliceConcat fusion)
+    v.push(pass(
+        crate::vpux::passes::optimize_op_slice::OptimizeOpSlicePass,
+    )); // :406
+    v.push(pass(CanonicalizerPass)); // member 171 — the second tail canonicalizer (:407)
                                      // :259 — CSE between the stages
     v.push(pass(CsePass));
     // buildHandleHyperParametersPipeline (:509-518) — the six members in
@@ -1794,10 +2004,15 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.swap-fake-quant-with-reshape-and-strided-slice",
         "dialect/IE/transforms/passes/swap_fq_with_reshape_and_strided_slice.cpp (:30)",
     ));
-    v.push(gap(
-        "IE.swap-convert-with-reshape-kind-ops",
-        "dialect/IE/transforms/passes/swap_convert_with_reshape_kind_ops.cpp (:31)",
-    ));
+    v.push(pass(
+        crate::vpux::passes::swap_convert_with_reshape_kind_ops::SwapConvertWithReshapeKindOpsPass,
+    )); // :31 — MILE-51 DSIE: TRANSLATED
+        // (PropagateConvertToFuseConverter — the attention-mask chain's
+        // Convert(si64->f16) + Convert(f16->i8) pair fuses FORWARD through
+        // the reshape pair into the single Convert(si64->i8)@.forward head
+        // with the middle retyped i8, the reference's own IE-exit mask
+        // chain; OpSwapConverter + EliminateConvertRoundTrip translated
+        // alongside)
     v.push(gap(
         "IE.align-scales",
         "dialect/IE/transforms/passes/align_scales.cpp (:33, enableAlignScales default TRUE)",
@@ -2004,10 +2219,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.unroll-batch",
         "dialect/IE/transforms/pipelines.cpp:69-71 (gated on batchUnrollOptions — absent in the DefaultHW config; the graph is batch-1)",
     ));
-    v.push(gap(
-        "IE.upstream-slice",
-        "dialect/IE/transforms/passes/upstream_slice.cpp (pipelines.cpp:72; untranslated — the recorded registry debt)",
-    ));
+    // LFM ROUND-16 (the mask-window marshalling root): member 205 —
+    // the reference's own UpstreamSlice BEFORE/AFTER (r16-us-probe)
+    // shows SliceUpstreamWithAffineReshape firing on the attention-
+    // mask window chain (the [69] UseUserPrecision restore IS the
+    // pattern's eltwise — IE_ConvertOp carries IE_EltwiseOp,
+    // data_type.td:26): the slice re-roots at the raw-parameter AR
+    // side and the restore rebuilds BELOW it, where the trailing
+    // canonicalizer composes the AR pairs to the identity fold and
+    // fuses the restore into the conv-mul Convert — the IE-exit
+    // `Slice %attention_mask [0,1151] -> AR -> Convert{f16}` inline
+    // form. Without the member our walk kept the restore between the
+    // parameter and the slice; member 210's MoveThroughSlice then
+    // 4-D-ified the slice over the far-away [1,1,1,1152] I32
+    // SW-convert — round 15's BT-42 SSA-dominance violation.
+    v.push(pass(crate::vpux::passes::upstream_slice::UpstreamSlicePass)); // :72 — the BatchTransformation site
     v.push(pass(
         crate::vpux::passes::convert_branches_concat_to_conv::ConvertBranchesConcatToConvPass,
     )); // :73 — the BatchTransformation site (the 2nd; the
@@ -2020,10 +2246,21 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.swap-mvn-with-transpose",
         "dialect/IE/transforms/passes/swap_mvn_with_transopose.cpp (no MVN in the corpus)",
     ));
-    v.push(gap(
-        "IE.insert-reorder-between-layer-and-concat",
-        "dialect/IE/transforms/passes/insert_reorder_before_concat.cpp (enableForceZMajorConcat=true, passes.hpp:72-74; no Concat in the corpus)",
-    ));
+    // LFM ROUND-18 (the state-ring NHWC marshalling root — the blob's
+    // biggest mass): member 209 fires on the 10 conv-state window
+    // concats (2 inputs; the state arm's AffineReshape parent; the mul
+    // arm's AlignedChannels GroupConvolution) — the reference's own
+    // product is the Reorder{NHWC} sandwich + the per_axis axis-form
+    // concat (r18-par-probe.ir, its PropagateAffineReshape BEFORE
+    // section), which is what makes member 210's MoveThroughConcat
+    // decline ("Incorrect Concat parameters" — the r18-par-probe trace)
+    // and keeps the per-arm marshalling whose MemPermutes become the 20
+    // conv-state MaxPool NCE tasks. The wave-6 gap note ("no Concat in
+    // the corpus") was the corpus-era judgment; the LFM graph
+    // discriminates it.
+    v.push(pass(
+        crate::vpux::passes::insert_reorder_before_concat::InsertReorderBetweenLayerAndConcatPass,
+    )); // :219 — enableForceZMajorConcat=true (passes.hpp:72-74)
     v.push(pass(
         crate::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
     )); // :222 — TRANSLATED (wave 6): FIRES on zdec2 (AR 45->37)
@@ -2259,9 +2496,27 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.dimension-alignment",
         "dialect/IE/transforms/pipelines.cpp:33-44 (AlignDimensionsForDPU, AdjustInputShape-2nd site, canonicalizer, THE 3RD propagate-affine-reshape site :39, OptimizeSliceExpand, canonicalizer)",
     ));
+    // NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 —
+    // arch40xx::buildFinalTransformationPipeline (after DimensionAlignment,
+    // before the Shave configs / ConvertIEToVPUNCE). LFM ROUND 37: the
+    // FIRST member TRANSLATED — the ODU-permute adaptor that re-stamps
+    // the 1-dim-carrying outputs of the LayerWithPermuteInterface ops
+    // (Convolution/GroupConvolution/TransposedConvolution/MaxPool/
+    // AvgPool/Add/Interpolate — the arch37xx table the 40XX registry
+    // reuses, NPU40XX/interfaces_registry.cpp:45-46) to the ODU's
+    // better-read order + a restoring PermuteCast: the LFM's 20
+    // conv-state MaxPools ([1,2048,3,1] NCHW out, W=1 → NWCH) are the
+    // blob's odu_cfg configurePermuteMode residue class (a) — the r36
+    // round's 2-section remainder. The SDPA MaxPools decline at the
+    // 1-dims gate, the pools/convs/adds at in==out; the corpus chains
+    // never reach this member (their pinned stage lists end at
+    // convert-mem-permute-to-op).
+    v.push(pass(
+        crate::vpux::passes::adapt_odu_permute::AdaptODUPermutePass,
+    )); // buildFinalTransformationPipeline:122
     v.push(gap(
-        "IE.final-transformation",
-        "NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 (adapt-odu-permute, fuse-inefficient-tile-for-add, optimize-identity-pool, propagate-shape-cast/permute-cast)",
+        "IE.final-transformation<rest>",
+        "NPU40XX/dialect/IE/transforms/pipelines.cpp:124-140 (fuse-inefficient-tile-for-add, convert-expand-to-conv, optimize-identity-pool, fuse-D2S-expand-channels, propagate-shape-cast/permute-cast, move-dynamic-dequantize-to-user)",
     ));
     v.push(gap(
         "Shave.apply-external-kernel-configs",

@@ -498,6 +498,7 @@ struct OutputConcatPart {
     copy_op: OpId,
     slice_op: Option<OpId>,
     nce_op: OpId,
+    #[allow(dead_code)]
     nce_input: usize,
 }
 

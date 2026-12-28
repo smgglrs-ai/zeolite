@@ -13,6 +13,35 @@ use std::hash::Hash;
 
 use crate::vpux::core::partitioner::{AddressType, Direction, Partitioner, INVALID_ADDRESS};
 
+/// ZEOLITE_PART_TRACE=<path> (LFM r34): the partitioner-event probe —
+/// every scan alloc/free with the resulting gap-list signature, so the
+/// Rust scan's partitioner state can be diffed against the 1:1 replay
+/// (scripts/lfm-r34-partitioner-replay.py) and the reference's own
+/// trace. Zero output unless the env var is set. LFM r36: the alloc/free
+/// lines carry the range's ValueId and the driver prints per-exec
+/// markers + a final (ValueId -> addr/size/loc) manifest, so the DDR
+/// substream's request order can be joined to the FA-exit exec table.
+pub(crate) fn part_trace(msg: &str) {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let f = FILE.get_or_init(|| {
+        let path = std::env::var("ZEOLITE_PART_TRACE").ok()?;
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        Some(Mutex::new(f))
+    });
+    if let Some(m) = f {
+        let _ = writeln!(m.lock().unwrap(), "{msg}");
+    }
+}
+
+use std::fs::OpenOptions;
+
 /// linear_scan.hpp:26-33 — the Handler interface requirements.
 pub trait ScanHandler<LiveRange> {
     fn is_alive(&self, r: &LiveRange) -> bool;
@@ -29,13 +58,13 @@ pub trait ScanHandler<LiveRange> {
 
 /// linear_scan.hpp:53 LinearScan.
 #[derive(Clone)]
-pub struct LinearScan<L: Clone + Eq + Hash, H: ScanHandler<L>> {
+pub struct LinearScan<L: Clone + Eq + Hash + std::fmt::Debug, H: ScanHandler<L>> {
     partitioner: Partitioner,
     live_ranges: Vec<L>,
     handler: H,
 }
 
-impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
+impl<L: Clone + Eq + Hash + std::fmt::Debug, H: ScanHandler<L>> LinearScan<L, H> {
     /// linear_scan.hpp:61-70 — with pre-reserved (address, size) regions.
     pub fn with_reserved(
         size: AddressType,
@@ -299,6 +328,7 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
     }
 
     /// linear_scan.hpp:562-601 allocDynamicRange.
+    #[allow(unused_assignments)]
     fn alloc_dynamic_range(
         &mut self,
         new_range: &L,
@@ -335,6 +365,14 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
 
         guard.push((new_addr, new_size));
         *out_addr = new_addr;
+        let gaps = self.partitioner.gaps();
+        let sig = gaps.iter().map(|g| g.end - g.begin).sum::<AddressType>();
+        part_trace(&format!(
+            "alloc {new_addr} {new_size} gs {} {} v{:?}",
+            gaps.len(),
+            sig,
+            new_range
+        ));
         true
     }
 
@@ -343,8 +381,12 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
         let range = self.live_ranges[idx].clone();
         let addr = self.handler.get_address(&range);
         let size = self.handler.get_size(&range);
+        part_trace(&format!("free {addr} {size} v{range:?}"));
         self.partitioner.free(addr, size);
         self.handler.freed(&range);
+        let gaps = self.partitioner.gaps();
+        let sig = gaps.iter().map(|g| g.end - g.begin).sum::<AddressType>();
+        part_trace(&format!("gs {} {}", gaps.len(), sig));
         let last = self.live_ranges.len() - 1;
         self.live_ranges[idx] = self.live_ranges[last].clone();
         self.live_ranges.pop();
@@ -357,6 +399,7 @@ impl<L: Clone + Eq + Hash, H: ScanHandler<L>> LinearScan<L, H> {
         let candidate = self.live_ranges[min_idx].clone();
         let spilled_addr = self.handler.get_address(&candidate);
         let spilled_size = self.handler.get_size(&candidate);
+        part_trace(&format!("free {spilled_addr} {spilled_size}"));
         self.partitioner.free(spilled_addr, spilled_size);
         let last = self.live_ranges.len() - 1;
         self.live_ranges[min_idx] = self.live_ranges[last].clone();
@@ -568,6 +611,12 @@ impl LinearScanHandler {
     pub fn get_address_opt(&self, val: ValueId) -> Option<AddressType> {
         self.val_offsets.get(&val).copied()
     }
+
+    /// ZEOLITE_PART_TRACE (LFM r36): the final (ValueId, addr) table for
+    /// the scan-end manifest (the driver joins sizes/locs through ctx).
+    pub fn allocated_entries(&self) -> &HashMap<ValueId, AddressType> {
+        &self.val_offsets
+    }
 }
 
 /// linear_scan_handler.hpp isFixedAlloc — val.getDefiningOp<VPUIP::
@@ -582,7 +631,7 @@ impl ScanHandler<ValueId> for LinearScanHandler {
         LinearScanHandler::is_alive(self, *r)
     }
 
-    fn is_fixed_alloc(&self, r: &ValueId) -> bool {
+    fn is_fixed_alloc(&self, _r: &ValueId) -> bool {
         false // filled by the ctx-aware wrapper below; see ScanHandlerCtx
     }
 
@@ -748,7 +797,7 @@ mod tests {
         for &v in &bufs2 {
             h2.register_size(v, &ctx2);
         }
-        let mut scan2: LinearScan<ValueId, LinearScanHandler> = LinearScan::new(512, h2);
+        let scan2: LinearScan<ValueId, LinearScanHandler> = LinearScan::new(512, h2);
         assert!(!scan2.can_alloc(&bufs2, Direction::Up));
         let _ = &mut ctx2;
     }

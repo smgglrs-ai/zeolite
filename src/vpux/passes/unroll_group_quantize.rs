@@ -22,7 +22,7 @@
 //! quantization axis) decline at `axes.size() <= 1`.
 
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;
@@ -39,6 +39,7 @@ const TRANSPOSE: fn() -> OpName = || OpName::new("IE", "Transpose");
 /// token_length_regime_utils.hpp:17 `DECODE_MAX_TOKEN_LENGTH`.
 const DECODE_MAX_TOKEN_LENGTH: i64 = 16;
 
+#[allow(dead_code)]
 fn single_user(ctx: &IrContext, v: ValueId) -> Option<OpId> {
     let u = ctx.users(v);
     if u.len() == 1 {

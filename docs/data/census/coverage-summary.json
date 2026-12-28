@@ -1,16 +1,10 @@
 {
- "covered_any_form_pct": 40.2,
+ "covered_any_form_pct": 45.6,
  "demand_names_not_in_supply": [
   "IE.arch37xx.initial-low-precision-transformations",
   "IE.fuse-quantization-multiply",
   "IE.batch-op-processing-pipeline-rewriter-executor",
   "IE.convert-assign-read-value-to-returns-and-inputs",
-  "IE.convert-gather-elements",
-  "IE.swap-pad",
-  "IE.swap-d2s-scale-shift",
-  "IE.adjust-for-vpu.legalizations<a>",
-  "IE.adjust-for-vpu.legalizations<b>",
-  "IE.adjust-for-vpu.tail",
   "IE.convert-to-convolution",
   "IE.reorder-fake-quantize",
   "IE.adjust-scale-shift-for-dw",
@@ -60,8 +54,8 @@
   "ranked": [],
   "types_not_importable": 0
  },
- "loud_gap_pct": 29.1,
- "ops_modeled_total": 166,
+ "loud_gap_pct": 26.6,
+ "ops_modeled_total": 178,
  "ops_per_dialect": {
   "Bytecode": {
    "modeled": 0,
@@ -69,7 +63,7 @@
    "supply": 110
   },
   "Config": {
-   "modeled": 0,
+   "modeled": 1,
    "registered": 9,
    "supply": 9
   },
@@ -99,7 +93,7 @@
    "supply": 2
   },
   "IE": {
-   "modeled": 82,
+   "modeled": 93,
    "registered": 237,
    "supply": 237
   },
@@ -172,33 +166,33 @@
  "ops_registered_total": 972,
  "ops_supply_total": 972,
  "pass_status_counts": {
-  "ABSENT": 164,
-  "gap": 155,
-  "implemented-unregistered": 5,
+  "ABSENT": 148,
+  "gap": 142,
+  "implemented-unregistered": 4,
   "noop-analysis": 3,
   "noop-proven": 39,
-  "noop-root-absent": 20,
-  "translated": 138,
-  "translated-emitter": 9
+  "noop-root-absent": 19,
+  "translated": 168,
+  "translated-emitter": 10
  },
  "pass_status_counts_gated_mentions": {
   "ABSENT": 53,
-  "gap": 24,
-  "implemented-unregistered": 3,
+  "gap": 23,
+  "implemented-unregistered": 2,
   "noop-proven": 10,
   "noop-root-absent": 2,
-  "translated": 23,
-  "translated-emitter": 3
+  "translated": 24,
+  "translated-emitter": 4
  },
- "silently_absent_pct": 30.8,
+ "silently_absent_pct": 27.8,
  "supply_mention_match_kinds": {
   "alias": 68,
-  "exact": 417,
-  "implemented-unregistered": 7,
-  "none": 177,
-  "prefix": 9
+  "exact": 437,
+  "implemented-unregistered": 6,
+  "none": 159,
+  "prefix": 8
  },
  "supply_pipeline_members_unique": 533,
- "translated_emitter_pct": 1.7,
- "translated_pct": 25.9
+ "translated_emitter_pct": 1.9,
+ "translated_pct": 31.5
 }

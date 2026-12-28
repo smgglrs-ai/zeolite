@@ -1441,7 +1441,22 @@ fn replace_uses_where_owner_is_permute_child(
     let mut moved = Vec::new();
     for u in &old_uses {
         if get_owner_ignore_casts(ctx, u.op) == owner {
-            ie::set_operand(ctx, u.op, u.operand, to);
+            // LFM r31 USE-LIST FIX: the DIRECT operand write. The old
+            // form called ie::set_operand here, which ALSO inserts the
+            // use into `to`'s list — and the splice-onto-front below
+            // prepended the same entries again, DOUBLING every moved
+            // use (the doubled-(op,operand) entries then failed
+            // MoveThroughAdd's hasOneUse gate — the layer-2 SDPA
+            // transposition's root: the reference folds the conv's
+            // output AR through the mask Add; ours declined on the
+            // corrupted count and kept the AR, so the Add stayed in
+            // the [1,32,1,1152] domain and EfficientIROrder's
+            // moveBefore(first user) never pulled the conv past the
+            // broadcast chain). mlir's use.set = dropUse+addUse — ONE
+            // registration; the direct write + the single prepend
+            // below is that net effect (the ie.rs
+            // replace_all_uses_except form).
+            ctx.ops[u.op.0 as usize].operands[u.operand] = to;
             moved.push(*u);
         }
     }
@@ -1463,7 +1478,10 @@ fn replace_all_uses_except(ctx: &mut IrContext, from: ValueId, to: ValueId, exce
     let mut moved = Vec::new();
     for u in &old_uses {
         if u.op != except_op {
-            ie::set_operand(ctx, u.op, u.operand, to);
+            // LFM r31 USE-LIST FIX: the direct operand write (the
+            // ie::set_operand + prepend double — see the twin fix in
+            // replace_uses_where_owner_is_permute_child above)
+            ctx.ops[u.op.0 as usize].operands[u.operand] = to;
             moved.push(*u);
         }
     }
@@ -1556,10 +1574,24 @@ impl Pass for MovePermutePostEltwisePass {
                 kind: EltwiseKind::AvgPool,
             }));
             set.add(Box::new(PermuteEltwiseDiffLayoutRewriter));
-            drivers::apply_patterns_greedily(module, body, set, 10).map_err(|e| PassError {
-                pass: self.name(),
-                message: e,
-            })?;
+            // LFM r37: the WORKLIST-FOLD-INTERLEAVED driver — the C++
+            // site runs mlir::applyPatternsGreedily (the deprecated
+            // alias of applyPatternsAndFoldGreedily), whose LIFO
+            // worklist fold-tries each rewrite's fresh products before
+            // the older ops are popped. The round-based approximation
+            // kept the conv-rewrite's identity output-side ShapeCast
+            // alive through the mask_add match, so the
+            // isParentOfThisEltwise gate never saw the conv-side
+            // permute as the Add's DIRECT parent and the sixth
+            // attention layer's Add took the SC path where the
+            // reference's bare-PC branch sets the [1,1152,32,1] frame
+            // (the layer-14 DPU record's form pair).
+            drivers::apply_patterns_greedily_fold_interleaved(module, body, set, 10).map_err(
+                |e| PassError {
+                    pass: self.name(),
+                    message: e,
+                },
+            )?;
         }
         Ok(())
     }
@@ -1675,6 +1707,113 @@ mod tests {
         assert_eq!(add_count, 1);
         assert_eq!(mp_count, 1, "the output MemPermute");
         assert_eq!(pc_count, 2, "the two input PermuteCasts");
+    }
+
+    /// LFM ROUND-31: the use-list invariant pin. The pass's RAUW
+    /// helpers (`replace_all_uses_except` /
+    /// `replace_uses_where_owner_is_permute_child`) previously called
+    /// `ie::set_operand` (which inserts the use into the new value's
+    /// list) AND THEN prepended the same entries again — every moved
+    /// use was DOUBLED in the new value's list. On the LFM graph the
+    /// doubled (op, operand) entries failed MoveThroughAdd's
+    /// hasOneUse gate at the propagate-affine-reshape site, so the
+    /// scale conv's output AffineReshape never moved through the mask
+    /// Add — the layer-2 SDPA transposition's root (the 2-mismatch
+    /// kind-sequence decline of the pinned VPUNN cost vector). This
+    /// test pins the exact invariant the doubling broke: every live
+    /// op's operand appears in its value's uses list EXACTLY once.
+    #[test]
+    fn moved_uses_are_registered_exactly_once() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg0 = ctx.add_block_arg(body, f16(vec![1, 3, 256, 256], DimsOrder::NCHW));
+        let arg1 = ctx.add_block_arg(body, f16(vec![1, 3, 256, 256], DimsOrder::NCHW));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let mp0 = create_mp(
+                &mut b,
+                body,
+                arg0,
+                f16(vec![1, 3, 256, 256], DimsOrder::NCHW),
+            );
+            let mp1 = create_mp(
+                &mut b,
+                body,
+                arg1,
+                f16(vec![1, 3, 256, 256], DimsOrder::NCHW),
+            );
+            let v0 = b.ctx().op(mp0).results[0];
+            let v1 = b.ctx().op(mp1).results[0];
+            let add = b.create(
+                OpName::new("IE", "Add"),
+                vec![v0, v1],
+                vec![f16(vec![1, 3, 256, 256], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx()
+                .set_attr(add, "auto_broadcast", Attribute::Opaque("numpy".into()));
+            // a SECOND consumer of mp1's result — the partial-move
+            // path (replaceUsesWithIf's owner-filtered form) fires on
+            // the Add's rewiring while this user keeps mp1's value
+            let extra = b.create(
+                OpName::new("IE", "Multiply"),
+                vec![v1, v1],
+                vec![f16(vec![1, 3, 256, 256], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx()
+                .set_attr(extra, "auto_broadcast", Attribute::Opaque("numpy".into()));
+            let add_out = b.ctx().op(add).results[0];
+            let extra_out = b.ctx().op(extra).results[0];
+            let cat = b.create(
+                OpName::new("IE", "Concat"),
+                vec![add_out, extra_out],
+                vec![f16(vec![2, 3, 256, 256], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx().set_attr(
+                cat,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0, 1, 0, 0, 0]),
+            );
+            let cat_out = b.ctx().op(cat).results[0];
+            b.create(OpName::new("func", "return"), vec![cat_out], vec![], body);
+        }
+        let mut pass = MovePermutePostEltwisePass;
+        pass.run(&mut ctx, &PassContext::default()).expect("pass");
+        crate::vpux::passes::canonicalizer::CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .expect("canon");
+
+        // THE INVARIANT (the walk's ZEOLITE_DSIE_USE_AUDIT form): for
+        // every live op and every operand over an op-result value, the
+        // (op, index) use entry appears EXACTLY once in that value's
+        // uses list.
+        let mut checked = 0usize;
+        for op in ctx.walk_block(body) {
+            let od = ctx.op(op);
+            for (idx, &v) in od.operands.iter().enumerate() {
+                if !matches!(
+                    ctx.values[v.0 as usize].def,
+                    crate::vpux::ir::ValueDef::OpResult { .. }
+                ) {
+                    continue;
+                }
+                let n = ctx.values[v.0 as usize]
+                    .uses
+                    .iter()
+                    .filter(|u| u.op == op && u.operand == idx)
+                    .count();
+                assert_eq!(
+                    n, 1,
+                    "use-list corruption: {}/{} operand {idx} reads value {v:?} with {n} \
+                     use entries (expected exactly 1)",
+                    od.name.dialect, od.name.op
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "the graph must exercise operand rewiring");
     }
 
     /// The one-input form (@MovePermutePostAddWithOneInput): the SAME

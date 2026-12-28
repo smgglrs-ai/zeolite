@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use zeolite::vpux::lit::{run_file_chain, LitCaseResult, LitStatus};
+use zeolite::vpux::lit::{run_file_chain_opts, LitCaseResult, LitStatus};
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
 use zeolite::vpux::passes::Pass;
 
@@ -47,7 +47,7 @@ fn expected_status(key: &str) -> Status {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Status {
+pub enum Status {
     Pass,
     Finding(&'static str),
     Unrecorded,
@@ -72,6 +72,20 @@ fn family_gate_min(
     passes: &mut [&mut dyn Pass],
     min_cases: usize,
 ) {
+    family_gate_opts(dir, table, passes, min_cases, &|_| Vec::new())
+}
+
+/// family_gate_min with the per-file `--init-compiler` options (the
+/// RUN lines that stamp pipeline options on the CLI — the sep-enabled
+/// platform variants). The resolver maps a file name to its options;
+/// files it returns empty for run bare.
+fn family_gate_opts(
+    dir: &str,
+    table: &[(&str, Status)],
+    passes: &mut [&mut dyn Pass],
+    min_cases: usize,
+    file_options: &dyn Fn(&str) -> Vec<(&'static str, &'static str)>,
+) {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/lit/data")
         .join(dir);
@@ -88,7 +102,8 @@ fn family_gate_min(
     for f in files {
         let name = f.file_name().unwrap().to_str().unwrap().to_string();
         let text = std::fs::read_to_string(&f).expect("read lit file");
-        results.extend(run_file_chain(&name, &text, passes));
+        let opts = file_options(&name);
+        results.extend(run_file_chain_opts(&name, &text, passes, &opts));
     }
 
     let mut per_file: BTreeMap<String, Vec<&LitCaseResult>> = BTreeMap::new();
@@ -332,6 +347,395 @@ include!("lit/convert_to_scale_shift_table.rs");
 include!("lit/propagate_affine_reshape_table.rs");
 include!("lit/propagate_affine_reshape_transpose_table.rs");
 include!("lit/fuse_rms_norm_table.rs");
+include!("lit/convert_paddings_to_floor_mode_table.rs");
+include!("lit/convert_negative_pad_to_slice_table.rs");
+include!("lit/convert_non_constant_pad_to_slice_and_concat_table.rs");
+include!("lit/convert_pad_to_concat_table.rs");
+include!("lit/convert_nearest_to_broadcast_or_strided_concat_table.rs");
+include!("lit/convert_bilinear_to_strided_concat_and_conv_table.rs");
+include!("lit/convert_upsampling_to_strided_concat_table.rs");
+include!("lit/legalize_dilated_conv_table.rs");
+include!("lit/convert_transposedconv_to_conv_table.rs");
+include!("lit/convert_grouptransposedconv_to_groupconv_table.rs");
+include!("lit/convert_grouptransposedconv_to_transposedconv_table.rs");
+include!("lit/convert_groupconv_to_conv_table.rs");
+include!("lit/convert_depth2space_table.rs");
+include!("lit/convert_space2depth_table.rs");
+include!("lit/convert_split_concat_to_affinereshape_table.rs");
+include!("lit/reassociate_multiply_table.rs");
+include!("lit/swap_d2s_and_scale_shift_table.rs");
+include!("lit/swap_pad_table.rs");
+include!("lit/convert_grn_to_normalize_l2_table.rs");
+include!("lit/convert_subtract_to_negative_add_table.rs");
+include!("lit/optimize_op_slice_table.rs");
+include!("lit/swap_transpose_concat_table.rs");
+include!("lit/convert_d2s_to_transpose_conv_table.rs");
+include!("lit/convert_reverse_to_dw_conv_table.rs");
+include!("lit/convert_gather_elements_to_gather_table.rs");
+include!("lit/convert_to_spatial_op_table.rs");
+include!("lit/convert_divide_to_multiply_table.rs");
+
+#[test]
+fn convert_paddings_to_floor_mode_family() {
+    // the reference RUN line: --convert-paddings-to-floor-mode
+    family_gate_min(
+        "convert-paddings-to-floor-mode",
+        CONVERT_PADDINGS_TO_FLOOR_MODE_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_paddings_to_floor_mode::ConvertPaddingsToFloorModePass,
+        ],
+        6,
+    );
+}
+
+#[test]
+fn convert_negative_pad_to_slice_family() {
+    // the reference RUN line: --convert-negative-pad-to-slice
+    family_gate_min(
+        "convert-negative-pad-to-slice",
+        CONVERT_NEGATIVE_PAD_TO_SLICE_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_negative_pad_to_slice::ConvertNegativePadToSlicePass,
+        ],
+        11,
+    );
+}
+
+#[test]
+fn convert_non_constant_pad_to_slice_and_concat_family() {
+    // the reference RUN line: --convert-non-constant-pad-to-slice-and-concat
+    family_gate_min(
+        "convert-non-constant-pad-to-slice-and-concat",
+        CONVERT_NON_CONSTANT_PAD_TO_SLICE_AND_CONCAT_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_non_constant_pad_to_slice_and_concat::ConvertNonConstantPadToSliceAndConcatPass,
+        ],
+        6,
+    );
+}
+
+#[test]
+fn convert_pad_to_concat_family() {
+    // the reference RUN line: --convert-pad-to-concat
+    family_gate_min(
+        "convert-pad-to-concat",
+        CONVERT_PAD_TO_CONCAT_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_pad_to_concat::ConvertPadToConcatPass],
+        12,
+    );
+}
+
+#[test]
+fn convert_nearest_to_broadcast_or_strided_concat_family() {
+    // the reference RUN line:
+    // --convert-nearest-to-broadcast-or-strided-concat
+    family_gate_min(
+        "convert-nearest-to-broadcast-or-strided-concat",
+        CONVERT_NEAREST_TO_BROADCAST_OR_STRIDED_CONCAT_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_nearest_to_broadcast_or_strided_concat::ConvertNearestToBroadcastOrStridedConcatPass,
+        ],
+        16,
+    );
+}
+
+#[test]
+fn convert_bilinear_to_strided_concat_and_conv_family() {
+    // the reference RUN line:
+    // --convert-bilinear-to-strided-concat-and-conv --canonicalize
+    family_gate_min(
+        "convert-bilinear-to-strided-concat-and-conv",
+        CONVERT_BILINEAR_TO_STRIDED_CONCAT_AND_CONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_bilinear_to_strided_concat_and_conv::ConvertBilinearToStridedConcatAndConvPass,
+            &mut CanonicalizerPass,
+        ],
+        19,
+    );
+}
+
+#[test]
+fn convert_upsampling_to_strided_concat_family() {
+    // the reference RUN line: --convert-upsampling-to-strided-concat
+    // (the 37XX platform-variant file — the pass's only lit coverage)
+    family_gate_min(
+        "convert-upsampling-to-strided-concat",
+        CONVERT_UPSAMPLING_TO_STRIDED_CONCAT_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_upsampling_to_strided_concat::ConvertUpsamplingToStridedConcatPass,
+        ],
+        9,
+    );
+}
+
+#[test]
+fn legalize_dilated_conv_family() {
+    // the reference RUN lines: --legalize-dilated-conv; the
+    // sep-enabled variant's RUN line stamps
+    // enable-experimental-se-ptrs-operations=true through
+    // --init-compiler (the family's other files run bare)
+    family_gate_opts(
+        "legalize-dilated-conv",
+        LEGALIZE_DILATED_CONV_TABLE,
+        &mut [&mut zeolite::vpux::passes::legalize_dilated_conv::LegalizeDilatedConvolutionPass],
+        11,
+        &|file| {
+            if file == "legalize_dilated_conv_sep_enabled_40XX+.mlir" {
+                vec![("EnableExperimentalSEPtrsOperations", "true")]
+            } else {
+                Vec::new()
+            }
+        },
+    );
+}
+
+#[test]
+fn convert_transposed_conv_to_conv_family() {
+    // the reference RUN lines:
+    // --convert-transposed-conv-to-conv (both files carry their own
+    // config.PipelineOptions blocks for the SEPtrs cases)
+    family_gate_min(
+        "convert-transposed-conv-to-conv",
+        CONVERT_TRANSPOSEDCONV_TO_CONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_transposedconv_to_conv::ConvertTransposedConv2DToConv2DPass,
+        ],
+        12,
+    );
+}
+
+#[test]
+fn convert_group_transposed_conv_to_groupconv_family() {
+    // the reference RUN line:
+    // --convert-group-transposed-conv-to-groupconv
+    family_gate_min(
+        "convert-group-transposed-conv-to-groupconv",
+        CONVERT_GROUPTRANSPOSEDCONV_TO_GROUPCONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_grouptransposedconv_to_groupconv::ConvertGroupTransposedConvToGroupConvPass,
+        ],
+        6,
+    );
+}
+
+#[test]
+fn convert_group_transposed_conv_to_transposed_conv_family() {
+    // the reference RUN line (the 37XX_40XX_50XX_60XX file — the
+    // pass's only lit coverage): --init-compiler="...
+    // enable-se-ptrs-operations=true"
+    // --convert-group-transposed-conv-to-transposed-conv --canonicalize
+    family_gate_opts(
+        "convert-group-transposed-conv-to-transposed-conv",
+        CONVERT_GROUPTRANSPOSEDCONV_TO_TRANSPOSEDCONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_grouptransposedconv_to_transposedconv::ConvertGroupTransposedConvToTransposedConvPass,
+            &mut CanonicalizerPass,
+        ],
+        5,
+        &|_| vec![("EnableSEPtrsOperations", "true")],
+    );
+}
+
+#[test]
+fn convert_group_conv_to_conv_family() {
+    // the reference RUN line: --convert-groupconv-to-conv
+    family_gate_min(
+        "convert-groupconv-to-conv",
+        CONVERT_GROUPCONV_TO_CONV_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_groupconv_to_conv::ConvertGroupConvToConvPass],
+        17,
+    );
+}
+
+#[test]
+fn convert_depth2space_family() {
+    // the reference RUN line: --convert-depthToSpace (the RUN line's
+    // compilation-mode=DefaultHW is inert — the substrate pins it)
+    family_gate_min(
+        "convert-depth2space",
+        CONVERT_DEPTH2SPACE_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_depth2space::ConvertDepth2SpaceLayerPass],
+        1,
+    );
+}
+
+#[test]
+fn convert_space2depth_family() {
+    // the reference RUN line: --convert-spaceToDepth (the 40XX+
+    // platform-variant file — the pass's lit coverage at the pin)
+    family_gate_min(
+        "convert-space2depth",
+        CONVERT_SPACE2DEPTH_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_space2depth::ConvertSpace2DepthLayerPass],
+        4,
+    );
+}
+
+#[test]
+fn convert_split_concat_to_affinereshape_family() {
+    // the reference RUN line: --convert-split-concat-to-affinereshape
+    family_gate_min(
+        "convert-split-concat-to-affinereshape",
+        CONVERT_SPLIT_CONCAT_TO_AFFINERESHAPE_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_split_concat_to_affinereshape::ConvertSplitConcatToAffineReshapePass,
+        ],
+        1,
+    );
+}
+
+#[test]
+fn reassociate_multiply_family() {
+    // the reference RUN line: --reassociate-multiply
+    family_gate_min(
+        "reassociate-multiply",
+        REASSOCIATE_MULTIPLY_TABLE,
+        &mut [&mut zeolite::vpux::passes::reassociate_multiply::ReassociateMultiplyPass],
+        9,
+    );
+}
+
+#[test]
+fn swap_d2s_and_scale_shift_family() {
+    // the reference RUN line: --swap-d2s-and-scale-shift
+    family_gate_min(
+        "swap-d2s-and-scale-shift",
+        SWAP_D2S_AND_SCALE_SHIFT_TABLE,
+        &mut [&mut zeolite::vpux::passes::swap_d2s_scale_shift::SwapD2SAndScaleShiftPass],
+        1,
+    );
+}
+
+#[test]
+fn swap_pad_layer_family() {
+    // the reference RUN line: --swap-pad-layer
+    family_gate_min(
+        "swap-pad-layer",
+        SWAP_PAD_LAYER_TABLE,
+        &mut [&mut zeolite::vpux::passes::swap_pad::SwapPadLayerPass],
+        1,
+    );
+}
+
+#[test]
+fn convert_grn_to_normalizel2_family() {
+    // the reference RUN line: --convert-grn-to-normalizel2
+    family_gate_min(
+        "convert-grn-to-normalizel2",
+        CONVERT_GRN_TO_NORMALIZEL2_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_grn_to_normalize_l2::ConvertGRNToNormalizeL2Pass],
+        2,
+    );
+}
+
+#[test]
+fn convert_subtract_to_add_family() {
+    // the reference RUN line: --convert-subtract-to-add --canonicalize
+    family_gate_min(
+        "convert-subtract-to-add",
+        CONVERT_SUBTRACT_TO_ADD_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_subtract_to_negative_add::ConvertSubtractToAddPass,
+            &mut CanonicalizerPass,
+        ],
+        21,
+    );
+}
+
+#[test]
+fn optimize_op_slice_family() {
+    // the reference RUN line: --optimize-op-slice
+    family_gate_min(
+        "optimize-op-slice",
+        OPTIMIZE_OP_SLICE_TABLE,
+        &mut [&mut zeolite::vpux::passes::optimize_op_slice::OptimizeOpSlicePass],
+        31,
+    );
+}
+
+#[test]
+fn swap_transpose_concat_family() {
+    // the reference RUN line: --swap-transpose-concat
+    family_gate_min(
+        "swap-transpose-concat",
+        SWAP_TRANSPOSE_CONCAT_TABLE,
+        &mut [&mut zeolite::vpux::passes::swap_transpose_with_concat::SwapTransposeConcatPass],
+        2,
+    );
+}
+
+#[test]
+fn convert_d2s_to_transposed_conv_family() {
+    // the reference RUN line: --convert-d2s-to-transposed-conv (the
+    // 40XX platform variant — the family's only NPU4000 coverage)
+    family_gate_min(
+        "convert-d2s-to-transposed-conv",
+        CONVERT_D2S_TO_TRANSPOSED_CONV_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_d2s_to_transpose_conv::ConvertDepth2SpaceToTransposedConvPass,
+        ],
+        3,
+    );
+}
+
+#[test]
+fn convert_reverse_to_dw_conv_family() {
+    // the reference RUN line: --convert-reverse-to-dw-conv
+    family_gate_min(
+        "convert-reverse-to-dw-conv",
+        CONVERT_REVERSE_TO_DW_CONV_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_reverse_to_dw_conv::ConvertReverseToDWConvPass],
+        7,
+    );
+}
+
+#[test]
+fn convert_gather_elements_to_gather_family() {
+    // the reference RUN line: --convert-gather-elements-to-gather
+    family_gate_min(
+        "convert-gather-elements-to-gather",
+        CONVERT_GATHER_ELEMENTS_TO_GATHER_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_gather_elements_to_gather::ConvertGatherElementsToGatherPass,
+        ],
+        10,
+    );
+}
+
+#[test]
+fn convert_to_spatial_op_family() {
+    // the reference RUN line: --init-compiler="... enable-se-ptrs-
+    // operations=true" --convert-to-spatial-op --canonicalize — the
+    // SEPtrs stamp registers TransposeRoll as in the reference run
+    // (the resolver reproduces the --init-compiler options; the
+    // canonicalizer contributes nothing this file's CHECKs pin)
+    family_gate_opts(
+        "convert-to-spatial-op",
+        CONVERT_TO_SPATIAL_OP_TABLE,
+        &mut [&mut zeolite::vpux::passes::convert_to_spatial_op::ConvertToSpatialOpPass],
+        11,
+        &|_| {
+            vec![
+                ("EnableSEPtrsOperations", "true"),
+                ("AllowCustomValues", "true"),
+            ]
+        },
+    );
+}
+
+#[test]
+fn convert_divide_to_multiply_family() {
+    // the reference RUN line: --convert-divide-to-multiply --canonicalize
+    family_gate_min(
+        "convert-divide-to-multiply",
+        CONVERT_DIVIDE_TO_MULTIPLY_TABLE,
+        &mut [
+            &mut zeolite::vpux::passes::convert_divide_to_multiply::ConvertDivideToMultiplyPass,
+            &mut CanonicalizerPass,
+        ],
+        22,
+    );
+}
 
 #[test]
 fn convert_to_scale_shift_family() {

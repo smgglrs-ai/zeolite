@@ -33,7 +33,7 @@
 //! gather*, interpolate, detection_output_sort, group_quant_correction,
 //! nv12/i420) — each errors loudly by kernel name if it fires.
 
-use crate::vpux::ir::types::{DimsOrder, ElemType};
+use crate::vpux::ir::types::ElemType;
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, NdType, OpId, OpName, Shape, ValueId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -167,6 +167,7 @@ const SW_KERNELS_SUPPORTING_STRIDE: &[&str] = &[
 ];
 
 /// sw_utils.hpp:206-210.
+#[allow(dead_code)]
 const SW_ACTIVATION_KERNELS: &[&str] = &[
     "activation_swish",
     "activation_gelu",
@@ -232,8 +233,11 @@ const SW_KERNELS_NEED_TILING_ALIGNMENT: &[&str] = &[
     "activation_relu",
 ];
 
-/// sw_utils.hpp:215-243 (the broadcast eltwise family — the head of
-/// the list; getSwKernelTiledTypes' broadcast arm consumes it).
+/// sw_utils.hpp:215-244 (the broadcast eltwise family — getSwKernel
+/// TiledTypes' broadcast arm consumes it). The FULL list: the round-27
+/// else-arm made the truncated head load-bearing on gqa (the
+/// eltwise_greater kernel took the per-tile-copy form where the
+/// reference's broadcast-filtered tiled types keep the SubView form).
 const SW_KERNELS_WITH_BROADCAST_HEAD: &[&str] = &[
     "eltwise_mul",
     "eltwise_mul_inner_bcst3",
@@ -243,6 +247,27 @@ const SW_KERNELS_WITH_BROADCAST_HEAD: &[&str] = &[
     "eltwise_add",
     "eltwise_sub",
     "prelu_fp16",
+    "eltwise_greater",
+    "eltwise_greater_equal",
+    "eltwise_less",
+    "eltwise_less_equal",
+    "eltwise_equal",
+    "eltwise_not_equal",
+    "eltwise_squared_difference",
+    "eltwise_select",
+    "eltwise_logical_or",
+    "eltwise_bitwise_or",
+    "eltwise_bitwise_and",
+    "eltwise_bitwise_not",
+    "eltwise_bitwise_xor",
+    "eltwise_bitwise_right_shift",
+    "eltwise_bitwise_left_shift",
+    "eltwise_min",
+    "eltwise_max",
+    "eltwise_mod",
+    "eltwise_floor_mod",
+    "eltwise_logical_xor",
+    "eltwise_and",
 ];
 
 /// sw_utils.cpp:35.
@@ -355,7 +380,7 @@ fn highest_non_axis_dim(ctx: &IrContext, op: OpId, out_ty: &NdType) -> i64 {
 
 /// isOpTileOverWidthDim (:554-563).
 fn is_tile_over_width_dim(ctx: &IrContext, op: OpId) -> bool {
-    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let _out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
     let tile_dim = sw_kernel_tile_dim(ctx, op);
     tile_dim == 3 // Dims4D::Act::W
 }
@@ -827,7 +852,7 @@ fn back_infer_input_tiles(ctx: &IrContext, op: OpId, out_tiles: &[TileInfo]) -> 
                 || entry == "rope_pairwise_ilv"
             {
                 // backInferRoPESwKernelInputTile (sw_utils.cpp:901-950)
-                let mut in_tile = out_tile.clone();
+                let in_tile = out_tile.clone();
                 let cos_shape = ctx.value(inputs[1]).ty.shape.raw().to_vec();
                 let sin_shape = ctx.value(inputs[2]).ty.shape.raw().to_vec();
                 let mut cos_tile = TileInfo::full(&cos_shape);
@@ -939,6 +964,94 @@ fn create_sub_view(
     ctx.op(sv).results[0]
 }
 
+/// The loc-explicit form of `create_sub_view` — the else-arm products
+/// carry the C++ `operand.getLoc()` / `newSwKernelOp->getLoc()` stamps
+/// (Value::getLoc = the defining op's loc), not the kernel anchor's.
+fn create_sub_view_loc(
+    ctx: &mut IrContext,
+    anchor: OpId,
+    loc: Option<String>,
+    buffer: ValueId,
+    offsets: &[i64],
+    sizes: &[i64],
+) -> ValueId {
+    let src_ty = ctx.value(buffer).ty.clone();
+    // subview.cpp:447-449 — the identity fold (see create_sub_view)
+    if offsets.iter().all(|&o| o == 0) && sizes == src_ty.shape.raw() {
+        return buffer;
+    }
+    let mut sub_ty = NdType::new(
+        Shape::new(sizes.to_vec()),
+        src_ty.order,
+        src_ty.elem_type,
+        src_ty.mem_kind,
+    );
+    sub_ty.strides = Some(src_ty.get_strides());
+    let sv = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "SubView"),
+        vec![buffer],
+        vec![sub_ty],
+        loc,
+        crate::vpux::ir::InsertPos::Before(anchor),
+    );
+    ctx.set_attr(sv, "static_offsets", Attribute::IntArray(offsets.to_vec()));
+    ctx.set_attr(sv, "static_sizes", Attribute::IntArray(sizes.to_vec()));
+    ctx.op(sv).results[0]
+}
+
+/// SwKernelRewriter::checkTilePattern (:1465-1515) — the
+/// single-cluster form. The distributed-operand gate is vacuous on
+/// this substrate (no distributed types); `insertSubview`
+/// short-circuits TRUE; the else-arm CMX cost check (:1483-1515)
+/// gates the copy-inserting rewrite: per out tile, every input's
+/// ORIGINAL alloc size plus its per-tile copy size must fit the CMX,
+/// every output's ORIGINAL alloc size plus its per-tile copy size
+/// must fit, and the tiled kernel's own accumulated buffer
+/// requirement must fit.
+fn check_tile_pattern(
+    ctx: &IrContext,
+    op: OpId,
+    insert_subview: bool,
+    out_tiles: &[TileInfo],
+    in_tiles: &[Vec<TileInfo>],
+) -> bool {
+    if insert_subview {
+        return true;
+    }
+    // VPU::getTotalCMXSize (attributes.cpp:147-160) — the NPU40XX
+    // per-cluster CMX (optimize_copies.rs' pinned value)
+    const TOTAL_CMX_SIZE: i64 = 1_471_472;
+    let alloc_size = |ty: &NdType| -> i64 { ty.total_size_bits() / 8 };
+    let inputs = input_operands(ctx, op);
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    let alloc_cmx_for_out_tiles = alloc_size(&out_ty);
+    let mut required_cmx: i64 = 0;
+    for (out_index, _) in out_tiles.iter().enumerate() {
+        for (index, &input) in inputs.iter().enumerate() {
+            // getNewTiledAllocSize(input, inTiles.tiles[index].shape)
+            let mut tiled_ty = ctx.value(input).ty.clone();
+            tiled_ty.shape = Shape::new(in_tiles[out_index][index].shape.to_vec());
+            let new_input_required = alloc_size(&tiled_ty);
+            // allocCMXSizeForInTile — the ORIGINAL input's alloc size
+            let in_ty = ctx.value(input).ty.clone();
+            if alloc_size(&in_ty) + new_input_required > TOTAL_CMX_SIZE {
+                return false;
+            }
+            required_cmx += new_input_required;
+        }
+        // getNewTiledAllocSize(result0, outTiles[outIndex].shape)
+        let mut tiled_out = out_ty.clone();
+        tiled_out.shape = Shape::new(out_tiles[out_index].shape.to_vec());
+        let new_output_required = alloc_size(&tiled_out);
+        if alloc_cmx_for_out_tiles + new_output_required > TOTAL_CMX_SIZE {
+            return false;
+        }
+        required_cmx += new_output_required;
+    }
+    required_cmx <= TOTAL_CMX_SIZE
+}
+
 pub struct TileActShaveKernelTaskPass;
 
 impl Pass for TileActShaveKernelTaskPass {
@@ -977,12 +1090,16 @@ fn rewrite_sw_kernel(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         return Ok(());
     }
     let insert_subview = need_insert_subview_only(ctx, op);
-    // (checkTilePattern :1465-1515 — no distributed operand +
-    // insertSubview ⇒ TRUE)
     let Some(out_tiles) = sw_kernel_output_tiling(ctx, op, insert_subview) else {
         return Ok(());
     };
     let in_tiles = back_infer_input_tiles(ctx, op, &out_tiles);
+    // (checkTilePattern :1465-1515 — the distributed-operand gate is
+    // vacuous on this substrate; insertSubview short-circuits TRUE;
+    // the else-arm CMX cost check gates the copy-inserting form)
+    if !check_tile_pattern(ctx, op, insert_subview, &out_tiles, &in_tiles) {
+        return Ok(());
+    }
     let tile_num = out_tiles.len();
 
     let inputs = input_operands(ctx, op);
@@ -997,18 +1114,128 @@ fn rewrite_sw_kernel(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
     let loc = ctx.op(op).loc.clone();
     let orig_run_attrs = kernel_args(ctx, op);
 
-    // (:1302-1315) the per-tile operand lists
+    // (:1298-1300) sharedInputOutputBuffs — the out buffs that are
+    // also inputs (the in-place kernels)
+    let shared: Vec<ValueId> = out_buffs
+        .iter()
+        .copied()
+        .filter(|&b| inputs.contains(&b))
+        .collect();
+    // (:1704-1708) the ORIGINAL input defining ops, collected before
+    // the rewrite for the use-empty erasure at :1772-1776
+    let orig_input_ops: Vec<OpId> = inputs
+        .iter()
+        .filter_map(|&v| ctx.defining_op(v))
+        .filter(|&d| d != op)
+        .collect();
+
+    // (:1302-1315) the per-tile operand lists — createNewInputs
+    // (:1547-1599) + createNewOutBuffs (:1613-1667)
     let mut new_inputs: Vec<ValueId> = Vec::new();
     let mut new_out_buffs: Vec<ValueId> = Vec::new();
+    let mut operand_mapping: Vec<(ValueId, Vec<ValueId>)> = Vec::new();
     for t in 0..tile_num {
         for (idx, &v) in inputs.iter().enumerate() {
             let tile = &in_tiles[t][idx];
-            new_inputs.push(create_sub_view(ctx, op, v, &tile.offsets, &tile.shape));
+            let is_alloc = matches!(
+                ctx.defining_op(v),
+                Some(d) if ctx.op(d).name.dialect == "memref" && ctx.op(d).name.op == "alloc"
+            );
+            if insert_subview || is_alloc {
+                // (:1561-1564) the insertSubview form: SubView the
+                // operand itself
+                new_inputs.push(create_sub_view(ctx, op, v, &tile.offsets, &tile.shape));
+            } else {
+                // (:1566-1597) "If there is a CopyOp, create new
+                // CopyOps to replace it" — the input's defining
+                // CopyOp is looked THROUGH: the SubView lands on the
+                // copy's INPUT (the DDR source), a fresh per-tile
+                // alloc is created, and a per-tile Copy marshals the
+                // tile into it (the reference's per-half DDR reads —
+                // the LFM q/k RMS class)
+                if std::env::var("ZEOLITE_DEBUG_TILE_ELSE").is_ok() {
+                    eprintln!(
+                        "tile-else: entry={:?} tile#{t} input#{idx} shape={:?} def={:?}",
+                        kernel_entry_name(ctx, op),
+                        ctx.value(v).ty.shape.raw(),
+                        ctx.defining_op(v).map(|d| ctx.op(d).name.to_string())
+                    );
+                }
+                let src = match ctx.defining_op(v) {
+                    Some(d) if ctx.op(d).name.dialect == "VPUIP" && ctx.op(d).name.op == "Copy" => {
+                        ctx.op(d).operands[0]
+                    }
+                    _ => v,
+                };
+                let v_loc = ctx.defining_op(v).map(|d| ctx.op(d).loc.clone()).flatten();
+                let sub =
+                    create_sub_view_loc(ctx, op, v_loc.clone(), src, &tile.offsets, &tile.shape);
+                let mut alloc_ty = ctx.value(v).ty.clone();
+                alloc_ty.shape = crate::vpux::ir::Shape::new(tile.shape.to_vec());
+                alloc_ty.strides = None;
+                let alloc = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("memref", "alloc"),
+                    vec![],
+                    vec![alloc_ty.clone()],
+                    v_loc.clone(),
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                let alloc_res = ctx.op(alloc).results[0];
+                let copy = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("VPUIP", "Copy"),
+                    vec![sub, alloc_res],
+                    vec![alloc_ty],
+                    v_loc,
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                new_inputs.push(ctx.op(copy).results[0]);
+            }
+            if !operand_mapping.iter().any(|(k, _)| *k == v) {
+                operand_mapping.push((v, Vec::new()));
+            }
+            operand_mapping
+                .iter_mut()
+                .find(|(k, _)| *k == v)
+                .unwrap()
+                .1
+                .push(*new_inputs.last().unwrap());
         }
-        for (idx, &b) in out_buffs.iter().enumerate() {
-            let _ = idx;
+        for &b in out_buffs.iter() {
+            // (:1639-1643) a shared in/out buff reuses the tile's own
+            // new input
+            if shared.contains(&b) {
+                let reuse = operand_mapping
+                    .iter()
+                    .find(|(k, _)| *k == b)
+                    .and_then(|(_, vs)| vs.get(t).copied());
+                if let Some(r) = reuse {
+                    new_out_buffs.push(r);
+                    continue;
+                }
+            }
             let tile = &out_tiles[t];
-            new_out_buffs.push(create_sub_view(ctx, op, b, &tile.offsets, &tile.shape));
+            if insert_subview {
+                // (:1654-1656) SubView the original out buff
+                new_out_buffs.push(create_sub_view(ctx, op, b, &tile.offsets, &tile.shape));
+            } else {
+                // (:1660-1667) a fresh per-tile alloc as the tiled
+                // kernel's own out buff
+                let mut alloc_ty = ctx.value(b).ty.clone();
+                alloc_ty.shape = crate::vpux::ir::Shape::new(tile.shape.to_vec());
+                alloc_ty.strides = None;
+                let b_loc = ctx.defining_op(b).map(|d| ctx.op(d).loc.clone()).flatten();
+                let alloc = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("memref", "alloc"),
+                    vec![],
+                    vec![alloc_ty],
+                    b_loc,
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                new_out_buffs.push(ctx.op(alloc).results[0]);
+            }
         }
     }
 
@@ -1079,35 +1306,123 @@ fn rewrite_sw_kernel(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         }
     }
 
-    // replaceOpWithConcatView (:1685-1786), the insertSubview arm
-    // (:1724-1733): ConcatView(per-tile results, origOutBuf)
+    // replaceOpWithConcatView (:1685-1786): the insertSubview arm
+    // (:1724-1733) ConcatViews the per-tile results into the
+    // ORIGINAL out buff; the else arm (:1735-1763) allocates a NEW
+    // whole-tensor out buff, COPIES each per-tile result into its
+    // SubViews, ConcatViews the copies, and erases the now-unused
+    // original out-buff producer (the reference's per-half CMX
+    // write-back — the LFM q/k RMS class)
     let new_results: Vec<ValueId> = ctx.op(new_op).results.clone();
     let orig_results: Vec<ValueId> = ctx.op(op).results.clone();
     for (idx, &old) in orig_results.iter().enumerate() {
         if ctx.value(old).uses.is_empty() {
             continue;
         }
-        let mut concat_inputs: Vec<ValueId> = Vec::new();
-        for t in 0..tile_num {
-            concat_inputs.push(new_results[t * orig_results.len() + idx]);
-        }
         let out_ty = ctx.value(old).ty.clone();
-        let concat = crate::vpux::ir::create_op_at(
-            ctx,
-            OpName::new("VPUIP", "ConcatView"),
-            {
-                let mut ops = concat_inputs.clone();
-                ops.push(out_buffs[idx]);
-                ops
-            },
-            vec![out_ty],
-            loc.clone(),
-            InsertPos::Before(op),
-        );
-        let new_result = ctx.op(concat).results[0];
-        ctx.replace_all_uses_with(old, new_result);
+        if insert_subview {
+            let mut concat_inputs: Vec<ValueId> = Vec::new();
+            for t in 0..tile_num {
+                concat_inputs.push(new_results[t * orig_results.len() + idx]);
+            }
+            let concat = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "ConcatView"),
+                {
+                    let mut ops = concat_inputs;
+                    ops.push(out_buffs[idx]);
+                    ops
+                },
+                vec![out_ty],
+                loc.clone(),
+                InsertPos::Before(op),
+            );
+            let new_result = ctx.op(concat).results[0];
+            ctx.replace_all_uses_with(old, new_result);
+        } else {
+            // (:1739-1741) the fresh whole-tensor out buff
+            let mut buff_ty = out_ty.clone();
+            buff_ty.strides = None;
+            let out_buf_op = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("memref", "alloc"),
+                vec![],
+                vec![buff_ty],
+                loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let out_buff_new = ctx.op(out_buf_op).results[0];
+            let mut copies: Vec<ValueId> = Vec::new();
+            for t in 0..tile_num {
+                // (:1746-1751) per-tile SubView of the new buff
+                let tile = &out_tiles[t];
+                let sub = create_sub_view_loc(
+                    ctx,
+                    op,
+                    loc.clone(),
+                    out_buff_new,
+                    &tile.offsets,
+                    &tile.shape,
+                );
+                // (:1752-1755) Copy(newResult tile -> the SubView)
+                let mut sub_ty = ctx.value(sub).ty.clone();
+                sub_ty.strides = None;
+                let copy = crate::vpux::ir::create_op_at(
+                    ctx,
+                    OpName::new("VPUIP", "Copy"),
+                    vec![new_results[t * orig_results.len() + idx], sub],
+                    vec![sub_ty],
+                    loc.clone(),
+                    crate::vpux::ir::InsertPos::Before(op),
+                );
+                copies.push(ctx.op(copy).results[0]);
+            }
+            // (:1758-1761) ConcatView(per-tile copies, the new buff)
+            let concat = crate::vpux::ir::create_op_at(
+                ctx,
+                OpName::new("VPUIP", "ConcatView"),
+                {
+                    let mut ops = copies;
+                    ops.push(out_buff_new);
+                    ops
+                },
+                vec![out_ty],
+                loc.clone(),
+                crate::vpux::ir::InsertPos::Before(op),
+            );
+            let new_result = ctx.op(concat).results[0];
+            ctx.replace_all_uses_with(old, new_result);
+            // (:1762-1764) erase the ORIGINAL out buff's producer when
+            // the buff lost its last use
+            let orig_buff = out_buffs[idx];
+            if ctx.value(orig_buff).uses.is_empty() {
+                if let Some(producer) = ctx.defining_op(orig_buff) {
+                    let producer_results_still_used = ctx
+                        .op(producer)
+                        .results
+                        .iter()
+                        .any(|&r| !ctx.value(r).uses.is_empty());
+                    if !producer_results_still_used && producer != op {
+                        ctx.erase_op(producer);
+                    }
+                }
+            }
+        }
     }
     ctx.erase_op(op);
+    // (:1772-1776) erase the ORIGINAL input producers that lost their
+    // last use (the whole-tensor input CopyOps the per-tile copies
+    // replaced)
+    for input_op in orig_input_ops {
+        if ctx
+            .op(input_op)
+            .results
+            .iter()
+            .all(|&r| ctx.value(r).uses.is_empty())
+        {
+            ctx.erase_op(input_op);
+        }
+    }
     Ok(())
 }
 

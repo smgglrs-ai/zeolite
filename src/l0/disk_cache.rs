@@ -118,7 +118,7 @@ pub struct DiskCache {
 impl DiskCache {
     /// disk_cache.cpp:122-146 DiskCache(OsInterface&).
     pub fn new(os_infc: Arc<dyn OsInterface>) -> DiskCache {
-        let mut max_size = get_cache_max_size();
+        let max_size = get_cache_max_size();
         if max_size == 0 {
             crate::log_w!("Cache size is set to 0, disabling cache");
             return DiskCache {

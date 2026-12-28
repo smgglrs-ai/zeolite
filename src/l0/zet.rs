@@ -3,9 +3,8 @@
 //! zetGet*ProcAddrTable exports for the metric tables (api/zet_metric.cpp
 //! tail) and the all-null zet misc tables (api/zet_misc.cpp:19-315).
 
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::{c_void, CStr};
 
-use crate::l0::handles::*;
 use crate::l0::metric::*;
 use crate::l0::types::*;
 use crate::log_e;

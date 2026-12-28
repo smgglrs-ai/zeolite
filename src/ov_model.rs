@@ -377,7 +377,7 @@ impl OvModel {
     pub fn u8_pc_rows(&self, base: &str) -> (Vec<u8>, Vec<u8>, Vec<u16>, usize) {
         let info = self.const_of(base);
         assert_eq!(info.element_type, "u8", "{base}: not u8");
-        let (v, k) = (info.dims[0], info.dims[1]);
+        let (_v, k) = (info.dims[0], info.dims[1]);
         let zp = self.read_const(self.const_of(&format!("{base}/zero_point")));
         let sc = self.read_const(self.const_of(&format!("{base}/scale")));
         (self.read_const(info), zp, bytes_to_f16_bits(&sc), k)
@@ -447,7 +447,7 @@ impl OvModel {
         let hd = spec.head_dim;
         assert_eq!(inv.len(), hd / 2, "inv_freq width vs head_dim");
         let mut row = Vec::with_capacity((spec.kv_heads + spec.q_heads) * hd);
-        let mut one = |row: &mut Vec<u16>| {
+        let one = |row: &mut Vec<u16>| {
             for i in 0..hd / 2 {
                 let c = to_f16((t as f64 * inv[i] as f64).cos() as f32);
                 row.push(c);
@@ -469,7 +469,7 @@ impl OvModel {
         let hd = spec.head_dim;
         assert_eq!(inv.len(), hd / 2, "inv_freq width vs head_dim");
         let mut row = Vec::with_capacity((spec.kv_heads + spec.q_heads) * hd);
-        let mut one = |row: &mut Vec<u16>| {
+        let one = |row: &mut Vec<u16>| {
             for i in 0..hd / 2 {
                 let s = to_f16((t as f64 * inv[i] as f64).sin() as f32);
                 row.push(s);

@@ -19,7 +19,6 @@ use zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions;
 use zeolite::vpux::backend::vpu_pipeline::build_vpu_default_hw_pipeline_40xx;
 use zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
-use zeolite::vpux::elf_out::blob::{emit_blob, PerfInput};
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
 use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
@@ -111,7 +110,7 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     let xml = std::fs::read(dir.join(format!("{name}.xml"))).expect("xml");
     let bin = std::fs::read(dir.join(format!("{name}.bin"))).expect("bin");
     let model = read_model(&xml, &bin).expect("read_model");
-    let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let mut stages: Vec<Box<dyn Pass>> = vec![
@@ -193,7 +192,7 @@ fn run_chain_with_module(name: &str) -> (IrContext, IeModule<'static>) {
     }
     snap(&ctx, "after-IE-chain", &mut out);
     let mut timings: Vec<(String, std::time::Duration)> = Vec::new();
-    for (i, mut e) in build_vpu_default_hw_pipeline_40xx().iter_mut().enumerate() {
+    for (i, e) in build_vpu_default_hw_pipeline_40xx().iter_mut().enumerate() {
         let t = std::time::Instant::now();
         let _ = e.run(&mut ctx, &pc);
         let el = t.elapsed();

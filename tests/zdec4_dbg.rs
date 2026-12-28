@@ -208,7 +208,7 @@ fn zdec4_dbg_dump_stage_chain() {
     let xml = std::fs::read(dir.join("zdec2.xml")).unwrap();
     let bin = std::fs::read(dir.join("zdec2.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     let out_dir = "/tmp/opencode/zdec4-dumps";
@@ -230,7 +230,7 @@ fn zdec4_dbg_dump_default_hw_exit() {
     let xml = std::fs::read(dir.join("zdec2.xml")).unwrap();
     let bin = std::fs::read(dir.join("zdec2.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in stages() {

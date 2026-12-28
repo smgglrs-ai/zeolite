@@ -68,6 +68,7 @@ fn dtype_of_user(elem: &ElemType) -> u32 {
 }
 
 /// The OVNodeType values (createOVNodeType, metadata.cpp:196-231).
+#[allow(non_snake_case)]
 fn ovNodeType(elem: &ElemType) -> u32 {
     use crate::vpux::frontend::ov_ir::ElemType::*;
     match elem {

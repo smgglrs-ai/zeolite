@@ -24,7 +24,6 @@
 //! strides arm (:164-172 — the SkipNormalization+Max softmax form
 //! that never fires on the corpus).
 
-use crate::vpux::ir::types::DimsOrder;
 use crate::vpux::ir::{Attribute, IrContext, OpId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -88,6 +87,7 @@ fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
 
 /// generateVpuipSoftmaxAttr (:46-178) — the static-shape,
 /// non-dedicated-max-strides form.
+#[allow(unused_assignments)]
 fn generate_softmax_attr(
     input: &crate::vpux::ir::NdType,
     output: &crate::vpux::ir::NdType,

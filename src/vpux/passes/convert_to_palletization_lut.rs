@@ -21,9 +21,7 @@
 //! `changeWeightTypeToLUT` (:23-96 — the shifted-LUT construction,
 //! common_rewriters/convert_to_palletization_lut.hpp:60-152).
 
-use crate::vpux::ir::types::{
-    ElemType, NdType, QuantStorage, QuantileType, QuantizedType, QUANT_FLAG_SIGNED,
-};
+use crate::vpux::ir::types::{ElemType, NdType, QuantStorage, QuantileType, QuantizedType};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::conversion::{
     ConversionDriver, ConversionPattern, ConversionTarget, TypeConverter,
@@ -505,6 +503,7 @@ impl Pass for ConvertToPalletizationLutPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::QUANT_FLAG_SIGNED;
     use crate::vpux::ir::types::{DimsOrder, MemoryKind, Shape};
     use crate::vpux::ir::{create_op_at, InsertPos};
 
@@ -633,7 +632,7 @@ mod tests {
             ElemType::F16,
             MemoryKind::DDR,
         );
-        let conv = create_op_at(
+        let _conv = create_op_at(
             &mut ctx,
             CONVOLUTION(),
             vec![act, deq_out],

@@ -58,6 +58,21 @@ members appear only as ABSENT below).
 
 ## 4. THE VERDICT — every supply pass classified (533 unique)
 
+> **STAGE54 REFRESH (2026-12-22):** the committed census files are the
+> current machine state — supply-matched translated **168 (31.5%)** (rounds
+> 1-4: two reference builders fully closed — buildAdjustForVU +
+> buildConvertToEfficientOps),
+> translated-emitter 10, proven no-ops 61, **gap 142 (loud)**,
+> ABSENT **150** (the silently-absent class; 53 of those gated-dead →
+> 97 unconditionally reachable). **buildAdjustForVPUPipeline is FULLY
+> translated** — the first reference builder at complete coverage
+> (rounds 1-3: the pad, resize, transposed-conv, d2s/s2d and
+> groupconv-to-conv families). The stage38 numbers below are the
+> point-in-time original (the doc's audit trail; the tables in
+> §4.5-4.7 describe that snapshot's batches). The movement this round: the
+> AdjustForVU pad family (4 passes) ABSENT → translated, and the
+> grouped markers split into per-member supply-named rows.
+
 | Class | Count | % | Meaning |
 |---|---|---|---|
 | **translated** | 89 | **16.7%** | a real Pass impl runs in our pinned pipeline |

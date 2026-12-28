@@ -95,6 +95,13 @@ pub enum IeAttr<'a> {
     Str(String),
     /// An IE/VPU enum attribute value (the dialect's spelling).
     Enum(&'static str),
+    /// A pre-rendered Opaque attr — the enum families whose substrate
+    /// spelling is the reference's canonical print form (the Pad mode
+    /// `#IE.pad_mode<CONSTANT>` — the three Pad-unwrapping passes and
+    /// their lit forms read/write exactly that; the generic Enum
+    /// Debug-print ride never matched them, the LFM mask-pad's first
+    /// live sighting).
+    Opaque(&'static str),
     /// mlir::TypeAttr of a tensor type (IE::ConvertOp dstType etc.).
     TensorType(TensorType),
     /// mlir::TypeAttr of a bare ELEMENT type — IE::ConvertOp's dstType
@@ -304,6 +311,24 @@ impl IeModule<'_> {
                 "net_user_output_elems",
                 crate::vpux::ir::Attribute::StrArray(output_elems),
             );
+            // the INPUT DataInfo LOCS (utils/locations.cpp:44-62
+            // getValueLocation over a BlockArgument — the net.DataInfo
+            // input's loc, IE.cpp:6402-6422 createLayerLocation over the
+            // parameter's friendly name). Read by UseUserPrecision's
+            // argument Converts (utils/rewriter.cpp:362-366: the
+            // cvtOpBuilder's baseLoc — appendLoc(argLoc, "converted_to_{}")
+            // at use_user_precision.cpp:70-71).
+            let input_locs: Vec<String> = self
+                .input_infos
+                .iter()
+                .take(self.num_args)
+                .map(|i| i.loc_name.clone())
+                .collect();
+            ctx.set_attr(
+                func,
+                "net_input_locs",
+                crate::vpux::ir::Attribute::StrArray(input_locs),
+            );
             // the DataInfo LOCS (IE.cpp:6402-6422 createDataInfoOp —
             // createLayerLocation(node.get_friendly_name(), …)): for a
             // Result the RESULT layer's friendly name. Read by
@@ -354,6 +379,7 @@ impl IeModule<'_> {
                         },
                         IeAttr::I64Array(xs) => crate::vpux::ir::Attribute::IntArray(xs.clone()),
                         IeAttr::Str(s) => crate::vpux::ir::Attribute::Str(s.clone()),
+                        IeAttr::Opaque(s) => crate::vpux::ir::Attribute::Opaque(s.to_string()),
                         // const.ContentAttr — the Opaque print form rides
                         // as "content"; the raw byte window rides as
                         // "content_bytes" (the payload isSplat/clamp and

@@ -29,7 +29,7 @@
 //! declaration world (BT54): the input/output args must be
 //! declarations before the view chains can root at them.
 
-use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, ValueId};
+use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
 const PASS: &str = "VPUIP.ConvertFuncArgsToDeclarations";

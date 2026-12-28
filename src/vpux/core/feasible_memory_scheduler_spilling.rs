@@ -1227,7 +1227,7 @@ impl FeasibleMemorySchedulerSpilling {
     /// getBufferFromAsyncResult (cpp:1269-1274).
     fn get_buffer_from_async_result(
         &self,
-        ctx: &IrContext,
+        _ctx: &IrContext,
         aliases: &AliasesInfo,
         async_result: ValueId,
     ) -> ValueId {
@@ -1857,7 +1857,7 @@ impl FeasibleMemorySchedulerSpilling {
     fn resolve_spill_buffer_usage(
         &self,
         ctx: &mut IrContext,
-        deps: &AsyncDepsInfo,
+        _deps: &AsyncDepsInfo,
         aliases: &mut AliasesInfo,
         op_that_was_spilled: OpId,
         spill_read_exec_op: OpId,
@@ -1899,11 +1899,17 @@ impl FeasibleMemorySchedulerSpilling {
                     let mut new_view_ops: Vec<OpId> = vec![];
                     let mut vmap = HashMap::new();
                     for &view_op_for_master_buffer in &view_ops_for_master_buffer {
+                        // cpp:1722-1723 — builder.setInsertionPointToStart
+                        // (userOfSpilledOpBodyBlock): the injected view
+                        // chain lands at the BODY START, ahead of the
+                        // body ops and the async.yield terminator (the
+                        // BlockEnd form put the clones after the yield —
+                        // BT 51's malformed-body stop)
                         let new_view_op =
-                            crate::vpux::backend::vpux_ip::async_scheduling::clone_op_into_block_pub(
+                            crate::vpux::backend::vpux_ip::async_scheduling::clone_op_into_block_at(
                                 ctx,
                                 view_op_for_master_buffer,
-                                user_body,
+                                crate::vpux::ir::InsertPos::BlockStart(user_body),
                                 &mut vmap,
                             );
                         new_view_ops.push(new_view_op);
@@ -2221,7 +2227,6 @@ impl ScheduledOp {
 mod tests {
     use super::*;
     use crate::vpux::core::execution_group_analysis::{ExecutorKind, TaskQueueType};
-    use crate::vpux::core::feasible_memory_scheduler::SchedulerOpModel;
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind as Mk, NdType, Shape};
     use crate::vpux::ir::{OpBuilder, OpName};
 
@@ -2256,7 +2261,7 @@ mod tests {
             let mut allocs = vec![];
             {
                 let mut b = OpBuilder::new(&mut ctx);
-                for bi in 0..5 {
+                for _bi in 0..5 {
                     let a = b.create(
                         OpName::new("memref", "alloc"),
                         vec![],
@@ -2486,7 +2491,7 @@ mod tests {
             fx.ctx.get_attr(rdma, "spillId").and_then(|a| a.as_int()),
             Some(1)
         );
-        let r_in = fx.ctx.op(rdma).operands[0];
+        let _r_in = fx.ctx.op(rdma).operands[0];
         let r_out = *fx.ctx.op(rdma).operands.last().unwrap();
         assert_eq!(fx.ctx.value_type(r_out).mem_kind, MemoryKind::CMX_NN);
 

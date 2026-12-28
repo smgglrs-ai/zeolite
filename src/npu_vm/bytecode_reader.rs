@@ -1198,7 +1198,7 @@ mod tests {
     fn version_gate() {
         let min = BytecodeReader::get_min_supported_version();
         let max = BytecodeReader::get_max_supported_version();
-        let mut good = header_bytes(0);
+        let good = header_bytes(0);
         assert!(BytecodeReader::is_version_supported_bytes(
             Span::new(&good),
             min,

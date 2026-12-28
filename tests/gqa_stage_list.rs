@@ -3,7 +3,6 @@
 // 1:1 from gqa2_dbg.rs — the wave-6 oracle's translated stage list).
 // Shared by gqa3_dbg.rs and gqa4_dbg.rs via include!.
 
-use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
 use zeolite::vpux::passes::canonicalizer::CanonicalizerPass;
 use zeolite::vpux::passes::convert_gqa_to_attention_dma::ConvertGQAToAttentionDMAPass;

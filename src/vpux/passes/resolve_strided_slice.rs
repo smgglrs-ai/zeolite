@@ -18,7 +18,7 @@
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, RewritePattern};
-use crate::vpux::ir::types::{DimsOrder, MemoryKind, NdType, Shape};
+use crate::vpux::ir::types::{MemoryKind, NdType, Shape};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{drivers, Pass, PassContext, PassError};
@@ -26,19 +26,19 @@ use std::collections::BTreeSet;
 
 /// ov `SlicePlan` (slice_plan.hpp:31-46).
 #[derive(Default, Debug)]
-struct SlicePlan {
-    begins: Vec<i64>,
-    ends: Vec<i64>,
-    strides: Vec<i64>,
-    reshape_in_shape: Vec<i64>,
-    reshape_out_shape: Vec<i64>,
-    reverse_axes: BTreeSet<usize>,
+pub(crate) struct SlicePlan {
+    pub(crate) begins: Vec<i64>,
+    pub(crate) ends: Vec<i64>,
+    pub(crate) strides: Vec<i64>,
+    pub(crate) reshape_in_shape: Vec<i64>,
+    pub(crate) reshape_out_shape: Vec<i64>,
+    pub(crate) reverse_axes: BTreeSet<usize>,
 }
 
 /// ov slice_plan.cpp:15-199 `make_slice_plan` — 1:1 (the masks are the
 /// ov AxisSets: the axis indices whose mask entry is 1).
 #[allow(clippy::too_many_arguments)]
-fn make_slice_plan(
+pub(crate) fn make_slice_plan(
     input_shape: &[i64],
     begins: &[i64],
     ends: &[i64],
@@ -510,6 +510,7 @@ impl Pass for ResolveStridedSlicePass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpux::ir::types::DimsOrder;
     use crate::vpux::ir::types::ElemType;
     use crate::vpux::ir::OpBuilder;
 

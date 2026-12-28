@@ -279,7 +279,7 @@ fn shave_exit_census_gate() {
     // member 78 AdjustMemorySpaceForSHVOps' +904 (the RMS/
     // BitwiseAnd/Sin/Cos/Tile/ReduceSum attach-list members).
     assert!(
-        stdout.contains("[DHW 63] PASS VPU.OptimizeSharedInputCopyForConcat"),
+        stdout.contains("[DHW 64] PASS VPU.OptimizeSharedInputCopyForConcat"),
         "member 63 OptimizeSharedInputCopyForConcat no longer passes — the \
          shared-input-copy translation broke"
     );
@@ -292,7 +292,7 @@ fn shave_exit_census_gate() {
          Concats) / -3042 (the dead-copy erasure)"
     );
     assert!(
-        stdout.contains("[DHW 78] PASS VPU.AdjustMemorySpaceForSHVOps"),
+        stdout.contains("[DHW 79] PASS VPU.AdjustMemorySpaceForSHVOps"),
         "member 78 AdjustMemorySpaceForSHVOps no longer passes — the SHV \
          CMX-placement translation broke"
     );
@@ -302,8 +302,8 @@ fn shave_exit_census_gate() {
          Copies at member 78 (ds26-shvops-after.txt, 19368)"
     );
     assert!(
-        stdout.contains("DHW walk COMPLETE (80 members, no loud stop)"),
-        "the walk no longer COMPLETES — a DefaultHW member beyond 79 \
+        stdout.contains("DHW walk COMPLETE (81 members, no loud stop)"),
+        "the walk no longer COMPLETES — a DefaultHW member beyond 80 \
          became loud (re-derive the boundary at the new stop, the \
          ORDER=BEFORE probe protocol)"
     );
@@ -529,30 +529,50 @@ fn shave_exit_census_gate() {
              no-op-proven ({row:?})"
         );
     }
-    // MILE-33: BT15's classification closure — OptimizeConcatViewCopies
-    // is md5-proven a no-op on the reference's own LLM graph ((j.36b):
-    // the member's BEFORE/AFTER section bodies byte-identical)
+    // LFM ROUND 20: BT15 TRANSLATED — OptimizeConcatViewCopies now
+    // runs (the 2->5 windowing pass). The (j.36b) no-op PROVEN ON OUR
+    // SIDE TOO: the member PASSES with ZERO census delta on the
+    // DeepSeek graph (all 535 concats decline the pattern's gates —
+    // the reference's own md5-identical boundary sections; the 16
+    // LFM firings are LFM-only, the naming-artifact trap class).
     {
         let row = stdout2
             .lines()
             .find(|l| l.contains("[BT 15]"))
             .unwrap_or("");
         assert!(
-            row.contains("no-op-proven"),
-            "the BT15 classification closure regressed ({row:?})"
+            row.contains("[BT 15] PASS VPUIP.OptimizeConcatViewCopies")
+                && !row.contains("[-")
+                && !row.contains("[+"),
+            "the BT15 member regressed on the DeepSeek graph ({row:?}) — \
+             the (j.36b) no-op must hold (PASS with zero census delta)"
         );
     }
-    // MILE-33: BT3's classification closure — WrapWithPermuteAsNNDMA
-    // is a member-probe no-op on the reference's own LLM graph ((j.38):
-    // the ds33-wwp-{before,after}.ir censuses byte-identical)
+    // LFM ROUND 21: BT3 TRANSLATED — WrapWithPermuteAsNNDMA now runs
+    // (the (j.38) correction: the DS-era member-probe no-op was
+    // DS-only — the naming-artifact trap, twice proven; the LFM graph
+    // FIRES the FP16 arm once). The (j.38) FIRING no-op is VERIFIED ON
+    // OUR SIDE: the member PASSES on the DeepSeek graph with NO
+    // FIRING — no +1 VPUIP.ExpandDMA / -1 VPUIP.Expand in the delta
+    // (the single rotary pad_filter Expand, pads_end=[15,0,0,0],
+    // declines at hasPadAndPadAtChannel; every SwKernel declines the
+    // kind gates; no PermuteDMA at BT3-entry). The [-2280
+    // memref.alloc] is the driver's runLocalDCE sweeping the pre-BT3
+    // loud-gap orphans — the SAME allocs the BT6 canonicalizer's
+    // driver swept in the BT3-absent walks (the BT14-exit census rows
+    // below are UNCHANGED, the blob byte-identical) — the r20
+    // orphan-sweep class, pinned exactly.
     {
         let row = stdout2
             .lines()
             .find(|l| l.contains("[BT  3]"))
             .unwrap_or("");
         assert!(
-            row.contains("no-op-proven"),
-            "the BT3 classification closure regressed ({row:?})"
+            row.contains("[BT  3] PASS VPUIP.WrapWithPermuteAsNNDMA")
+                && row.contains("[-2280 memref.alloc]"),
+            "the BT3 member regressed on the DeepSeek graph ({row:?}) — the (j.38) \
+             firing no-op must hold (PASS, no ExpandDMA/Expand delta) with the \
+             [-2280 memref.alloc] orphan sweep (the r20 class)"
         );
     }
     assert!(
@@ -602,11 +622,12 @@ fn shave_exit_census_gate() {
     // materialize more const windows) — the gate's walk budget
     // 16G/18G -> 19G/24G.
     assert!(
-        stdout2.contains("BLOB EMITTED 1530471000 bytes"),
-        "the LLM blob emission changed — expected 1530471000 bytes (the \
-         recorded mile-45 state: the \
-         15 kind mismatches closed + the cost vector applies + the \
-         placement cascade converges + the pallet gap closed — see (j.50))"
+        stdout2.contains("BLOB EMITTED 1530478744 bytes"),
+        "the LLM blob emission changed — expected 1530478744 bytes (the \
+         round-5 state: the mask chain's two GAP passes translated — \
+         MoveConvertBeforeGather + PropagateConvertToFuseConverter — the \
+         IE-exit census gate PASSES and the blob is the golden's exact \
+         size; see docs/data/census/ds51-run2-blob-diff.txt)"
     );
     // MILE-30: perf.metrics is now PINNED from the reference probe
     // (the golden blob's own perf.metrics section — the VPUNN honest
@@ -628,25 +649,31 @@ fn shave_exit_census_gate() {
         .expect("spawn the staged blob diff");
     let stdout3 = String::from_utf8_lossy(&out3.stdout);
     print!("{stdout3}");
+    // MILE-56 RE-PIN: THE CAMPAIGN CLOSES — the diff is IDENTICAL (the
+    // ledger 6 -> 0: root 2's barrier machinery landed —
+    // SimplifySchedule's reduce arm now runs on the LLM walk under the
+    // DeepSeek pinned simulator cost vector
+    // (docs/data/census/ds-sim-costs.tsv, the r10 capture of the
+    // reference's own InferenceExecutionSimulator LOG_TRACE — the
+    // multi-pin positional guard alongside the qwen vector); every
+    // section byte-identical — see docs/vpux-ds56-report.md). The
+    // IDENTICAL form is the single summary line (no per-section table
+    // prints on a byte-equal diff — the divergence era's per-section
+    // asserts are subsumed by it).
     assert!(
-        !out3.status.success(),
-        "the blob diff unexpectedly reported IDENTICAL — the recorded \
-         recorded state is the 21-section divergence ledger \
-         (docs/data/census/ds43-blob-diff.txt)"
+        out3.status.success(),
+        "the blob diff no longer reports IDENTICAL — the DeepSeek golden \
+         converged at MILE-56; a regression reopened a section"
     );
     assert!(
-        stdout3.contains("a=1530471000 bytes b=1530478744 bytes"),
-        "the blob diff byte counts changed"
+        stdout3.contains("IDENTICAL (1530478744 bytes)"),
+        "the blob diff byte counts changed — expected the byte-identical \
+         1530478744-byte golden form"
     );
     // MILE-30: perf.metrics FLIPPED to OK (the pinned reference
-    // ticks + activity factor) — 22 -> 21 diverging sections
-    assert!(
-        stdout3
-            .lines()
-            .any(|l| l.contains("perf.metrics") && l.contains("OK")),
-        "perf.metrics diverged — the pinned ticks no longer match the \
-         golden's section (the VPUNN probe pin regressed)"
-    );
+    // ticks + activity factor) — 22 -> 21 diverging sections (the
+    // per-section assert retired at MILE-56: the byte-identical blob
+    // subsumes every section pin)
     let diff_sections = stdout3
         .lines()
         .filter(|l| l.contains("] ") && l.contains(" DIFF "))
@@ -686,22 +713,57 @@ fn shave_exit_census_gate() {
     // chains where ours carried ['present.0.key'] alone; the section
     // is now byte-identical, first divergence at +616976 GONE — see
     // docs/data/census/ds42-blob-diff.txt + (j.47))
-    assert!(
-        stdout3
-            .lines()
-            .any(|l| l.contains("MetadataSection") && l.contains("OK")),
-        "MetadataSection diverged — the Result tensor-name union regressed"
-    );
+    // MILE-51 RE-PIN: the blob 1530471000 -> 1530478744 (THE MASK
+    // CHAIN'S TWO GAP PASSES TRANSLATED — member 82
+    // IE.swap-operations-with-gather-and-slice's MoveConvertBeforeGather
+    // sinks the f16->i8 bridge below the Gather at Reshape_12.pre_gather;
+    // member 145 IE.swap-convert-with-reshape-kind-ops's
+    // PropagateConvertToFuseConverter fuses the si64->f16 + f16->i8 pair
+    // FORWARD into the single si64->i8 head with the middle retyped i8
+    // — the reference's own IE-exit mask chain; the IE-EXIT CENSUS GATE
+    // FLIPS TO PASS (the +1 IE.Convert closed), the +131 spill DMAs +
+    // +132 spill barriers + the shave.params/range/invocation +
+    // workItem/mapped_inference/bootstrap deltas are ALL GONE, the
+    // blob is the golden's exact size, and the ledger 13 -> 7
+    // size-exact content deltas: buffer.Constant @+176960,
+    // managedBarrier @+1396, task.dma.0.0 @+39496, task.dma.0.1
+    // @+4096 + their rela symtabs — the FeasibleMemoryScheduler's
+    // step-2 order + scan free-list surface, with the mask DMA now at
+    // the reference's own [101376,102527] — see
+    // docs/data/census/ds51-run2-blob-diff.txt)
+    // MILE-55 RE-PIN: the ledger 7 -> 6 (ROOT 1 CLOSED — the [106]
+    // FQ-legality fix + the AR-const-fold's remapped product type + the
+    // createOrFold CSE identity + the const_dequantize blob reader:
+    // member 106's isLegalFqOp registration 4-D-ifies the weights FQs
+    // exactly like the reference, the AR-fold's product const takes
+    // the AR op's own result type (the remapped per-axis quant) so
+    // convert-to-palletization-lut and convert-to-mixed-precision's
+    // axes gate fire (dequantize-const drops from 17 s of F16
+    // materialization to a 2 ms no-op), the createOrFold products
+    // stamp the derived content_attr so resource-distinct import
+    // consts never merge on equal bytes (the Select zero-bound vs the
+    // FQ in_low class), and const_bytes_at_type materializes through
+    // the :549 dequantize stamp at the STAMP-TIME shape — the whole
+    // 1.5-GB buffer.Constant section is byte-identical to the golden,
+    // the [head][A][C] pool order and the C payload included; the
+    // remaining 6 = root 2's barrier machinery: managedBarrier
+    // @+1396, task.dma.0.0 @+39496, task.dma.0.1 @+4096 + their rela
+    // symtabs + rela.program.workItem — the BarrierOptimization
+    // merge-choice band)
+    // (the MetadataSection per-section assert retired at MILE-56 —
+    // subsumed by the byte-identical blob; the MILE-42 pin history:
+    // the Result tensor-name union converged 57/57 on the
+    // ['447','448','hidden_states.9','present.0.key'] chains)
+    // MILE-56: the ledger 6 -> 0 (root 2's barrier machinery landed —
+    // the SimplifySchedule reduce arm's DeepSeek cost pin; the whole
+    // blob byte-identical: managedBarrier + the two task.dma sections
+    // + their rela symtabs + rela.program.workItem all converged with
+    // it)
     assert_eq!(
-        diff_sections, 13,
-        "the staged-diff section ledger changed — expected 13 diverging \
-         sections of 158 (the mile-49 state: the sin/cos twin order fixed \
-         — MoveReorderBeforeEltwiseOp's clone emission advances its \
-         insertion point, the FA-entry exec table EXACT at [58..62] = \
-         [cat, cat, sin-DMA, sin-SW, cos-SW], shave.text + \
-         task.shave.range.0.0 + rela.shave.params now OK; the remainder = \
-         the layer-0 attention-mask chain + the two barrier +1 deficits); \
-         an owner closed or a new divergence opened"
+        diff_sections, 0,
+        "the staged-diff section ledger changed — expected 0 diverging \
+         sections of 158 (the MILE-56 state: the whole blob \
+         byte-identical to the golden); a regression opened a section"
     );
     // the gate's blob is a fresh-path artifact — clean it up (the
     // refdump cache keeps the recorded ds29-llm.blob)

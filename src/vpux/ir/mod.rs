@@ -162,7 +162,10 @@ pub enum Attribute {
     /// FloatAttr (mlir::FloatAttr) — the f64 fields of the structured
     /// vpux attrs (PPEIntAttr's quant_scale / fp_prelu_alpha).
     Float(f64),
-    /// ArrayAttr of FloatAttr (getFPArrayAttr consumers).
+    /// ArrayAttr of FloatAttr (getFPArrayAttr consumers) — ALSO the
+    /// F64ArrayAttr form the lit parser produces for bare float lists
+    /// (Interpolate's scales_attr; the lit print normalizes the
+    /// element spellings through the mlir float printer).
     FloatArray(Vec<f64>),
     /// mlir::ArrayAttr of heterogeneous attributes — the SwKernelRun
     /// `attrs` form (sw_utils.cpp:284: `mlir::ArrayAttr::get(ctx, args)`).
@@ -411,7 +414,7 @@ impl IrContext {
         let uses: Vec<_> = operands
             .iter()
             .enumerate()
-            .map(|(i, &v)| Use { op: id, operand: i })
+            .map(|(i, &_v)| Use { op: id, operand: i })
             .collect();
         let od = OpData {
             name,
@@ -1849,7 +1852,7 @@ mod tests {
     fn arena_def_use() {
         let mut ctx = IrContext::default();
         let mb = ctx.module_block();
-        let (a, c, user) = {
+        let (a, _c, user) = {
             let mut b = OpBuilder::new(&mut ctx);
             let a = b.create(OpName::new("IE", "add"), vec![], vec![f16_1d(4)], mb);
             let c = b.create(OpName::new("IE", "multiply"), vec![], vec![f16_1d(4)], mb);

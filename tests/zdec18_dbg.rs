@@ -58,7 +58,6 @@ fn write(tag: &str, s: &str) {
 fn zdec18_our_fwlm_delta() {
     use zeolite::vpux::backend::npu40xx::pipelines::build_vpuip_default_hw_pipeline_40xx;
     use zeolite::vpux::backend::npu40xx::pipelines::Arch40xxDefaultHwOptions;
-    use zeolite::vpux::passes::Pass;
     let (mut ctx, _module) = run_chain_opt("zdec2", true);
     let pre = task_forms(&ctx);
     write("our_pre_fwlm", &pre);

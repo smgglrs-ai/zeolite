@@ -776,6 +776,7 @@ impl LogicalReader {
         LogicalReader { strides, perm }
     }
 
+    #[allow(dead_code)]
     fn elem_at_logical(&self, l: &[i64]) -> usize {
         let mut m = 0i64;
         for (pos, d) in self.perm.iter().enumerate() {

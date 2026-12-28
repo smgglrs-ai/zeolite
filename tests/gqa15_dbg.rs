@@ -25,7 +25,7 @@ fn vf_entry_ctx(entry: &str) -> zeolite::vpux::ir::IrContext {
     let xml = std::fs::read(dir.join(format!("{entry}.xml"))).unwrap();
     let bin = std::fs::read(dir.join(format!("{entry}.bin"))).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in gqa_stages::stages() {
@@ -38,7 +38,7 @@ fn vf_entry_ctx(entry: &str) -> zeolite::vpux::ir::IrContext {
         .run(&mut ctx, &pc)
         .unwrap();
     let mut hit_unroll = false;
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
         if e.name() == "VPU.UnrollUnusedVerticalFusionRegion" {
             hit_unroll = true;
@@ -129,7 +129,7 @@ fn wrap_ctx() -> zeolite::vpux::ir::IrContext {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in gqa_stages::stages() {
@@ -141,7 +141,7 @@ fn wrap_ctx() -> zeolite::vpux::ir::IrContext {
     zeolite::vpux::passes::canonicalizer::CanonicalizerPass
         .run(&mut ctx, &pc)
         .unwrap();
-    for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+    for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
         let _ = e.run(&mut ctx, &pc);
     }
     zeolite::vpux::backend::lower_vpu2_vpuip::OneShotBufferizeVPU2VPUIPPass
@@ -173,7 +173,7 @@ fn gqa15_scatter_updates_at_c2v_canon() {
     let xml = std::fs::read(dir.join("zattn-gqa-rot.xml")).unwrap();
     let bin = std::fs::read(dir.join("zattn-gqa-rot.bin")).unwrap();
     let model = read_model(&xml, &bin).unwrap();
-    let module = import_network(&model, &ImportNetworkConfig::default()).unwrap();
+    let module = import_network(&model, None, &ImportNetworkConfig::default()).unwrap();
     let mut ctx = module.to_substrate();
     let pc = PassContext::default();
     for (_n, mut s) in gqa_stages::stages() {

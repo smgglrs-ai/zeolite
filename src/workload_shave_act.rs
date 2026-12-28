@@ -1111,7 +1111,7 @@ pub fn fast_rqt(x: f32) -> f32 {
     let y = f32::from_bits(0x5f37_59dfu32.wrapping_sub(x.to_bits() >> 1));
     let half_x = 0.5f32 * x;
     let y2 = y * y;
-    let mut y = y * (1.5f32 - half_x * y2);
+    let y = y * (1.5f32 - half_x * y2);
     let y2 = y * y;
     y * (1.5f32 - half_x * y2)
 }
@@ -1535,6 +1535,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     }
     // Per-layer plan pieces.
     struct LayerPlan {
+        #[allow(dead_code)]
         act_addr: u64,
         partials: Vec<DpuCmxPlan>,
         out_addr: u64,
@@ -1973,7 +1974,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
 
     // --- the DPU tasks ---------------------------------------------------------------
     let slot_off = |v: usize| -> u64 { align_up(224 * v, 64) as u64 };
-    let total_partials: usize = chunks.iter().map(|c| c.len()).sum();
+    let _total_partials: usize = chunks.iter().map(|c| c.len()).sum();
     // One variant per task: per matmul layer, the FLAT chunk count
     // (resident: the K-split partials; streamed: partials x n-chunks,
     // plans[j].partials.len()) plus the eltwise when K-split.
@@ -1983,7 +1984,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
             _ => 0,
         })
         .sum();
-    let n_eltwise: usize = chunks.iter().filter(|c| c.len() > 1).count();
+    let _n_eltwise: usize = chunks.iter().filter(|c| c.len() > 1).count();
     let total_invariants = total_variants;
     let n_dpu_wis = layers
         .iter()
@@ -2069,7 +2070,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 let chunk_n = mm.stream.unwrap();
                 let chain_len = flat + usize::from(chunks[j].len() > 1);
                 for f in 0..flat {
-                    let (p, c) = (f / nc, f % nc);
+                    let (p, _c) = (f / nc, f % nc);
                     let kch = chunks[j][p];
                     // the chunk's task spec: c_out = chunk_n (weight_num
                     // = align16(chunk_n)); the te slices are patched
@@ -2345,7 +2346,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     // (window offset ascending) — the dataflow order would append a
     // later-slot kernel past an earlier window's end and grow the
     // section past its oracle-pinned size.
-    let mut kernels: Vec<ActKernel> = {
+    let kernels: Vec<ActKernel> = {
         let mut ks: Vec<ActKernel> = Vec::new();
         for p in &plans {
             if let Some(spec) = &p.act {
@@ -2848,7 +2849,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     // --- emission through the translated vpux_elf Writer -----------------------------------
     use crate::elf::*;
     let mut writer = Writer::new();
-    let mut add_data_section =
+    let add_data_section =
         |writer: &mut Writer, name: &str, ty: u32, flags: u64, align: u64, size: u64| -> usize {
             let sec = writer.add_binary_data_section::<u8>(name, ty);
             writer.section_mut(sec).set_flags(flags);
@@ -3023,13 +3024,13 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     let symtab = writer.add_symbol_section(".symtab");
     writer.section_mut(symtab).set_flags(0);
     writer.section_mut(symtab).set_addr_align(8);
-    let mut add_sym = |writer: &mut Writer,
-                       symtab: usize,
-                       name: &str,
-                       type_: u8,
-                       related: Option<usize>,
-                       value: u64,
-                       size: u64|
+    let add_sym = |writer: &mut Writer,
+                   symtab: usize,
+                   name: &str,
+                   type_: u8,
+                   related: Option<usize>,
+                   value: u64,
+                   size: u64|
      -> crate::elf::SymbolRef {
         let r = writer.add_symbol_entry(symtab, name);
         writer.symbol_mut(r).set_binding(STB_GLOBAL as u32);
@@ -3254,7 +3255,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
     );
     writer.symbol_section_set_info(prof_symtab, 2);
 
-    let mut add_rela_section =
+    let add_rela_section =
         |writer: &mut Writer, name: &str, flags: u64, patch: usize, symtab: usize| -> usize {
             let r = writer.add_relocation_section(name);
             writer.section_mut(r).set_flags(flags);
@@ -3263,7 +3264,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
             writer.relocation_set_special_symbol_table(r, symtab as u32);
             r
         };
-    let mut add_reloc =
+    let add_reloc =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -3271,7 +3272,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
             writer.relocation_mut(sec, e).set_addend(addend as i64);
             writer.relocation_mut(sec, e).set_symbol(sym);
         };
-    let mut add_reloc32 =
+    let add_reloc32 =
         |writer: &mut Writer, sec: usize, offset: u64, sym: crate::elf::SymbolRef, addend: u64| {
             let e = writer.add_relocation_entry(sec);
             writer.relocation_mut(sec, e).set_offset(offset);
@@ -3574,7 +3575,6 @@ mod kernel_fixture {
     /// expf-precision probe (docs/expf-pins.md).
     pub const SOFTMAX_FP32_TEXT: &[u8; 16512] = include_bytes!("act_softmax_fp32_text.bin");
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4269,7 +4269,7 @@ mod tests {
         // Forward to the swish output.
         let mut x = input.clone();
         {
-            let mm = DpuMatMulSpec {
+            let _mm = DpuMatMulSpec {
                 m: 1,
                 k: 1536,
                 n: 208,
@@ -4322,7 +4322,6 @@ mod tests {
     /// at least one producer and one consumer.
     fn check_streamed_barrier_graph(blob: &[u8]) -> (usize, usize) {
         use crate::elf::ElfFile;
-        use crate::workload::DmaDescriptor40xx;
         let elf = ElfFile::parse(blob).unwrap();
         let mb = &elf.find("program.managedBarrier").unwrap().data;
         let n_barriers = mb.len() / 24;
@@ -4333,14 +4332,14 @@ mod tests {
         let mut producers = vec![0u16; n_barriers];
         let mut consumers = vec![0u16; n_barriers];
         let mut n_slots = 0usize;
-        let mut add_wait = |m: u128, consumers: &mut Vec<u16>| {
+        let add_wait = |m: u128, consumers: &mut Vec<u16>| {
             for b in 0..n_barriers {
                 if m & (1u128 << b) != 0 {
                     consumers[b] += 1;
                 }
             }
         };
-        let mut add_post = |m: u128, producers: &mut Vec<u16>| {
+        let add_post = |m: u128, producers: &mut Vec<u16>| {
             for b in 0..n_barriers {
                 if m & (1u128 << b) != 0 {
                     producers[b] += 1;

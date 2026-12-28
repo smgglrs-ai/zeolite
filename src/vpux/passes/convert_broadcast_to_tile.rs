@@ -18,7 +18,7 @@
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::NdType;
-use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
+use crate::vpux::ir::{Attribute, IrContext, OpId, OpName};
 use crate::vpux::passes::conversion::{ConversionDriver, ConversionPattern, ConversionTarget};
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -443,7 +443,7 @@ mod tests {
         let body = build_func(&mut ctx);
         {
             let mv = ctx.add_block_arg(body, f16(vec![1, 1, 4, 4]));
-            let shape_ty = f16(vec![4]);
+            let _shape_ty = f16(vec![4]);
             let shape_ty = NdType::new(
                 Shape(vec![4]),
                 DimsOrder::from_num_dims(1),

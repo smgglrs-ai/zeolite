@@ -49,15 +49,58 @@ impl Default for ImportNetworkConfig {
     }
 }
 
+/// `vpux::IE::buildOVResults` (IE.cpp:6628-6653) — the PRE-PASS Results
+/// snapshot. The reference freezes each Result's tensor-name set into a
+/// copied node wired onto a fake Parameter (`copy_with_new_inputs`),
+/// taken BEFORE `runNGraphPasses` mutates the graph (compiler.cpp:769),
+/// and `addNetworkInfoOp` reads the names from that snapshot. The
+/// nop-elimination passes bypass identity producers (the LFM
+/// conv-state write-back's `aten::copy_/Broadcast`): a post-pass
+/// producer resolution picks up the bypassed producer's port names
+/// ("270,new_conv_state.1" where the golden carries the Broadcast's
+/// "cache_params.present.conv.0,conv_state.1"), so the snapshot is
+/// load-bearing. The name set frozen here is the deserialized state:
+/// sorted(producer port names ∪ Result output_names) — the
+/// DeepSeek-pinned union semantics (IE.cpp:6388-6397 over the
+/// deserialized ov::Model).
+pub fn build_ov_results(model: &OvModel) -> Vec<Vec<String>> {
+    model
+        .result_idxs
+        .iter()
+        .map(|&ridx| {
+            let result = &model.layers[ridx];
+            let mut tensor_names: Vec<String> = result.output_names.clone().unwrap_or_default();
+            if let Some(Some((from, out_ordinal))) = result.inputs.first().map(|x| *x) {
+                if let Some(p) = model.layers[from].output_ports.get(out_ordinal) {
+                    if let Some(n) = &p.names {
+                        tensor_names.extend(n.iter().cloned());
+                    }
+                }
+            }
+            tensor_names.sort();
+            tensor_names.dedup();
+            tensor_names
+        })
+        .collect()
+}
+
 /// `vpux::IE::importNetwork` (IE.cpp:6544-6603). Returns the module or the
 /// VPUX_THROW message (the error strings are part of the equivalence
 /// contract — the vcl log surface carries them).
+///
+/// `original_result_names`: the `buildOVResults` snapshot taken BEFORE
+/// the nGraph passes (None on the no-pass paths — the post-pass model
+/// IS the original there). `addNetworkInfoOp` reads the tensor names
+/// from the snapshot (IE.cpp:6476-6478) and everything else from the
+/// passed model.
 pub fn import_network<'a>(
     model: &OvModel<'a>,
+    original_result_names: Option<Vec<Vec<String>>>,
     cfg: &ImportNetworkConfig,
 ) -> Result<IeModule<'a>, String> {
     let mut importer = Importer {
         model,
+        original_result_names,
         cfg,
         cur: 0,
         defs: vec![None; model.layers.len()],
@@ -85,6 +128,9 @@ pub fn import_network<'a>(
 
 struct Importer<'m, 'a> {
     model: &'m OvModel<'a>,
+    /// The buildOVResults name snapshot (None on the no-pass paths).
+    original_result_names: Option<Vec<Vec<String>>>,
+    #[allow(dead_code)]
     cfg: &'m ImportNetworkConfig,
     /// The layer currently being parsed (the def-map index).
     cur: usize,
@@ -103,6 +149,7 @@ struct Importer<'m, 'a> {
 
 /// Where a layer's output-0 value lives.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 enum Def {
     Arg(usize),
     Op(usize),
@@ -208,22 +255,56 @@ impl<'m, 'a> Importer<'m, 'a> {
             .as_ref()
             .ok_or_else(|| format!("'{}' is not a Constant", layer.friendly_name))?;
         let bytes = self.model.const_bytes(decl)?;
-        if decl.element_type != ElemType::I64 {
+        // `Constant::cast_vector<int64_t>` (constant.hpp:242-253 ->
+        // data::cast_n constant.cpp:761-775 -> ConstCast :664-670 ->
+        // reference::convert): reads every element in the CONSTANT'S OWN
+        // element type and statically casts it to int64_t — an i32
+        // split_lengths vector (the LFM conv ListUnpack's [B, C, ~h])
+        // widens, exactly like the reference's importer accepts it
+        // (IE.cpp:5179-5190).
+        let et = decl.element_type;
+        let width: usize = match et {
+            ElemType::I64 | ElemType::U64 | ElemType::F64 => 8,
+            ElemType::I32 | ElemType::U32 | ElemType::F32 => 4,
+            ElemType::I16 | ElemType::U16 | ElemType::F16 => 2,
+            ElemType::I8 | ElemType::U8 | ElemType::Boolean => 1,
+            other => {
+                return Err(format!(
+                    "Constant '{}' has element type {other:?} outside cast_vector<int64_t>'s decode set",
+                    layer.friendly_name
+                ))
+            }
+        };
+        if bytes.len() % width != 0 {
             return Err(format!(
-                "Constant '{}' has unsupported element type {:?} (expected i64)",
-                layer.friendly_name, decl.element_type
+                "Constant '{}' is not aligned to element type {:?}",
+                layer.friendly_name, et
             ));
         }
-        if bytes.len() % 8 != 0 {
-            return Err(format!(
-                "Constant '{}' is not i64-aligned",
-                layer.friendly_name
-            ));
-        }
-        Ok(bytes
-            .chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-            .collect())
+        let widen = |raw: &[u8]| -> i64 {
+            match et {
+                ElemType::I64 => i64::from_le_bytes(raw.try_into().unwrap()),
+                ElemType::I32 => i32::from_le_bytes(raw.try_into().unwrap()) as i64,
+                ElemType::I16 => i16::from_le_bytes(raw.try_into().unwrap()) as i64,
+                ElemType::I8 => raw[0] as i8 as i64,
+                ElemType::U8 => raw[0] as i64,
+                ElemType::U16 => u16::from_le_bytes(raw.try_into().unwrap()) as i64,
+                ElemType::U32 => u32::from_le_bytes(raw.try_into().unwrap()) as i64,
+                ElemType::U64 => u64::from_le_bytes(raw.try_into().unwrap()) as i64,
+                ElemType::Boolean => (raw[0] != 0) as i64,
+                ElemType::F32 => f32::from_le_bytes(raw.try_into().unwrap()) as i64,
+                ElemType::F64 => f64::from_le_bytes(raw.try_into().unwrap()) as i64,
+                // f16 reads through f32 (the reference's element
+                // iterator decodes the half, then reference::convert
+                // casts) — shape_eval.rs's read_elems convention.
+                ElemType::F16 => {
+                    super::shape_eval::f16_to_f64(u16::from_le_bytes(raw.try_into().unwrap()))
+                        as i64
+                }
+                _ => unreachable!("the width match gates the decode set"),
+            }
+        };
+        Ok(bytes.chunks_exact(width).map(widen).collect())
     }
 
     fn push_op(
@@ -288,7 +369,7 @@ impl<'m, 'a> Importer<'m, 'a> {
                 tensor_names,
             });
         }
-        for &ridx in &self.model.result_idxs {
+        for (ri, &ridx) in self.model.result_idxs.iter().enumerate() {
             let result = &self.model.layers[ridx];
             // For a Result the primary name is the producing output's name
             // (make_tensor_output_name(node.input_value(0)), IE.cpp:6366-
@@ -322,6 +403,11 @@ impl<'m, 'a> Importer<'m, 'a> {
             // OVResult['447','448','hidden_states.9','present.0.key']
             // = sorted(producer port names ∪ Result output_names),
             // 57/57 results.
+            //
+            // LFM ROUND 36: the names come from the buildOVResults
+            // PRE-PASS snapshot when one was taken (the reference's
+            // addNetworkInfoOp reads the frozen copy — the
+            // nop-eliminated producer's port names must not leak in).
             let mut tensor_names: Vec<String> = result.output_names.clone().unwrap_or_default();
             if let Some(p) = producer.output_ports.get(out_ordinal) {
                 if let Some(n) = &p.names {
@@ -330,6 +416,10 @@ impl<'m, 'a> Importer<'m, 'a> {
             }
             tensor_names.sort();
             tensor_names.dedup();
+            // the snapshot (buildOVResults) wins when present
+            if let Some(snap) = self.original_result_names.as_ref().and_then(|s| s.get(ri)) {
+                tensor_names = snap.clone();
+            }
             self.output_infos.push(DataInfo {
                 primary_name,
                 // IE.cpp:6402-6422 — the DataInfo loc is the RESULT
@@ -410,6 +500,12 @@ impl<'m, 'a> Importer<'m, 'a> {
             "Split" => self.parse_split(layer),
             "VariadicSplit" => self.parse_variadic_split(layer),
             "Convolution" => self.parse_convolution(layer),
+            // `parseNode(ov::opset1::GroupConvolution)` (IE.cpp:1486-1509):
+            // 2 inputs, the same int-array attrs as Convolution, groups
+            // = nullptr (the opset1 op has no groups attr — the group
+            // count rides the filter shape [G, C/G, ...]). No auto_pad
+            // handling: the reference reads the explicit attrs only.
+            "GroupConvolution" => self.parse_group_convolution(layer),
             "MaxPool" => self.parse_max_pool(layer),
             "Gather" => self.parse_gather(layer),
             "Reshape" => self.parse_reshape(layer),
@@ -426,6 +522,16 @@ impl<'m, 'a> Importer<'m, 'a> {
             "Select" => self.parse_select(layer),
             "ScatterNDUpdate" => self.parse_scatternd_update(layer),
             "ScaledDotProductAttention" => self.parse_sdpa(layer),
+            // `parseNode(ov::opset1::StridedSlice)` (IE.cpp:3103-3123):
+            // 4 inputs, the five masks as int-array attrs.
+            "StridedSlice" => self.parse_strided_slice(layer),
+            // `parseNode(ov::op::v1::Pad)` (IE.cpp:3554-3589; the
+            // MAP_ENTRY dispatches v1::Pad, which opset12::Pad derives
+            // from): 3 or 4 inputs (data, pads_begin, pads_end,
+            // [pad_value]), mode via importPadMode (IE.cpp:5694-5712);
+            // the dynamic-path output_shape/output_bounds attrs stay
+            // null on the static post-reshape graph.
+            "Pad" => self.parse_pad(layer),
             "ReduceMean" => self.parse_reduce(layer, OpName::new("IE", "ReduceMean"), "ReduceMean"),
             "ReduceProd" => self.parse_reduce(layer, OpName::new("IE", "ReduceProd"), "ReduceProd"),
             "ShapeOf" => self.parse_shapeof(layer),
@@ -758,6 +864,39 @@ impl<'m, 'a> Importer<'m, 'a> {
         self.push_op(
             layer,
             OpName::new("IE", "Convolution"),
+            vec![a, b],
+            self.result_types(layer),
+            vec![
+                ("strides", IeAttr::I64Array(strides)),
+                ("pads_begin", IeAttr::I64Array(pads_begin)),
+                ("pads_end", IeAttr::I64Array(pads_end)),
+                ("dilations", IeAttr::I64Array(dilations)),
+            ],
+        );
+        Ok(())
+    }
+
+    /// `parseNode(ov::opset1::GroupConvolution)` (IE.cpp:1486-1509): 2
+    /// inputs, strides/pads_begin/pads_end/dilations int-array attrs,
+    /// groups = nullptr (the group count is implicit in the filter shape
+    /// [G, C/G, ...]; the IE op's optional attr stays unset).
+    fn parse_group_convolution(&mut self, layer: &'m OvLayer) -> Result<(), String> {
+        if layer.inputs.len() != 2 {
+            return Err(format!(
+                "nGraph node '{}' has unsupported number of inputs '{}'",
+                layer.friendly_name,
+                layer.inputs.len()
+            ));
+        }
+        let strides = parse_i64_vec(layer.data_attr("strides").unwrap_or(""))?;
+        let pads_begin = parse_i64_vec(layer.data_attr("pads_begin").unwrap_or(""))?;
+        let pads_end = parse_i64_vec(layer.data_attr("pads_end").unwrap_or(""))?;
+        let dilations = parse_i64_vec(layer.data_attr("dilations").unwrap_or(""))?;
+        let a = self.operand(layer, 0)?;
+        let b = self.operand(layer, 1)?;
+        self.push_op(
+            layer,
+            OpName::new("IE", "GroupConvolution"),
             vec![a, b],
             self.result_types(layer),
             vec![
@@ -1429,6 +1568,90 @@ impl<'m, 'a> Importer<'m, 'a> {
     /// (totalSize <= 1) 4th input means "no mask" (the ov SDPA layer has
     /// no no-mask+scale constructor — it passes scalar 0 as the mask,
     /// IE.cpp:3960-3963).
+    /// `parseNode(ov::op::v1::Pad)` (IE.cpp:3554-3589; opset12::Pad
+    /// dispatches here through the v1::Pad MAP_ENTRY): 3 or 4 inputs
+    /// (data, pads_begin, pads_end, [pad_value]) passed as OPERANDS (the
+    /// *_attr fields stay null — the canonicalizer moves const pads into
+    /// them downstream), mode via importPadMode (IE.cpp:5694-5712 — the
+    /// ov lowercase spellings map onto the IE enum spellings).
+    fn parse_pad(&mut self, layer: &'m OvLayer) -> Result<(), String> {
+        let size = layer.inputs.len();
+        if !(3..=4).contains(&size) {
+            return Err(format!(
+                "nGraph Pad node '{}' has unsupported number of inputs '{}'",
+                layer.friendly_name, size
+            ));
+        }
+        let mode = match layer.data_attr("pad_mode").unwrap_or("constant") {
+            "constant" => "#IE.pad_mode<CONSTANT>",
+            "edge" => "#IE.pad_mode<EDGE>",
+            "reflect" => "#IE.pad_mode<REFLECT>",
+            "symmetric" => "#IE.pad_mode<SYMMETRIC>",
+            other => return Err(format!("Unknown PadMode {other}")),
+        };
+        let mut operands = Vec::with_capacity(size);
+        for i in 0..size {
+            operands.push(self.operand(layer, i)?);
+        }
+        self.push_op(
+            layer,
+            OpName::new("IE", "Pad"),
+            operands,
+            self.result_types(layer),
+            vec![("mode", IeAttr::Opaque(mode))],
+        );
+        Ok(())
+    }
+
+    /// `parseNode(ov::opset1::StridedSlice)` (IE.cpp:3103-3123): 4 inputs
+    /// (data, begin, end, strides), the five masks as I64Array attrs (the
+    /// canonical's `begin_mask="1, 1, 0"` spellings).
+    fn parse_strided_slice(&mut self, layer: &'m OvLayer) -> Result<(), String> {
+        if layer.inputs.len() != 4 {
+            return Err(format!(
+                "nGraph StridedSlice node '{}' has unsupported number of inputs '{}'",
+                layer.friendly_name,
+                layer.inputs.len()
+            ));
+        }
+        let parse_mask = |name: &str| -> Result<Vec<i64>, String> {
+            let s = layer.data_attr(name).unwrap_or("");
+            if s.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            s.split(',')
+                .map(|p| {
+                    p.trim().parse::<i64>().map_err(|e| {
+                        format!("StridedSlice '{}' mask parse: {e}", layer.friendly_name)
+                    })
+                })
+                .collect()
+        };
+        let begin = parse_mask("begin_mask")?;
+        let end = parse_mask("end_mask")?;
+        let new_axis = parse_mask("new_axis_mask")?;
+        let shrink = parse_mask("shrink_axis_mask")?;
+        let ellipsis = parse_mask("ellipsis_mask")?;
+        let data = self.operand(layer, 0)?;
+        let b = self.operand(layer, 1)?;
+        let e = self.operand(layer, 2)?;
+        let s = self.operand(layer, 3)?;
+        self.push_op(
+            layer,
+            OpName::new("IE", "StridedSlice"),
+            vec![data, b, e, s],
+            self.result_types(layer),
+            vec![
+                ("begin_mask", IeAttr::I64Array(begin)),
+                ("end_mask", IeAttr::I64Array(end)),
+                ("new_axis_mask", IeAttr::I64Array(new_axis)),
+                ("shrink_axis_mask", IeAttr::I64Array(shrink)),
+                ("ellipsis_mask", IeAttr::I64Array(ellipsis)),
+            ],
+        );
+        Ok(())
+    }
+
     fn parse_sdpa(&mut self, layer: &'m OvLayer) -> Result<(), String> {
         let size = layer.inputs.len();
         if !(3..=6).contains(&size) {
@@ -1941,7 +2164,7 @@ mod tests {
 
     fn import<'a>(xml: &'a [u8], bin: &'a [u8]) -> IeModule<'a> {
         let model = read_model(xml, bin).unwrap();
-        match import_network(&model, &ImportNetworkConfig::default()) {
+        match import_network(&model, None, &ImportNetworkConfig::default()) {
             Ok(m) => m,
             Err(e) => panic!("import failed: {e}"),
         }
@@ -2087,7 +2310,7 @@ mod tests {
 	</layers>
 	<edges><edge from-layer="0" from-port="0" to-layer="1" to-port="0" /></edges></net>"#;
         let model = read_model(xml, b"").unwrap();
-        let err = match import_network(&model, &ImportNetworkConfig::default()) {
+        let err = match import_network(&model, None, &ImportNetworkConfig::default()) {
             Err(e) => e,
             Ok(_) => panic!("expected the unsupported-op error"),
         };
@@ -2528,7 +2751,7 @@ mod tests {
 	</layers>
 	<edges><edge from-layer="0" from-port="0" to-layer="1" to-port="0" /><edge from-layer="1" from-port="1" to-layer="2" to-port="0" /></edges></net>"#;
         let model = read_model(xml, b"").unwrap();
-        let err = match import_network(&model, &ImportNetworkConfig::default()) {
+        let err = match import_network(&model, None, &ImportNetworkConfig::default()) {
             Err(e) => e,
             Ok(_) => panic!("expected the Power arity error"),
         };

@@ -278,6 +278,7 @@ fn crc32c_byte(c: u32, b: u8) -> u32 {
 }
 
 /// city.cc:522-608 CityHashCrc256Long — `s` must be at least 240 bytes.
+#[allow(unused_assignments)]
 fn city_hash_crc256_long(s: &[u8], len_in: usize, seed: u32, result: &mut [u64; 5]) {
     let mut a = fetch64(s, 56).wrapping_add(K0);
     let mut b = fetch64(s, 96).wrapping_add(K0);

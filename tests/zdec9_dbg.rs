@@ -16,9 +16,7 @@ use zeolite::vpux::conversion::convert_ie_to_vpu_nce::ConvertIEToVPUNCEPass;
 use zeolite::vpux::conversion::convert_layers_to_vpu::ConvertLayers2VPUPass;
 use zeolite::vpux::elf_out::blob::{emit_blob, PerfInput};
 use zeolite::vpux::frontend::ie::{import_network, ImportNetworkConfig};
-use zeolite::vpux::frontend::ir_ext::IeModule;
 use zeolite::vpux::frontend::ov_ir::read_model;
-use zeolite::vpux::ir::IrContext;
 use zeolite::vpux::passes::adjust_convolution_input_shape::AdjustConvolutionInputShapePass;
 use zeolite::vpux::passes::adjust_input_shape::AdjustInputShapePass;
 use zeolite::vpux::passes::adjust_layouts::AdjustLayoutsPass;
@@ -82,7 +80,7 @@ fn zdec9_dbg_stage_timing() {
         let model = read_model(&xml, &bin).expect("read_model");
         stamp("read_model", t);
         let t = Instant::now();
-        let module = import_network(&model, &ImportNetworkConfig::default()).expect("import");
+        let module = import_network(&model, None, &ImportNetworkConfig::default()).expect("import");
         stamp("import", t);
         let t = Instant::now();
         let mut ctx = module.to_substrate();
@@ -163,7 +161,7 @@ fn zdec9_dbg_stage_timing() {
             idx += 1;
         }
         let t = Instant::now();
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let n = e.name();
             let t2 = Instant::now();
             let _ = e.run(&mut ctx, &pc);

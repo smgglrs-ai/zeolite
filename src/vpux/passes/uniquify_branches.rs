@@ -41,7 +41,7 @@ use crate::vpux::dialect::ie;
 use crate::vpux::dialect::layout_info::{ie_op_layout_model, infer_layout_info, LayerLayoutInfo};
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
 use crate::vpux::ir::types::{
-    parse_quantized_type, Dim, DimsOrder, ElemType, MemoryKind, NdType, QuantStorage, Shape,
+    parse_quantized_type, Dim, DimsOrder, ElemType, NdType, QuantStorage, Shape,
 };
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::drivers::collect_ops_and_apply_patterns;
@@ -1317,6 +1317,7 @@ impl Pass for UniquifyBranchesPass {
 mod tests {
     use super::*;
     use crate::vpux::ir::types::DimsOrder;
+    use crate::vpux::ir::types::MemoryKind;
     use crate::vpux::ir::{create_op_at, InsertPos};
 
     fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
@@ -1601,7 +1602,7 @@ mod tests {
             kind: LayerKind::AffineReshape,
         };
         assert!(ar_pattern.match_and_rewrite(ars[0], &mut rw).unwrap());
-        let mut band_offs = |ctx: &IrContext, root_v: ValueId| -> Vec<i64> {
+        let band_offs = |ctx: &IrContext, root_v: ValueId| -> Vec<i64> {
             ctx.block(blk)
                 .ops
                 .iter()

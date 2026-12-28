@@ -36,6 +36,11 @@ pub const PERMUTE_QUANTIZE: fn() -> OpName = || OpName::new("VPU", "PermuteQuant
 pub const LAYOUT_CAST: fn() -> OpName = || OpName::new("VPU", "LayoutCast");
 pub const EXPAND: fn() -> OpName = || OpName::new("VPU", "Expand");
 pub const SLICE: fn() -> OpName = || OpName::new("VPU", "Slice");
+// LFM ROUND-14 (the StridedSlice pairing, piece 3): RewriteStridedSlice
+// (convert_layers_to_VPU.td:1493-1507) renames the surviving
+// IE.StridedSlice population here; the bufferize pattern owns the
+// product (bufferize_vpu_ops_interface.cpp:192-212, piece 4)
+pub const STRIDED_SLICE: fn() -> OpName = || OpName::new("VPU", "StridedSlice");
 pub const SCALE_SHIFT: fn() -> OpName = || OpName::new("VPU", "ScaleShift");
 pub const MAX_POOL: fn() -> OpName = || OpName::new("VPU", "MaxPool");
 pub const SHAPE_CAST: fn() -> OpName = || OpName::new("VPU", "ShapeCast");

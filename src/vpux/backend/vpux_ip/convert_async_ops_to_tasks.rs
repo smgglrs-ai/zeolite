@@ -27,8 +27,7 @@
 use crate::vpux::backend::vpux_ip::ops::is_pure_view_op;
 use crate::vpux::ir::types::{DimsOrder, ElemType};
 use crate::vpux::ir::{
-    Attribute, BlockId, InsertPos, IrContext, MemoryKind, NdType, OpBuilder, OpId, OpName, Shape,
-    ValueId,
+    Attribute, BlockId, InsertPos, IrContext, MemoryKind, NdType, OpId, OpName, Shape, ValueId,
 };
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
@@ -300,6 +299,7 @@ fn remove_wait(ctx: &mut IrContext, wait_op: OpId, pass: &'static str) -> Result
 mod tests {
     use super::*;
     use crate::vpux::backend::vpux_ip::async_scheduling::run_async_scheduling_pipeline;
+    use crate::vpux::ir::OpBuilder;
 
     fn buf(n: i64) -> NdType {
         NdType::new(Shape(vec![n]), DimsOrder::C, ElemType::F16, MemoryKind::DDR)

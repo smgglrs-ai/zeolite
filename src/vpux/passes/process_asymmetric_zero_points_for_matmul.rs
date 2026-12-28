@@ -114,7 +114,7 @@ fn check_reshape_to_nxcx1x1(ctx: &IrContext, ar: OpId) -> bool {
         return false;
     }
     if in_ty.shape.rank() == 4 {
-        let (n, c, h, w) = (
+        let (_n, c, h, w) = (
             in_ty.shape.raw()[0],
             in_ty.shape.raw()[1],
             in_ty.shape.raw()[2],

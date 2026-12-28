@@ -11,7 +11,6 @@ use crate::l0::driver::DriverHandle;
 use crate::l0::driver::{driver_handle_get, init};
 use crate::l0::handles::*;
 use crate::l0::types::*;
-use crate::log_e;
 
 // ---------------------------------------------------------------------------
 // zes_api.h — the sysman C ABI subset the driver touches.

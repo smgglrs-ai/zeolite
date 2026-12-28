@@ -29,14 +29,14 @@ fn gqa14_m4_dputask_census() {
         let xml = std::fs::read(dir.join(format!("{model}.xml"))).unwrap();
         let bin = std::fs::read(dir.join(format!("{model}.bin"))).unwrap();
         let mo = read_model(&xml, &bin).unwrap();
-        let module = import_network(&mo, &ImportNetworkConfig::default()).unwrap();
+        let module = import_network(&mo, None, &ImportNetworkConfig::default()).unwrap();
         let mut ctx = module.to_substrate();
         let pc = PassContext::default();
         for (_n, mut s) in gqa_stages::stages() {
             let _ = s.run(&mut ctx, &pc);
         }
         ConvertLayers2VPUPass.run(&mut ctx, &pc).unwrap();
-        for mut e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
+        for e in build_vpu_default_hw_pipeline_40xx().iter_mut() {
             let _ = e.run(&mut ctx, &pc);
         }
         OneShotBufferizeVPU2VPUIPPass.run(&mut ctx, &pc).unwrap();

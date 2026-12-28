@@ -1,0 +1,54 @@
+# The LFM2.5-1.2B spilledOperationCycleCost pin (LFM ROUND 32 + ROUND 33) —
+# the spill execs' (cycleEnd - cycleBegin) per transferred byte count,
+# extracted from the reference's OWN After-FeasibleAllocation section
+# (scripts/lfm-r32-spill-costs.py over ref-after-fa.ir: the 53 execs with
+# async-deps-index >= 9090 — 49 spillId-carrying write/read DMAs + 4
+# re-staging re-reads), and EXTENDED in round 33 with the seven PROMOTED
+# spill-candidate classes (below).
+#
+# spilledOperationCycleCost (feasible_memory_scheduler.cpp:430-460) ->
+# getDMACost -> libvpu_cost_model: the SAME closed-library honest
+# boundary the round-30 vector pins. The pricing direction for
+# NON-multi-cluster buffers is the FIXED cheaper class (cpp:439-449:
+# only SEGMENTED/OVERLAPPED distributed buffers take their real spill
+# direction; this substrate carries none), so the table keys on the
+# transferred byte count alone — the write and read directions of the
+# same buffer size price identically (the reference's own dump proves
+# it: spillId 6's write AND its four reads all cost 4045).
+#
+# THE ROUND-33 EXTENSION — the seven spill-CANDIDATE prices (the
+# [8,64,1,1,4]si32 SDPA output-matmul weights tables x5 + the
+# [1,8,384,64]f16 present-KV stagings x2): these buffers ARE evicted
+# and priced real, but the spill optimizer REDIRECTS them —
+# optimizeDataOpsSpills (feasible_memory_scheduler_spilling.cpp:938-956)
+# removes the data-op spill write/read pair and PROMOTES the spill-read
+# entry over the original op's (opType_ := the original's), so the
+# ORIGINAL exec carries the spill-read's VPUNN-priced duration as its
+# (end - begin) while KEEPING its own cycleCost attr — the r33 signature
+# (duration != attr on a const->CMX fetch: idx 427/1544/1912/2280/2650
+# at 83 vs attr 1681, idx 4076/4077 at 21453 vs attr 23051). BOTH
+# instruments agree:
+#   (b) the reference's own After-FA emission — the promoted execs'
+#       (end - begin): 83 and 21453;
+#   (a) the reference's own VPUNN library (scripts/lfm-r33-dma-oracle.cpp
+#       over the pinned checkout's thirdparty/vpucostmodel static libs +
+#       its embedded COST_MODEL_4_0): DMA(VPU_4_0, {1,1,64,8} BFLOAT16,
+#       CMX, CMX) = 83 and DMA(VPU_4_0, {64,384,8,1} FLOAT16, CMX, CMX)
+#       = 21453 — and the same harness reproduces all five round-32
+#       classes plus the two attrs' DDR->CMX prices (1681/23051, the
+#       +1598 DRAM penalty) exactly.
+# The VPUNN forms: getVPUNNTensor (cost_model_utils.cpp:38-48) maps
+# rank>=4 shapes to {W,H,C,N} over the last four dims (the table's 5th
+# dim drops, E#160854) and getVPUNNWorkloadElementType
+# (cost_model.cpp:382-398) maps si32 -> BFLOAT16 on VPU_4_0 (the
+# weight-table workaround) — so the 8,192-B si32 class prices as a
+# 1,024-B BF16 transfer, the SAME 83 as the [32,16,1,1]f16 class.
+#
+# bytes	cost
+2	29
+128	34
+1024	83
+4096	251
+73728	4045
+8192	83
+393216	21453
