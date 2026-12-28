@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#include <sys/stat.h>
 #include "ze_api.h"
 #include "ze_graph_ext.h"
 
@@ -176,49 +177,82 @@ int main(int argc, char **argv) {
             else out_arg[oo++] = i;
         }
     }
+
+    /* The dtype-aware default fill (arm parity with exec-graph — the
+     * forward-path protocol, docs/forward-path.md §4 rung 2): integer
+     * tensors are the id/length class (input_ids, seqlens_k, ...) and
+     * get 1s — LCG garbage there faults the gather/window on ANY stack
+     * (DEVICE_LOST at sync, measured on Intel's own UMD); float tensors
+     * get the LCG-modulated small-magnitude pattern (f16: 0x3800|lcg in
+     * [0.5,1.0); f32: 0x3F000000|lcg in [0.5,1.0)) — finite, spread,
+     * never NaN/Inf. */
+    void fill_default(void *p, size_t len, uint32_t prec) {
+        uint32_t st = 0x20261228u;
+        if (prec == ZE_GRAPH_ARGUMENT_PRECISION_INT32 || prec == ZE_GRAPH_ARGUMENT_PRECISION_UINT32 ||
+            prec == ZE_GRAPH_ARGUMENT_PRECISION_INT64 || prec == ZE_GRAPH_ARGUMENT_PRECISION_UINT64) {
+            memset(p, 0, len);
+            if (prec == ZE_GRAPH_ARGUMENT_PRECISION_INT64 || prec == ZE_GRAPH_ARGUMENT_PRECISION_UINT64) {
+                for (size_t i = 0; i < len / 8; i++) ((uint32_t *)p)[i * 2] = 1;
+            } else {
+                for (size_t i = 0; i < len / 4; i++) ((uint32_t *)p)[i] = 1;
+            }
+            return;
+        }
+        if (prec == ZE_GRAPH_ARGUMENT_PRECISION_FP16 || prec == ZE_GRAPH_ARGUMENT_PRECISION_BF16) {
+            for (size_t i = 0; i < len / 2; i++) {
+                st = st * 1664525u + 1013904223u;
+                ((uint16_t *)p)[i] = (uint16_t)(0x3800u | (st & 0x03FFu));
+            }
+            memset((uint8_t *)p + len / 2 * 2, 0, len % 2);
+            return;
+        }
+        /* f32 (and any other 4-byte float class) */
+        for (size_t i = 0; i < len / 4; i++) {
+            st = st * 1664525u + 1013904223u;
+            ((uint32_t *)p)[i] = 0x3F000000u | (st & 0x007FFFFFu);
+        }
+        memset((uint8_t *)p + len / 4 * 4, 0, len % 4);
+    }
+
+    /* stage every input: from the in-DIR when given (each input[k] reads
+     * <dir>/input<k>.bin, missing files fall back to the default fill),
+     * else the dtype-aware default. input[0] also accepts a plain FILE
+     * (the captured replay form). */
+    struct stat st_arg;
+    int have_dir = (stat(argv[2], &st_arg) == 0 && S_ISDIR(st_arg.st_mode));
+    for (uint32_t k = 0; k < n_in; k++) {
+        ze_graph_argument_properties_t ap = {ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES, 0};
+        CHECK(gtable->pfnGetArgumentProperties(graph, in_arg[k], &ap), "arg props");
+        size_t elems = 1;
+        for (uint32_t d = 0; d < ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE; d++)
+            if (ap.dims[d] != 0) elems *= ap.dims[d];
+        size_t len = elems * prec_size(ap.devicePrecision);
+        int staged = 0;
+        if (have_dir) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s/input%u.bin", argv[2], k);
+            FILE *g = fopen(path, "rb");
+            if (g) {
+                if (fread(bufs[in_arg[k]], 1, len, g) != len) {
+                    fprintf(stderr, "short read on %s\n", path);
+                    return 1;
+                }
+                fclose(g);
+                staged = 1;
+            }
+        } else if (k == 0 && strcmp(argv[2], "-") != 0) {
+            FILE *g = fopen(argv[2], "rb");
+            if (!g) { perror("open in-file"); return 1; }
+            if (fread(bufs[in_arg[k]], 1, len, g) != len) { fprintf(stderr, "short read on input\n"); return 1; }
+            fclose(g);
+            staged = 1;
+        }
+        if (!staged)
+            fill_default(bufs[in_arg[k]], len, ap.devicePrecision);
+    }
     void *inbuf = bufs[in_arg[0]], *outbuf = bufs[out_arg[0]];
 
-    if (strcmp(argv[2], "-") == 0) {
-        /* deterministic pattern: a simple LCG at the buffer's element size */
-        for (uint32_t k = 0; k < n_in; k++) {
-            void *p = bufs[in_arg[k]];
-            size_t len = 0;
-            {
-                ze_graph_argument_properties_t ap = {ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES, 0};
-                CHECK(gtable->pfnGetArgumentProperties(graph, in_arg[k], &ap), "arg props");
-                size_t elems = 1;
-                for (uint32_t d = 0; d < ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE; d++)
-                    if (ap.dims[d] != 0) elems *= ap.dims[d];
-                len = elems * prec_size(ap.devicePrecision);
-            }
-            uint32_t st = 0x20261228u;
-            for (size_t i = 0; i < len / 4; i++) {
-                st = st * 1664525u + 1013904223u;
-                ((uint32_t *)p)[i] = st;
-            }
-            memset((uint8_t *)p + len / 4 * 4, 0, len % 4);
-        }
-    } else {
-        FILE *g = fopen(argv[2], "rb");
-        if (!g) { perror("open in-file"); return 1; }
-        if (fread(inbuf, 1, in_sizes[0], g) != in_sizes[0]) { fprintf(stderr, "short read on input\n"); return 1; }
-        fclose(g);
-        /* extra inputs: the same LCG pattern (arm parity with exec-graph) */
-        for (uint32_t k = 1; k < n_in; k++) {
-            ze_graph_argument_properties_t ap = {ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES, 0};
-            CHECK(gtable->pfnGetArgumentProperties(graph, in_arg[k], &ap), "arg props");
-            size_t elems = 1;
-            for (uint32_t d = 0; d < ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE; d++)
-                if (ap.dims[d] != 0) elems *= ap.dims[d];
-            size_t len = elems * prec_size(ap.devicePrecision);
-            uint32_t st = 0x20261228u;
-            for (size_t i = 0; i < len / 4; i++) {
-                st = st * 1664525u + 1013904223u;
-                ((uint32_t *)bufs[in_arg[k]])[i] = st;
-            }
-            memset((uint8_t *)bufs[in_arg[k]] + len / 4 * 4, 0, len % 4);
-        }
-    }
+    /* zero every output, then bind every argument */
     for (uint32_t k = 0; k < n_out; k++)
         memset(bufs[out_arg[k]], 0, out_sizes[k]);
     for (uint32_t i = 0; i < nargs && i < 128; i++)
@@ -248,12 +282,15 @@ int main(int argc, char **argv) {
     fclose(o);
     printf("wrote %zu B output\n", out_sizes[0]);
 
-    /* also dump the input for the zeolite arm to replay exactly */
-    char inpath[512];
-    snprintf(inpath, sizeof inpath, "%s.in", argv[3]);
-    FILE *io_ = fopen(inpath, "wb");
-    fwrite(inbuf, 1, in_sizes[0], io_);
-    fclose(io_);
-    printf("wrote %zu B input replay\n", in_sizes[0]);
+    /* also dump EVERY input for the zeolite arm to replay exactly */
+    for (uint32_t k = 0; k < n_in; k++) {
+        char inpath[512];
+        if (k == 0) snprintf(inpath, sizeof inpath, "%s.in", argv[3]);
+        else snprintf(inpath, sizeof inpath, "%s.in%u", argv[3], k);
+        FILE *io_ = fopen(inpath, "wb");
+        fwrite(bufs[in_arg[k]], 1, in_sizes[k], io_);
+        fclose(io_);
+        printf("wrote %zu B input%u replay\n", in_sizes[k], k);
+    }
     return 0;
 }

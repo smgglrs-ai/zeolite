@@ -11698,16 +11698,72 @@ fn run_graph_blob(
         }
 
         // Stage input[0] from the replay file; every other input gets the
-        // documented LCG pattern (l0run's own — arm parity when no file
-        // is captured).
-        let pattern_fill = |ptr: *mut c_void, len: usize| unsafe {
-            let mut st: u32 = 0x2026_1228;
-            for i in 0..len / 4 {
-                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
-                *(ptr as *mut u32).add(i) = st;
+        // dtype-aware default fill — arm parity with bench/l0run.c (the
+        // forward-path protocol: integer tensors are the id/length class
+        // and get 1s — LCG garbage there faults the gather/window on ANY
+        // stack, DEVICE_LOST at sync on Intel's own UMD; float tensors
+        // get the LCG-modulated small-magnitude pattern — finite, spread,
+        // never NaN/Inf).
+        let fill_default = |ptr: *mut c_void, len: usize, prec: ZeGraphArgumentPrecision| unsafe {
+            use ZeGraphArgumentPrecision::*;
+            match prec {
+                Int32 | Uint32 => {
+                    std::ptr::write_bytes(ptr, 0, len);
+                    for i in 0..len / 4 {
+                        *(ptr as *mut u32).add(i) = 1;
+                    }
+                }
+                Int64 | Uint64 => {
+                    std::ptr::write_bytes(ptr, 0, len);
+                    for i in 0..len / 8 {
+                        *(ptr as *mut u32).add(i * 2) = 1;
+                    }
+                }
+                Fp16 | Bf16 => {
+                    let mut st: u32 = 0x2026_1228;
+                    for i in 0..len / 2 {
+                        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *(ptr as *mut u16).add(i) = (0x3800 | (st & 0x03FF) as u16) as u16;
+                    }
+                }
+                _ => {
+                    // f32 (and any other 4-byte float class)
+                    let mut st: u32 = 0x2026_1228;
+                    for i in 0..len / 4 {
+                        st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *(ptr as *mut u32).add(i) = 0x3F00_0000 | (st & 0x007F_FFFF);
+                    }
+                }
             }
         };
         match in_path {
+            Some(p) if std::path::Path::new(p).is_dir() => {
+                // The in-DIR protocol: every input[k] reads
+                // <dir>/input<k>.bin (missing files fall back to the
+                // default fill) — the semantically-correct form for
+                // chains whose length/id tensors need real values.
+                for (k, &i) in in_idx.iter().enumerate() {
+                    let path = format!("{p}/input{k}.bin");
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        assert_eq!(
+                            bytes.len(),
+                            sizes[i],
+                            "input file {path} size {} != arg[{i}] declared {}",
+                            bytes.len(),
+                            sizes[i]
+                        );
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                bufs[i] as *mut u8,
+                                bytes.len(),
+                            )
+                        };
+                    } else {
+                        fill_default(bufs[i], sizes[i], props[i].device_precision);
+                    }
+                }
+            }
             Some(p) => {
                 let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("read input '{p}': {e}"));
                 assert_eq!(
@@ -11726,12 +11782,12 @@ fn run_graph_blob(
                     )
                 };
                 for &i in &in_idx[1..] {
-                    pattern_fill(bufs[i], sizes[i]);
+                    fill_default(bufs[i], sizes[i], props[i].device_precision);
                 }
             }
             None => {
                 for &i in &in_idx {
-                    pattern_fill(bufs[i], sizes[i]);
+                    fill_default(bufs[i], sizes[i], props[i].device_precision);
                 }
             }
         }
