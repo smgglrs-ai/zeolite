@@ -60,7 +60,7 @@ pub fn embed_bits(id: usize, k: usize) -> u16 {
 pub fn lm_weight(v: usize, k: usize) -> f32 {
     let mut state = 0xC0FF_EE00u32
         ^ (v as u32).wrapping_mul(0x27D4_EB2F)
-        ^ (k as u32).wrapping_mul(0x16566_7B1);
+        ^ (k as u32).wrapping_mul(0x1656_67B1);
     state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     state ^= state >> 13;
     (((state >> 8) % 17) as i32 - 8) as f32 / 256.0

@@ -1169,7 +1169,7 @@ fn rewrite_sw_kernel(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
                     }
                     _ => v,
                 };
-                let v_loc = ctx.defining_op(v).map(|d| ctx.op(d).loc.clone()).flatten();
+                let v_loc = ctx.defining_op(v).and_then(|d| ctx.op(d).loc.clone());
                 let sub =
                     create_sub_view_loc(ctx, op, v_loc.clone(), src, &tile.offsets, &tile.shape);
                 let mut alloc_ty = ctx.value(v).ty.clone();
@@ -1227,7 +1227,7 @@ fn rewrite_sw_kernel(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
                 let mut alloc_ty = ctx.value(b).ty.clone();
                 alloc_ty.shape = crate::vpux::ir::Shape::new(tile.shape.to_vec());
                 alloc_ty.strides = None;
-                let b_loc = ctx.defining_op(b).map(|d| ctx.op(d).loc.clone()).flatten();
+                let b_loc = ctx.defining_op(b).and_then(|d| ctx.op(d).loc.clone());
                 let alloc = crate::vpux::ir::create_op_at(
                     ctx,
                     OpName::new("memref", "alloc"),

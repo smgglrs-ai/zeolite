@@ -258,7 +258,7 @@ fn member_proof(ctx: &IrContext, name: &str) -> Option<&'static str> {
                         .args
                         .iter()
                         .all(|&a| ctx.value(a).ty.mem_kind == Mk::DDR);
-                    let rets = ctx.block(body).ops.iter().copied().collect::<Vec<_>>();
+                    let rets: Vec<_> = ctx.block(body).ops.iter().copied().collect();
                     let has_ret = rets.iter().any(|&o| {
                         ctx.op(o).name.dialect == "func" && ctx.op(o).name.op == "return"
                     });

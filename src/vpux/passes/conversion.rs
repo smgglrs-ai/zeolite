@@ -415,9 +415,11 @@ impl<'c> ConversionDriver<'c> {
         for &operand in &orig {
             let orig_ty = self.ctx.value(operand).ty.clone();
             let legal = self.current().convert_type(&orig_ty);
-            let repl = self
-                .mapping
-                .lookup_or_default(self.ctx, operand, Some(&[legal.clone()]));
+            let repl = self.mapping.lookup_or_default(
+                self.ctx,
+                operand,
+                Some(std::slice::from_ref(&legal)),
+            );
             if repl.len() == 1 && self.ctx.value(repl[0]).ty == legal {
                 // Mapped values have the correct type, or the operand is
                 // not mapped at all and already has it.
@@ -568,9 +570,9 @@ impl<'c> ConversionDriver<'c> {
             }
         }
         let orig_ty = self.ctx.value(value).ty.clone();
-        if let Some(repl) = self
-            .mapping
-            .lookup_or_null(self.ctx, value, Some(&[orig_ty.clone()]))
+        if let Some(repl) =
+            self.mapping
+                .lookup_or_null(self.ctx, value, Some(std::slice::from_ref(&orig_ty)))
         {
             return Some(repl[0]);
         }

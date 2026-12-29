@@ -184,7 +184,7 @@ impl<'a> Parser<'a> {
         }
         if self.starts_with("![CDATA[") {
             self.i += 8;
-            let text = self.read_until_discard(&[b']', b']', b'>'])?;
+            let text = self.read_until_discard(b"]]>")?;
             parent.text.push_str(&text);
             return Ok(());
         }

@@ -361,9 +361,7 @@ fn async_block_arg_value(
     index: usize,
 ) -> Option<ValueId> {
     let region = ctx.block(block).parent;
-    let Some(exec) = ctx.region(region).parent else {
-        return None;
-    };
+    let exec = ctx.region(region).parent?;
     let name = &ctx.op(exec).name;
     // async.execute bodies AND the ConvertAsyncOpsToTasks products
     // (VPURT.Task bodies) keep the operand+arg lockstep pairing
@@ -489,7 +487,7 @@ pub(crate) fn subview_byte_offset_of(ctx: &IrContext, op: OpId) -> u64 {
     offsets
         .iter()
         .zip(base_strides_bits.iter())
-        .map(|(o, s)| (*o as u64).max(0) * (s / elem_bits))
+        .map(|(o, s)| (*o as u64) * (s / elem_bits))
         .sum::<u64>()
         * elem_bytes
 }
@@ -993,8 +991,8 @@ fn compose_dma_task(ctx: &IrContext, f: &DmaTaskFields) -> ([u8; 224], AddrSymbo
     // dim_size_dst_2 @+116, stride_src_2 @+120, stride_dst_2 @+124 —
     // the same minus-one encoding (the golden's 3-D rope-output
     // writes: dst pattern [8,2,128]/[2048,128,1024] -> 7 and 128)
-    let src_dim2 = if f.src_dim2 > 1 { f.src_dim2 - 1 } else { 0 };
-    let dst_dim2 = if f.dst_dim2 > 1 { f.dst_dim2 - 1 } else { 0 };
+    let src_dim2 = f.src_dim2.saturating_sub(1);
+    let dst_dim2 = f.dst_dim2.saturating_sub(1);
     b[112..116].copy_from_slice(&src_dim2.to_le_bytes());
     b[116..120].copy_from_slice(&dst_dim2.to_le_bytes());
     b[120..124].copy_from_slice(&f.src_stride2.to_le_bytes());

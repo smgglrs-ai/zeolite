@@ -1727,7 +1727,7 @@ impl BarrierInfo {
         let get_sync_task_for_block =
             |block_ind: usize| -> Option<usize> { sync_point_task_indices.get(block_ind).copied() };
         let get_prev_sync_task_for_block = |block_ind: usize| -> Option<usize> {
-            if block_ind == 0 || block_ind - 1 >= sync_point_task_indices.len() {
+            if block_ind == 0 || block_ind > sync_point_task_indices.len() {
                 None
             } else {
                 Some(sync_point_task_indices[block_ind - 1])
@@ -1975,7 +1975,7 @@ impl BarrierInfo {
         // STEP 6 (cpp:1389-1401): remove unused sync barriers
         // NOTE: faithful to the reference's own bug — both .second reads
         // (cpp:1396-1397) use the WAIT barrier index twice.
-        for (_, &(wait_bar_ind, update_bar_ind)) in &sync_task_wait_and_update_barrier_ind_map {
+        for &(wait_bar_ind, update_bar_ind) in sync_task_wait_and_update_barrier_ind_map.values() {
             if self.barrier_producer_map[wait_bar_ind].is_empty() {
                 self.reset_barrier(wait_bar_ind);
             }

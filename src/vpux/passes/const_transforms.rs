@@ -159,7 +159,7 @@ pub(crate) fn parse_chain(text: &str) -> Vec<Transform> {
         .unwrap_or(t);
     split_top_level(inner)
         .into_iter()
-        .map(|p| parse_transform(p))
+        .map(parse_transform)
         .collect()
 }
 

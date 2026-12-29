@@ -196,8 +196,7 @@ fn parse_precision(reader: &BytecodeReader, type_index: usize) -> Result<Element
         "Type entry at index {} is not found",
         type_index
     );
-    let Some(type_code) = parse_from::<u8>(&mut type_entry).and_then(|b| TypeCode::from_u8(b))
-    else {
+    let Some(type_code) = parse_from::<u8>(&mut type_entry).and_then(TypeCode::from_u8) else {
         // parseValueFrom of the enum consumes 1 byte; unknown codes fall
         // through to the default arm (network_description.cpp:233-242)
         return Ok(ElementType::Dynamic);

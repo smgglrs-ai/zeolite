@@ -80,7 +80,7 @@ pub fn order_execution_tasks_and_barriers(
     let mut front: Vec<(
         crate::vpux::core::execution_group_analysis::TaskQueueType,
         usize,
-    )> = task_op_queues.iter().map(|(t, _v)| (*t, 0usize)).collect();
+    )> = task_op_queues.keys().map(|t| (*t, 0usize)).collect();
     let mut new_task_order: Vec<usize> = Vec::new();
     let mut new_barrier_order: Vec<usize> = Vec::new();
     let mut new_barrier_order_set: std::collections::BTreeSet<usize> =

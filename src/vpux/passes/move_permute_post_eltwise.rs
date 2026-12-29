@@ -1176,13 +1176,9 @@ impl RewritePattern for PermuteEltwiseDiffLayoutRewriter {
         } else {
             (first_right_value, &first_right_type, first_left_value)
         };
-        let Some(permute_cast) = try_to_find_permute_cast(
-            rw,
-            op,
-            other_value,
-            &nce_ty.order,
-            &nce_ty.shape.raw().to_vec(),
-        ) else {
+        let Some(permute_cast) =
+            try_to_find_permute_cast(rw, op, other_value, &nce_ty.order, nce_ty.shape.raw())
+        else {
             return Ok(false);
         };
         let pc_res = rw.ctx.op(permute_cast).results[0];

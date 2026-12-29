@@ -174,7 +174,7 @@ fn rescale_const_minus_one(
     for w in bytes.chunks(width) {
         let v = crate::vpux::lit::mlir::elem_to_f64(w, ty.elem_type)
             .ok_or("ConvertSubtractToAdd: the const element is unreadable")?;
-        let scaled = -1.0 * v;
+        let scaled = -v;
         let one = crate::vpux::lit::mlir::f64_to_elem_bytes(scaled, ty.elem_type)
             .ok_or("ConvertSubtractToAdd: no byte form for the rescaled element")?;
         new_bytes.extend_from_slice(&one);
@@ -239,11 +239,7 @@ fn create_negative_fq_val(
         .ok_or("ConvertSubtractToAdd: the FQ bound is not a constant")?;
     let in_value = const_splat_f64(rw.ctx, val_const)
         .ok_or("ConvertSubtractToAdd: the FQ bound constant is not splat")?;
-    let negative_value = if in_value == 0.0 {
-        0.0
-    } else {
-        -1.0 * in_value
-    };
+    let negative_value = if in_value == 0.0 { 0.0 } else { -in_value };
     create_float_const(rw, anchor, loc, &[1, 1, 1, 1], elem, negative_value)
 }
 

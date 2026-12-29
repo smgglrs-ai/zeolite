@@ -891,9 +891,7 @@ impl RewritePattern for ConvertMultiplyToScaleShift {
         );
         let mut final_out = rw.ctx.op(new).results[0];
         // :646-658 — the inverse transpose restores the original layout
-        if let Some(info) =
-            needs_spatial_transpose(&rw.ctx.value(weights_input).ty.shape.raw().to_vec())
-        {
+        if let Some(info) = needs_spatial_transpose(rw.ctx.value(weights_input).ty.shape.raw()) {
             let inverse: Vec<i64> = info.inverse.iter().map(|&p| p as i64).collect();
             let restore_ty = rw.ctx.value(out_result).ty.clone();
             let inv = rw.create_before(

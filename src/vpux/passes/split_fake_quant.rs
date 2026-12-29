@@ -208,7 +208,7 @@ fn calc_scale_and_zero_point(q_min: f64, q_max: f64, r_min: f64, r_max: f64) -> 
             return Some((scale, 0));
         }
         if scale <= -eps {
-            return Some((scale * -1.0, 2));
+            return Some((-scale, 2));
         }
         return None; // "Unhandled scale value"
     }

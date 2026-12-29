@@ -781,7 +781,7 @@ pub fn apply_strategy_matmul_g(
             let input_v = make_tile(ctx, op, input, &in_offsets, &in_sizes)?;
             // operand 1: the weights G-slice (dim 0 IS the G index)
             let mut w_sizes = weights_ty.shape.raw().to_vec();
-            w_sizes[0] = w_sizes[0] / n_tiles;
+            w_sizes[0] /= n_tiles;
             let mut w_offsets = vec![0i64; w_sizes.len()];
             w_offsets[0] = tile.offsets[0];
             let weights_v = make_tile(ctx, op, weights, &w_offsets, &w_sizes)?;
@@ -798,7 +798,7 @@ pub fn apply_strategy_matmul_g(
                             .to_string(),
                     });
                 }
-                t_sizes[0] = t_sizes[0] / n_tiles;
+                t_sizes[0] /= n_tiles;
                 let mut t_offsets = vec![0i64; t_sizes.len()];
                 t_offsets[0] = tile.offsets[0];
                 operands.push(make_tile(ctx, op, tables[i], &t_offsets, &t_sizes)?);

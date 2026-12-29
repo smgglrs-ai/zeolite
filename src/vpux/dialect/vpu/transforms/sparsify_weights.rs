@@ -535,9 +535,8 @@ pub fn count_non_sparse_elements_per_oc(content: &[u8], ty: &NdType) -> Result<V
             ElemType::I8 | ElemType::U8 | ElemType::I16 | ElemType::U16 => {
                 bytes.iter().all(|&b| b == 0)
             }
-            _ => {
-                return false; // unreachable — rejected below
-            }
+            // unreachable — rejected below
+            _ => return false,
         }
     };
     if !matches!(

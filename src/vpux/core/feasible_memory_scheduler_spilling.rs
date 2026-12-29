@@ -875,7 +875,7 @@ impl FeasibleMemorySchedulerSpilling {
 
         // cpp:853-999
         let mut operation_indexes_to_remove: Vec<usize> = vec![];
-        for (_, data_op_spill_indexes) in &data_op_spill_tree {
+        for data_op_spill_indexes in data_op_spill_tree.values() {
             for i in 0..data_op_spill_indexes.len() - 1 {
                 if scheduled_ops[data_op_spill_indexes[i]].is_spill_write() {
                     continue;
@@ -1054,7 +1054,7 @@ impl FeasibleMemorySchedulerSpilling {
         }
 
         // cpp:1102-1123 — spill writes with no read at all
-        for (_, &(spill_write_op_index, reads)) in spill_buffer_map.iter() {
+        for &(spill_write_op_index, reads) in spill_buffer_map.values() {
             if reads > 0 {
                 continue;
             }

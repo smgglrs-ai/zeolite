@@ -692,7 +692,7 @@ impl<'d> PrefetchDataOps<'d> {
         let mut sorted_data_ops: Vec<CycleInfo> = Vec::new();
         let mut sorted_compute_and_dma_ops: Vec<CycleInfo> = Vec::new();
 
-        for (_op, info) in self.operation_cycles.iter() {
+        for info in self.operation_cycles.values() {
             if self.data_op_idx.contains(&info.op_idx) {
                 sorted_data_ops.push(*info);
             } else {

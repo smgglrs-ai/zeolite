@@ -1811,9 +1811,7 @@ fn slice_to_strided_slice(model: &mut OvModel<'_>, report: &mut NGraphPassReport
     report.slices_to_strided += convs.len();
     let convs_ref = &convs;
     apply_replacements(model, |i, l| {
-        let Some(conv) = convs_ref.get(&i) else {
-            return None;
-        };
+        let conv = convs_ref.get(&i)?;
         if l.output_ports.len() != 1 {
             return None;
         }

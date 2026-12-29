@@ -230,7 +230,7 @@ fn is_element_wised(ctx: &IrContext, filter: ValueId, bias: Option<ValueId>) -> 
         let first = &bytes[..per];
         bytes.chunks(per).all(|w| w == first)
     };
-    is_splat(filter) && bias.map(|b| is_splat(b)).unwrap_or(true)
+    is_splat(filter) && bias.map(is_splat).unwrap_or(true)
 }
 
 /// adjust_groupconv_shape.cpp:59-98 `ReshapeGroupConvInput::
@@ -601,12 +601,12 @@ impl RewritePattern for SliceGroupConvInput {
         }
         // :325-385 — the per-group unroll (the Slice/PermuteCast/weights
         // slice chain) — LOUD: no gated graph passes the chain above
-        return Err(
+        Err(
             "AdjustGroupConvShape: the SliceGroupConvInput unroll (adjust_groupconv_shape.\
              cpp:325-385, the per-group Reorder->GroupConv->Reorder slices) is not \
              translated — no gated graph passes the gate chain"
                 .into(),
-        );
+        )
     }
 }
 

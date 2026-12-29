@@ -649,7 +649,7 @@ impl RewritePattern for AdjustShapeForMVN {
             shape[ACT_C] = n;
             is_across_channels = false;
         } else {
-            shape[ACT_C] = n * shape[ACT_C];
+            shape[ACT_C] *= n;
         }
         shape[ACT_N] = 1;
 

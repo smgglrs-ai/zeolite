@@ -2269,8 +2269,7 @@ mod tests {
         // the sibling NCE's WEIGHT TABLE slot now reads the KEPT
         // copy's result (its input slot keeps its own activation)
         let weight_table = nce_segment(&ctx, nces[1], 5)
-            .map(|(start, size)| (size == 1).then(|| ctx.op(nces[1]).operands[start]))
-            .flatten();
+            .and_then(|(start, size)| (size == 1).then(|| ctx.op(nces[1]).operands[start]));
         assert_eq!(weight_table, Some(kept_result));
     }
 
