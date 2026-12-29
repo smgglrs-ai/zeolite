@@ -66,6 +66,6 @@ mod tests {
     fn vector_format() {
         assert_eq!(format_vector(&[1, 2, 3]), "[1, 2, 3]");
         assert_eq!(format_vector::<u8>(&[]), "[]");
-        assert_eq!(format_ptr_vector_content(&&[5i64, 6][..]), "[5, 6]");
+        assert_eq!(format_ptr_vector_content(&[5i64, 6][..]), "[5, 6]");
     }
 }

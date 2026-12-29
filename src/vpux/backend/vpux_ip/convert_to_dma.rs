@@ -373,7 +373,7 @@ pub(crate) fn permute_dma_sub_input_shapes_exist(
         return false;
     }
     let order_perm: Vec<i64> = in_ty.order.to_permutation().iter().map(|d| d.0).collect();
-    let Some(new_input_shape) = permute_dma_input_shape(&in_shape, &order_perm, &out_shape, perm)
+    let Some(new_input_shape) = permute_dma_input_shape(in_shape, &order_perm, out_shape, perm)
     else {
         return false;
     };
@@ -400,7 +400,7 @@ pub(crate) fn is_beneficial_for_using_permute_dma(
         return false; // dynamic shapes — :226-228
     }
     if satisfies_optimized_mem_permute(
-        &in_shape,
+        in_shape,
         in_ty.order == DimsOrder::NHWC,
         out_ty.order == DimsOrder::NCHW,
         in_ty.elem_type.bit_width(),
@@ -755,7 +755,7 @@ mod tests {
         };
         let order_perm: Vec<i64> = in_ty.order.to_permutation().iter().map(|d| d.0).collect();
         let s = permute_dma_input_shape(
-            &in_ty.shape.raw(),
+            in_ty.shape.raw(),
             &order_perm,
             &[1, 2, 8, 64],
             &[0, 2, 1, 3],

@@ -765,7 +765,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             let identity_mem_perm = ctx
                 .get_attr(op, "mem_perm")
                 .and_then(|a| {
-                    crate::vpux::passes::propagate_mem_permute_through_softmax::parse_order_attr(&a)
+                    crate::vpux::passes::propagate_mem_permute_through_softmax::parse_order_attr(a)
                 })
                 .map(|p| p.is_identity())
                 .unwrap_or(false);

@@ -135,7 +135,7 @@ fn merge_barriers(
             bar_ind_and_max_prod.push((barrier_ind, max_producer));
         }
         bar_ind_and_max_prod.sort_by(|(a_idx, a_max), (b_idx, b_max)| match (a_max, b_max) {
-            (Some(a), Some(b)) if a != b => a.cmp(&b),
+            (Some(a), Some(b)) if a != b => a.cmp(b),
             _ => a_idx.cmp(b_idx),
         });
 

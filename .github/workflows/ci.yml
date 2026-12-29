@@ -229,7 +229,6 @@ jobs:
           -A clippy::match_single_binding
           -A clippy::mut_range_bound
           -A clippy::needless_bool
-          -A clippy::needless_borrow
           -A clippy::needless_borrows_for_generic_args
           -A clippy::needless_borrowed_reference
           -A clippy::needless_lifetimes

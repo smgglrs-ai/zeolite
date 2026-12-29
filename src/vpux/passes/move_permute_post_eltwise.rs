@@ -659,7 +659,7 @@ impl RewritePattern for PermuteEltwiseRewriter {
             &permute_input_layouts[0],
             &eltwise_input_layout,
             &permute_mem_perm_layouts[0],
-            &rw.ctx
+            rw.ctx
                 .value(rw.ctx.op(permutes[0]).operands[0])
                 .ty
                 .shape

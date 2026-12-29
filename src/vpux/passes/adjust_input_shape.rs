@@ -671,7 +671,7 @@ fn expand_eltwise_rewrite(
         .get_attr(first_expand, "pads_end")
         .map(|a| a.clone())
         .unwrap_or(Attribute::IntArray(vec![0; unexpanded_shape.len()]));
-    let expand_ty = change_shape(&orig_ty, &unexpanded_shape);
+    let expand_ty = change_shape(&orig_ty, unexpanded_shape);
     let mut padded_shape = unexpanded_shape.clone();
     if let (Some(pb), Some(pe)) = (pads_begin.as_int_array(), pads_end.as_int_array()) {
         for (i, (b, e)) in pb.iter().zip(pe.iter()).enumerate() {

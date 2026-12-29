@@ -721,7 +721,7 @@ impl RewritePattern for FoldMultiplyHWSplatWeights {
                 // equals the first (ContentAttr::isSplat)
                 let (bytes, elem) = match rw.ctx.get_attr(decl, "lit_base_type") {
                     Some(Attribute::Opaque(t)) => {
-                        let ty = crate::vpux::lit::mlir::parse_type(&t).ok();
+                        let ty = crate::vpux::lit::mlir::parse_type(t).ok();
                         let w = rw
                             .ctx
                             .get_attr(decl, "lit_base_bytes")

@@ -1094,7 +1094,7 @@ pub fn const_bytes_at_type(ctx: &IrContext, op: OpId) -> Option<Vec<u8>> {
     }
     match storage_elem_of(ctx, op) {
         Some(from) if from != to => Some(expand_splat_window(
-            materialize_elem_bytes(&bytes, from, to),
+            materialize_elem_bytes(bytes, from, to),
             &ty,
         )),
         _ => Some(expand_splat_window(bytes.to_vec(), &ty)),

@@ -1164,7 +1164,7 @@ fn parse_const_declare(
             after.split_whitespace().next().unwrap_or(after)
         )));
     }
-    let dense_end = match_angle(&after, "dense<".len() - 1)
+    let dense_end = match_angle(after, "dense<".len() - 1)
         .ok_or_else(|| LitError::Malformed("dense<>".into()))?;
     let dense_inner = &after["dense<".len()..dense_end];
     let after = after[dense_end + 1..].trim_start();

@@ -398,7 +398,7 @@ fn zdec10_gqa_copies_at_parallel_position() {
                 "{tag} loc={} {} input=[{}] users=[{}]\n",
                 d.loc.clone().unwrap_or_default(),
                 dir,
-                value_chain(&ctx, input),
+                value_chain(ctx, input),
                 users.join(",")
             ));
         }

@@ -370,9 +370,7 @@ pub(crate) fn create_slice_or_fold(
         .and_then(|def| {
             let base_shape = crate::vpux::passes::const_transforms::base_shape_of(rw.ctx, def)?;
             let chain = match rw.ctx.get_attr(def, "lit_transforms") {
-                Some(Attribute::Opaque(t)) => {
-                    crate::vpux::passes::const_transforms::parse_chain(&t)
-                }
+                Some(Attribute::Opaque(t)) => crate::vpux::passes::const_transforms::parse_chain(t),
                 _ => Vec::new(),
             };
             let chain = crate::vpux::passes::const_transforms::compose(
@@ -508,7 +506,7 @@ fn is_support_affine_reshape(ctx: &IrContext, reshape_op: OpId, fq_op: OpId) -> 
                     })
                     .collect::<Vec<Vec<i64>>>(),
             ),
-            Attribute::Opaque(t) => Some(mapping_groups(&t)),
+            Attribute::Opaque(t) => Some(mapping_groups(t)),
             _ => None,
         })
         .unwrap_or_default();
@@ -811,7 +809,7 @@ impl RewritePattern for GroupConvToSingleConvConverter {
                                 .ok_or("the FQ bound const's base type is unparsable")?;
                         let chain = match rw.ctx.get_attr(def, "lit_transforms") {
                             Some(Attribute::Opaque(t)) => {
-                                crate::vpux::passes::const_transforms::parse_chain(&t)
+                                crate::vpux::passes::const_transforms::parse_chain(t)
                             }
                             _ => Vec::new(),
                         };
@@ -1017,7 +1015,7 @@ fn reconstruct_group_weights(
     let base_shape = const_transforms::base_shape_of(rw.ctx, weights_cst)
         .ok_or("the weights const's base type is unparsable")?;
     let mut chain = match rw.ctx.get_attr(weights_cst, "lit_transforms") {
-        Some(Attribute::Opaque(t)) => const_transforms::parse_chain(&t),
+        Some(Attribute::Opaque(t)) => const_transforms::parse_chain(t),
         _ => Vec::new(),
     };
     if let Some(rs) = producer_reshape_shape {

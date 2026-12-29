@@ -3634,7 +3634,7 @@ fn emit_dpu_tasks(
                 // type; every other task: the weights operand's
                 let wmode_elem = match task_type {
                     2 | 3 => Some(base_elem(&in_ty)),
-                    _ => weights_v.map(|wv| base_elem(&ctx.value_type(wv))),
+                    _ => weights_v.map(|wv| base_elem(ctx.value_type(wv))),
                 };
                 if let Some(e) = wmode_elem {
                     // getTensorMode → VpuInputTensorDType

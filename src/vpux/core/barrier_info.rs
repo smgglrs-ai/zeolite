@@ -218,7 +218,7 @@ impl TaskSet {
     /// set difference (self - other), the BTreeSet::difference shape
     /// used by the diff tests.
     pub fn difference<'a>(&'a self, other: &'a TaskSet) -> impl Iterator<Item = usize> + 'a {
-        self.iter().copied().filter(move |v| !other.contains(&v))
+        self.iter().copied().filter(move |v| !other.contains(v))
     }
 }
 

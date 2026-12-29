@@ -204,7 +204,7 @@ fn serialize_elements(elements: &[(u64, u64, Vec<u8>)]) -> Vec<u8> {
     // calculateBufferSize (:117-126): alignUp(32 + size, 8) per element
     let total: usize = elements
         .iter()
-        .map(|&(_, _, ref d)| (32 + d.len() + 7) & !7)
+        .map(|(_, _, d)| (32 + d.len() + 7) & !7)
         .sum();
     let mut buf = vec![0u8; total];
     let mut off = 0usize;
