@@ -1,5 +1,57 @@
 # zeolite status
 
+## 2026-12-30 — zes-mem (zeolite #2 goals 1-2): the sysman memory tables,
+## gated by the census replay
+
+The recorded next-decision executed ([#2](https://github.com/smgglrs-ai/zeolite/issues/2)'s
+GOALS 1–2, `347bdc0`): the zes memory surface the C++ reference nulls in
+full is implemented over the counters the census proved live —
+`zesDeviceEnumMemoryModules` (one module = the UMA host pool),
+`zesMemoryGetProperties` (location **SYSTEM** — the spec's actual
+"shares pool with host" flag class; the census's `physicallyDiscrete`
+field name does not exist in any L0 header version, 1.18 or the current
+spec — delivered via location + the non-zero shared-pool totals),
+`zesMemoryGetState` (size = MemTotal, free = size − used so
+`used = size − free` is the sysfs `npu_memory_utilization`),
+`zesDeviceProcessesGetState` (per-process declared GEM size + dma-buf
+share off the DRM fdinfo, summed over the process's accel fds), and
+`zeDeviceGetMemoryProperties` now reports the host pool (totalSize =
+MemTotal, was 0) and fills the `ze_device_memory_ext_properties_t`
+pNext chain (LPDDR5X, physicalSize). `pfnGetBandwidth` stays null — no
+counter exists; `zesDeviceGetState` (slot 1) stays null by scope.
+Deliberate 1:1 divergence, marked at each entry point; reporting
+surfaces only — the compile/exec path untouched.
+
+**The census-replay gate** (the recorded numbers as oracle, never the
+driver grading itself): `scripts/mem-census/replay_zes_mem.sh` runs the
+recorded Qwen2.5-1.5B f16-ov exec-graph workload under the census
+sampler AND `zes_mem_probe.py`, which cross-checks every zes number
+against the kernel sources read independently (sysfs, fdinfo, meminfo;
+moving counters bracketed before/after each call). Records:
+`scripts/mem-census/records/replay-*`. The replay reproduced the
+recorded census **byte-identically** where the counter was stable —
+peak 3,837,796,352 B, staging 3,802,198,016 B, teardown 137,371,648 B,
+idle baseline 68,714,496 B, per-process 3,733,483,520 B (= the census's
+3,645,980 KiB) — and the staging-tick bracketed reads show the
+census's headline mechanic live at the API: per-process already at
+3.73 GB while device-wide still ~180 MB (the declared fdinfo-leads-
+sysfs ~1.5 s lifetime delta, now visible through zes). All probe ticks
+green (0 failures across 6-tick runs ×2); exec-graph PASS on hardware
+twice. One census-record correction: `zes_memory_dditable_t` is 3
+entries (GetProperties/GetState/GetBandwidth), not 32 — the census
+probe's 256-byte read covered the 24-byte table plus zeroed buffer;
+the finding (all-null) stood.
+
+Batteries: `cargo test --release` 1350 green (byte-identity gates
+included; new layout pins for the five zes structs + the DDI fill test
+extended to the zes tables + fdinfo-parser fixtures taken verbatim
+from the recorded census lines), fmt clean, pinned-toolchain clippy
+(1.100.0, the CI gate) clean. Goal 3 (upstream ivpu `PURGEABLE` /
+non-root `bo_list`) stays the upstream-kernel follow-on, recorded on
+the issue. Next-decision: consumer-side adoption — the surface exists;
+wiring a consumer (tempura's NPU reporting) through zes instead of
+raw /proc scraping is the tempura-side round.
+
 ## 2026-12-29b — zeolite #2 closed: the driver-side NPU memory-accounting
 ## investigation (census + gap analysis + design + bounded probe)
 
