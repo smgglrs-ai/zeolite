@@ -503,17 +503,22 @@ impl RewritePattern for PermuteEltwiseRewriter {
                         break;
                     }
                     if un == "QuantizeCast" {
-                        // a per-axis dst elem type blocks the move
-                        if let Some(a) = rw.ctx.get_attr(u, "dst_elem_type") {
-                            if let Attribute::Str(s) = &a {
-                                if s.contains("quant.uniform<") {
-                                    // per-axis spelling carries '<...:' arrays —
-                                    // the per-axis form has 'axis' in the spelling
-                                    if s.contains("per_axis") || s.contains("axis") {
-                                        return false;
-                                    }
-                                }
-                            }
+                        // :329 — a per-axis dst elem type blocks the
+                        // move. The TYPED check (the QC's result type
+                        // carries the parsed quant — parse_quantized_
+                        // type at creation, the same form the import
+                        // types); the old attr-string sniff
+                        // (`contains("axis")`) false-negatived the real
+                        // per-axis spelling
+                        // `!quant.uniform<u8:f16:2, {…}>` (no "axis"
+                        // literal in it).
+                        if rw
+                            .ctx
+                            .value(rw.ctx.op(u).results[0])
+                            .ty
+                            .is_per_axis_quantized()
+                        {
+                            return false;
                         }
                     }
                     userop = rw.ctx.users(rw.ctx.op(u).results[0]).first().copied();

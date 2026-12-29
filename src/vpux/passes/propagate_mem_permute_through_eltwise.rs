@@ -25,13 +25,12 @@
 //! - `OptimizeIdentityPool<AvgPool/MaxPool>` (:979-1077): the identity
 //!   pool between two MemPermutes is bypassed.
 //!
-//! DSIE WALK STATE (mile-11): the reference fires here (:322, −28 PC,
-//! −26 SC after its own :315 chain — probe-mp11 section 3); OUR walk
-//! carries no MP-over-eltwise chains at member 196 (the MP audit: all
-//! 112 MPs feed AffineReshape/Reshape) — a population-gated NO-FIRE,
-//! recorded. The unit tests pin the semantics from the reference's own
-//! lit table (tests/lit/NPU/dialect/IE/passes/
-//! propagate_mem_permute_through_eltwise.mlir).
+//! DSIE WALK STATE: the reference fires here (:322, −28 PC,
+//! −26 SC after its own :315 chain); our translation fires the
+//! same members (the MPE band's +84 LayoutCast / +56 PC / −56 MP
+//! class, pinned on the DS walk). The unit tests pin the semantics
+//! from the reference's own lit table (tests/lit/NPU/dialect/IE/
+//! passes/propagate_mem_permute_through_eltwise.mlir).
 
 use crate::vpux::dialect::ie;
 use crate::vpux::ir::rewriter::{PatternRewriter, PatternSet, RewritePattern};
@@ -49,10 +48,17 @@ use crate::vpux::passes::propagate_mem_permute_through_softmax::{
 };
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
-/// The recorded scoped gaps (the corpus forms absent at :322).
+/// The per-axis quant-gate fidelity note (the compiler-followups
+/// round): the pass's five quant declines (:402/:550/:812/:1021/:1186)
+/// are PER-AXIS only in the reference (`dyn_cast<
+/// UniformQuantizedPerAxisType>`) — the per-tensor `Uniform` form
+/// passes (the lit table's @ConvertPermuteAddWithQuantizeCast fires on
+/// a per-tensor !qElemType output). The gates here match that
+/// (`NdType::is_per_axis_quantized`); every gated graph carries only
+/// per-axis-quantized or unquantized eltwise outputs at this member,
+/// so the narrowing is blob-neutral on all of them.
 pub const PROPAGATE_MEM_PERMUTE_THROUGH_ELTWISE_GAPS: &[&str] = &[
-    "OptimizeEltwiseSequence's multi-level eltwise chains (no 2+-deep Add/Multiply/Subtract sequences under an MP on this corpus at :322)",
-    "ExtractODUPermuteFromEltwiseViewOps (no NHWC-eltwise-through-pure-views-into-MP chains)",
+    "OptimizeEltwiseSequence's createOrFold identity PermuteCasts fold AT CREATION in the reference (:1191-1197); this substrate creates them and the driver's fold sweep removes them — the end states converge, the mid-round intermediate differs (recorded)",
 ];
 
 // ---------------------------------------------------------------------------
@@ -630,9 +636,12 @@ impl RewritePattern for OptimizeEltwise {
         let Some(eltwise_op) = get_eltwise_op(rw.ctx, mp_input) else {
             return Ok(false);
         };
-        // :397-403 — the per-axis quant decline
+        // :397-403 — the PER-AXIS quant decline only (dyn_cast<
+        // UniformQuantizedPerAxisType>; the per-tensor Uniform form
+        // passes — the lit table's @ConvertPermuteAddWithQuantizeCast
+        // class fires on a per-tensor !qElemType output)
         let out_ty = rw.ctx.value(rw.ctx.op(eltwise_op).results[0]).ty.clone();
-        if out_ty.is_quantized() {
+        if out_ty.is_per_axis_quantized() {
             return Ok(false);
         }
         if !is_eltwise_op_with_legal_shape_cast_number(rw.ctx, eltwise_op) {
@@ -791,7 +800,9 @@ impl RewritePattern for OptimizeShapeCastedEltwise {
             return Ok(false);
         };
         let out_ty = rw.ctx.value(rw.ctx.op(eltwise_op).results[0]).ty.clone();
-        if out_ty.is_quantized() {
+        // :548-553 — the per-axis quant decline only (the per-tensor
+        // Uniform form passes)
+        if out_ty.is_per_axis_quantized() {
             return Ok(false);
         }
         if !is_eltwise_op_with_legal_shape_cast_number(rw.ctx, eltwise_op) {
@@ -1094,7 +1105,9 @@ impl RewritePattern for ExtractODUPermuteFromAdd {
         }
         let result = rw.ctx.op(op).results[0];
         let out_ty = rw.ctx.value(result).ty.clone();
-        if out_ty.is_quantized() {
+        // :810-815 — the per-axis quant decline only (the per-tensor
+        // Uniform form passes)
+        if out_ty.is_per_axis_quantized() {
             return Ok(false);
         }
         let out_dim_order = out_ty.order;
@@ -1389,7 +1402,9 @@ impl RewritePattern for OptimizeIdentityPool {
         if rw.ctx.op(mem_permute_op).name.op != "MemPermute" {
             return Ok(false);
         }
-        if out_ty.is_quantized() {
+        // :1019-1023 — the per-axis quant decline only (the per-tensor
+        // Uniform form passes)
+        if out_ty.is_per_axis_quantized() {
             return Ok(false);
         }
         if !is_supported_mem_permute_op(rw.ctx, mem_permute_op, op) {
@@ -1553,7 +1568,9 @@ impl RewritePattern for OptimizeEltwiseSequence {
         if rw.ctx.op(out_mp).name.op != "MemPermute" {
             return Ok(false);
         }
-        if rw.ctx.value(tail_out).ty.is_quantized() {
+        // :1183-1187 — the per-axis quant decline only (the per-tensor
+        // Uniform form passes)
+        if rw.ctx.value(tail_out).ty.is_per_axis_quantized() {
             return Ok(false);
         }
         let output_order = mem_permute_dst_order(rw.ctx, out_mp).expect("dst_order");
@@ -1679,7 +1696,7 @@ impl Pass for PropagateMemPermuteThroughEltwisePass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vpux::ir::types::{ElemType, MemoryKind, Shape};
+    use crate::vpux::ir::types::{ElemType, MemoryKind, QuantStorage, QuantizedType, Shape};
     use crate::vpux::ir::OpBuilder;
 
     fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
@@ -1869,5 +1886,185 @@ mod tests {
         let in0 = ctx.op(mp2).operands[0];
         let def = ctx.defining_op(in0).unwrap();
         assert_eq!(ctx.op(def).name.op, "Add");
+    }
+
+    /// The lit table's @ConvertPermuteAddWithQuantizeCast class: a
+    /// PER-TENSOR quantized eltwise output (the u8:f16 0.0814:128 form)
+    /// under a tail MemPermute PASSES the :402 gate (the C++ declines
+    /// only UniformQuantizedPerAxisType) — the propagation FIRES.
+    #[test]
+    fn per_tensor_quantized_eltwise_output_fires() {
+        let quant = QuantizedType::Uniform {
+            flags: 0,
+            storage: QuantStorage::Elem(ElemType::U8),
+            expressed: ElemType::F16,
+            scale: 0.081444568260043274,
+            zero_point: 128,
+            storage_min: 0,
+            storage_max: 255,
+        };
+        quant.verify().expect("the lit table's !qElemType");
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 16, 8, 8], DimsOrder::NCHW));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let mp1 = {
+                let out_ty = f16(vec![1, 8, 8, 16], DimsOrder::NHWC);
+                let mp = b.create(
+                    OpName::new("IE", "MemPermute"),
+                    vec![arg],
+                    vec![out_ty],
+                    body,
+                );
+                b.ctx()
+                    .set_attr(mp, "dst_order", Attribute::Opaque("NHWC".into()));
+                b.ctx()
+                    .set_attr(mp, "mem_perm", Attribute::Opaque("[0, 2, 3, 1]".into()));
+                mp
+            };
+            let cst = {
+                let c = b.create(
+                    OpName::new("const", "Declare"),
+                    vec![],
+                    vec![f16(vec![1, 8, 8, 16], DimsOrder::NHWC)],
+                    body,
+                );
+                b.ctx()
+                    .set_attr(c, "content_bytes", Attribute::Bytes(vec![0u8; 2].into()));
+                c
+            };
+            let mp1_out = b.ctx().op(mp1).results[0];
+            let cst_out = b.ctx().op(cst).results[0];
+            let add_ty =
+                f16(vec![1, 8, 8, 16], DimsOrder::NHWC).with_quant(std::rc::Rc::new(quant));
+            let add = b.create(
+                OpName::new("IE", "Add"),
+                vec![mp1_out, cst_out],
+                vec![add_ty],
+                body,
+            );
+            b.ctx()
+                .set_attr(add, "auto_broadcast", Attribute::Opaque("numpy".into()));
+            let add_out = b.ctx().op(add).results[0];
+            let mp2 = b.create(
+                OpName::new("IE", "MemPermute"),
+                vec![add_out],
+                vec![f16(vec![1, 16, 8, 8], DimsOrder::NCHW)],
+                body,
+            );
+            b.ctx()
+                .set_attr(mp2, "dst_order", Attribute::Opaque("NCHW".into()));
+            b.ctx()
+                .set_attr(mp2, "mem_perm", Attribute::Opaque("[0, 3, 1, 2]".into()));
+            let mp2_out = b.ctx().op(mp2).results[0];
+            let _ret = b.create(OpName::new("func", "return"), vec![mp2_out], vec![], body);
+        }
+        let mut pass = PropagateMemPermuteThroughEltwisePass;
+        pass.run(&mut ctx, &PassContext::default()).expect("pass");
+        // the OptimizeEltwise signature: the branch LayoutCasts exist
+        // and no MemPermute reads the Add directly any more (the tail
+        // MP was replaced by the out ShapeCast chain)
+        let layout_casts = ctx
+            .walk_block(body)
+            .iter()
+            .filter(|&&o| ctx.op(o).name.op == "LayoutCast")
+            .count();
+        assert!(layout_casts >= 1, "the propagation fired: no LayoutCast");
+        let direct = ctx.walk_block(body).iter().any(|&o| {
+            ctx.op(o).name.op == "MemPermute"
+                && ctx
+                    .defining_op(ctx.op(o).operands[0])
+                    .map(|d| ctx.op(d).name.op == "Add")
+                    .unwrap_or(false)
+        });
+        assert!(!direct, "the tail MP must be replaced");
+    }
+
+    /// The PER-AXIS form of the same chain declines at the :402 gate
+    /// (dyn_cast<UniformQuantizedPerAxisType> matches): the tail MP
+    /// keeps reading the Add directly.
+    #[test]
+    fn per_axis_quantized_eltwise_output_declines() {
+        let quant = QuantizedType::UniformPerAxis {
+            flags: 0,
+            storage: QuantStorage::Elem(ElemType::U8),
+            expressed: ElemType::F16,
+            scales: vec![0.08; 8],
+            zero_points: vec![128; 8],
+            quantized_dim: 1,
+            storage_min: 0,
+            storage_max: 255,
+        };
+        quant.verify().expect("the per-axis form");
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 16, 8, 8], DimsOrder::NCHW));
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let mp1 = {
+                let out_ty = f16(vec![1, 8, 8, 16], DimsOrder::NHWC);
+                let mp = b.create(
+                    OpName::new("IE", "MemPermute"),
+                    vec![arg],
+                    vec![out_ty],
+                    body,
+                );
+                b.ctx()
+                    .set_attr(mp, "dst_order", Attribute::Opaque("NHWC".into()));
+                b.ctx()
+                    .set_attr(mp, "mem_perm", Attribute::Opaque("[0, 2, 3, 1]".into()));
+                mp
+            };
+            let cst = {
+                let c = b.create(
+                    OpName::new("const", "Declare"),
+                    vec![],
+                    vec![f16(vec![1, 8, 8, 16], DimsOrder::NHWC)],
+                    body,
+                );
+                b.ctx()
+                    .set_attr(c, "content_bytes", Attribute::Bytes(vec![0u8; 2].into()));
+                c
+            };
+            let mp1_out = b.ctx().op(mp1).results[0];
+            let cst_out = b.ctx().op(cst).results[0];
+            let add_ty =
+                f16(vec![1, 8, 8, 16], DimsOrder::NHWC).with_quant(std::rc::Rc::new(quant));
+            let add = b.create(
+                OpName::new("IE", "Add"),
+                vec![mp1_out, cst_out],
+                vec![add_ty],
+                body,
+            );
+            b.ctx()
+                .set_attr(add, "auto_broadcast", Attribute::Opaque("numpy".into()));
+            let add_out = b.ctx().op(add).results[0];
+            let mp2 = b.create(
+                OpName::new("IE", "MemPermute"),
+                vec![add_out],
+                vec![f16(vec![1, 16, 8, 8], DimsOrder::NCHW)],
+                body,
+            );
+            b.ctx()
+                .set_attr(mp2, "dst_order", Attribute::Opaque("NCHW".into()));
+            b.ctx()
+                .set_attr(mp2, "mem_perm", Attribute::Opaque("[0, 3, 1, 2]".into()));
+            let mp2_out = b.ctx().op(mp2).results[0];
+            let _ret = b.create(OpName::new("func", "return"), vec![mp2_out], vec![], body);
+        }
+        let mut pass = PropagateMemPermuteThroughEltwisePass;
+        pass.run(&mut ctx, &PassContext::default()).expect("pass");
+        let mp2 = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| {
+                ctx.op(o).name.op == "MemPermute"
+                    && ctx
+                        .defining_op(ctx.op(o).operands[0])
+                        .map(|d| ctx.op(d).name.op == "Add")
+                        .unwrap_or(false)
+            })
+            .expect("the tail MP reading the Add (the per-axis decline)");
     }
 }
