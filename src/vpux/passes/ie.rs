@@ -2530,7 +2530,6 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};

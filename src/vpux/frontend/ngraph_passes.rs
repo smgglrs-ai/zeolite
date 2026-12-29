@@ -3496,7 +3496,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn nop_broadcast_transfers_result_name() {
         // The LFM conv-state write-back shape: a shape-equal numpy
         // Broadcast over a Result-feeding Slice — eliminate_nop's

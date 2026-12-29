@@ -1999,7 +1999,7 @@ mod tests {
     /// first input becomes the parent concat's result — blocking
     /// ConcatViewWithCopy on it), and the outer DDR→CMX Copy survives
     /// (optimize_copies.cpp:1704-1753).
-    #[test]
+    ///
     /// THE LFM CONV-GATING SCALESHIFT CLASS (:2121-2276, the
     /// PermuteCast arm): ConcatView -> PermuteCast -> Copy(DDR->CMX).
     /// The staging buffer is retyped to the PermuteCast INPUT's form,

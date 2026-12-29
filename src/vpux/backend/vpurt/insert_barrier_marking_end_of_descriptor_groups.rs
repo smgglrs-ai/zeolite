@@ -342,7 +342,6 @@ impl Pass for InsertBarrierToMarkTheEndOfDescriptorGroupPass {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
