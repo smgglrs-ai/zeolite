@@ -583,12 +583,12 @@ fn write_elems(t: &EvalTensor, et: ElemType) -> Result<Vec<u8>, String> {
     // bytes per element: OV serializes every type ≥ 8 bits byte-aligned
     // (boolean is 1 byte per element); sub-byte i4/u4 pack two per byte.
     let per_elem = if et.bit_width() >= 8 {
-        (et.bit_width() as usize + 7) / 8
+        (et.bit_width() as usize).div_ceil(8)
     } else {
         1
     };
     let expect = if et == ElemType::I4 || et == ElemType::U4 {
-        (n + 1) / 2
+        n.div_ceil(2)
     } else {
         n * per_elem
     };

@@ -294,7 +294,7 @@ fn zdec10_constant_slots() {
                         root = ctx.op(op).loc.clone().unwrap_or_default();
                         if !slots.contains_key(&op) {
                             let bytes = crate_vpux_const_bytes(&ctx, op);
-                            let slot = (data + 63) / 64 * 64;
+                            let slot = data.div_ceil(64) * 64;
                             out.push_str(&format!("SLOT {root} slot={slot} len={}\n", bytes.len()));
                             data = slot + bytes.len();
                             slots.insert(op, slot as u64);

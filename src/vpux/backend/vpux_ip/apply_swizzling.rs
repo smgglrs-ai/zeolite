@@ -76,7 +76,7 @@ impl Pass for ApplySwizzlingPass {
             // splat flag, and the padded tail fills 0 either way for a
             // splat of 0 (the placeholder tables)
             let old_ty = ctx.value(ctx.op(c).results[0]).ty.clone();
-            let aligned = (bytes.len() + SIZE_ALIGNMENT - 1) / SIZE_ALIGNMENT * SIZE_ALIGNMENT;
+            let aligned = bytes.len().div_ceil(SIZE_ALIGNMENT) * SIZE_ALIGNMENT;
             bytes.resize(aligned, 0);
             let swizzled = swizzle_bytes(&bytes);
             // inferOutputType (:127-152): F16 keeps its element at

@@ -858,7 +858,7 @@ pub fn align_depth_wise_weights_tensor(
             );
         }
         let pad_shape = vec![oc, padding, 1, 1];
-        let per_byte = ((filter_ty.elem_type.bit_width() + 7) / 8).max(1) as usize;
+        let per_byte = filter_ty.elem_type.bit_width().div_ceil(8).max(1) as usize;
         let pad_bytes = vec![0u8; (oc * padding) as usize * per_byte];
         let pad_ty = crate::vpux::ir::types::NdType::new(
             crate::vpux::ir::types::Shape(pad_shape.clone()),
@@ -966,7 +966,7 @@ pub fn align_depth_wise_weights_tensor(
                 .into(),
         );
     }
-    let elem_bytes = ((filter_ty.elem_type.bit_width() + 7) / 8) as usize;
+    let elem_bytes = filter_ty.elem_type.bit_width().div_ceil(8) as usize;
     let total = (oc * filters_per_in_chan * ky * kx) as usize;
     if content.len() != total * elem_bytes {
         return Err(format!(

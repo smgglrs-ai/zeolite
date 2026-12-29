@@ -120,7 +120,7 @@ pub fn check_elf_magic_hdr(header: &Ehdr64) -> bool {
 /// utils.cpp:30-35.
 pub fn align_up(size: usize, alignment: usize) -> usize {
     if size != 0 && alignment != 0 {
-        ((size + alignment - 1) / alignment) * alignment
+        size.div_ceil(alignment) * alignment
     } else {
         size
     }

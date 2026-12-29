@@ -136,8 +136,7 @@ fn alloc_scan_size(ctx: &IrContext, op: OpId) -> u64 {
         .map(|k| k != 0)
         .unwrap_or(false);
     if swizzled {
-        size = (size + SWIZZLING_SIZE_ALIGNMENT as u64 - 1) / SWIZZLING_SIZE_ALIGNMENT as u64
-            * SWIZZLING_SIZE_ALIGNMENT as u64;
+        size = size.div_ceil(SWIZZLING_SIZE_ALIGNMENT as u64) * SWIZZLING_SIZE_ALIGNMENT as u64;
     }
     size
 }
@@ -546,7 +545,7 @@ impl<'a> SchedulerOpModel for IrSchedulerModel<'a> {
             return 1;
         };
         let ty = self.ctx.value_type(buffer);
-        let per = ((ty.elem_type.bit_width() as u64) + 7) / 8;
+        let per = (ty.elem_type.bit_width() as u64).div_ceil(8);
         let bytes = ty.shape.total_size().unwrap_or(0) as u64 * per;
         match table.iter().find(|(b, _)| *b == bytes) {
             Some((_, cost)) => *cost,

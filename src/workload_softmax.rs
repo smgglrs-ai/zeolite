@@ -857,7 +857,7 @@ pub fn build_softmax_blob(spec: &SoftmaxSpec) -> Vec<u8> {
 
 #[allow(dead_code)]
 fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 #[cfg(test)]

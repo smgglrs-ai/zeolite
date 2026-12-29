@@ -240,7 +240,7 @@ fn barrier_masks(ctx: &IrContext, bars: &[ValueId]) -> (u64, u64) {
 
 /// The byte size of an element type (getElemTypeSize).
 fn elem_bytes(e: ElemType) -> u64 {
-    (e.bit_width() as u64 + 7) / 8
+    (e.bit_width() as u64).div_ceil(8)
 }
 
 /// The operand's byte width — the contiguous-transfer total alloc size
@@ -1316,7 +1316,7 @@ fn collect_constant_slots(
         let Some(bytes) = crate::vpux::dialect::ie::const_bytes_at_type(ctx, o) else {
             continue;
         };
-        let slot = (data.len() + 63) / 64 * 64;
+        let slot = data.len().div_ceil(64) * 64;
         data.resize(slot, 0);
         data.extend_from_slice(&bytes);
         slots.insert(o, slot as u64);
@@ -3255,7 +3255,7 @@ fn emit_dpu_tasks(
             // nce_cluster_task.rs :810), operand B = the input slot, the
             // spatial words from the memrefs.
             let (mut inv, mut var) = if task_type == 4 {
-                let c = ((is_[1] as usize + 15) / 16 * 16).max(16);
+                let c = ((is_[1] as usize).div_ceil(16) * 16).max(16);
                 let (h, w) = (is_[2] as usize, is_[3] as usize);
                 let (oh, ow) = (os[2] as usize, os[3] as usize);
                 let a_elems: usize = weights_v

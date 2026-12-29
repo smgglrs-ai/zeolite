@@ -2036,8 +2036,8 @@ mod tests {
         // the section and keep the occupied ones (the layer count no
         // longer equals the variant count).
         let mut v = 0usize;
-        while (224 * v + 63) / 64 * 64 + 224 <= var.data.len() {
-            let off = (224 * v + 63) / 64 * 64;
+        while (224 * v).div_ceil(64) * 64 + 224 <= var.data.len() {
+            let off = (224 * v).div_ceil(64) * 64;
             let b = &var.data[off..off + 224];
             if b.iter().any(|x| *x != 0) {
                 tasks.push((

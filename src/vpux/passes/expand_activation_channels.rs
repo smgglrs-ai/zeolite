@@ -618,7 +618,7 @@ fn generate_zero_const(
         filter_ty.mem_kind,
     );
     let byte_len = ((ty.num_elements().max(0) as u64)
-        * ((filter_ty.elem_type.bit_width() as u64 + 7) / 8)) as usize;
+        * (filter_ty.elem_type.bit_width() as u64).div_ceil(8)) as usize;
     let zero_bytes = vec![0u8; byte_len];
     let new = rw.create_before(anchor, OpName::new("const", "Declare"), vec![], vec![ty]);
     rw.ctx.op_mut(new).loc = Some(loc.to_string());

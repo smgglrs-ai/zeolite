@@ -130,8 +130,8 @@ impl DpuMatMulSpec {
         if self.k <= cap {
             return vec![self.k];
         }
-        let n_splits = (self.k + cap - 1) / cap;
-        let chunk = align_up((self.k + n_splits - 1) / n_splits, 16);
+        let n_splits = self.k.div_ceil(cap);
+        let chunk = align_up(self.k.div_ceil(n_splits), 16);
         let mut chunks = Vec::new();
         let mut left = self.k;
         while left > 0 {

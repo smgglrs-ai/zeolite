@@ -1489,7 +1489,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                     "layer {j}: streamed layers are the M=1 GEMV form (the oracle's \
                      streaming schedule has no M>1 example)"
                 );
-                let n_panes = (mm.n + 8191) / 8192;
+                let n_panes = mm.n.div_ceil(8192);
                 let pane_w = mm.n / n_panes.max(1);
                 assert!(
                     mm.n % n_panes == 0 && pane_w % mm.stream.unwrap() == 0 && pane_w <= 8192,
@@ -1571,7 +1571,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                 // chunk-buffer width).
                 let s = chunks[j].len();
                 let nc = n_chunks[j].len();
-                let n_panes = (mm.n + 8191) / 8192;
+                let n_panes = mm.n.div_ceil(8192);
                 let pane_w = mm.n / n_panes;
                 let out_p: Vec<u64> = (0..s).map(|_| next(align_up(mm.n, 16) * 2)).collect();
                 let out_addr = if s > 1 {
@@ -4360,7 +4360,7 @@ mod tests {
                 add_post(p, &mut producers);
             }
             v_i += 1;
-            off = ((224 * v_i) + 63) / 64 * 64;
+            off = (224 * v_i).div_ceil(64) * 64;
         }
         let mut dmas: Vec<(u128, u128)> = Vec::new();
         for d in [dma00, dma01] {
@@ -4471,7 +4471,7 @@ mod tests {
         // the variants: te slices + weight_start alternation.
         let vars = &elf.find("task.dpu.variant.0.0").unwrap().data;
         let invs = &elf.find("task.dpu.invariant.0.0").unwrap().data;
-        let vslot = |f: usize| (224 * f + 63) / 64 * 64;
+        let vslot = |f: usize| (224 * f).div_ceil(64) * 64;
         let mut starts = std::collections::BTreeSet::new();
         for f in 0..4 {
             let v = &vars[vslot(f)..];
@@ -4543,15 +4543,15 @@ mod tests {
         // weight_start (operand A) and tensor_start-encoded operand B
         // differ.
         let vars = &elf.find("task.dpu.variant.0.0").unwrap().data;
-        let elt = &vars[(224 * 4 + 63) / 64 * 64..];
+        let elt = &vars[(224usize * 4).div_ceil(64) * 64..];
         let invs = &elf.find("task.dpu.invariant.0.0").unwrap().data;
         let elt_inv = &invs[4 * 352..];
         let a = u32_at_t(elt, 188); // weight_start = operand A >> 4
         let b_op = u32_at_t(elt_inv, 48); // tensor_start = operand B >> 4
         assert_ne!(a, b_op, "the eltwise's two partial-sum regions");
         // every chunk variant's te slice is within pane 64 (one pane).
-        for f in 0..4 {
-            let v = &vars[(224 * f + 63) / 64 * 64..];
+        for f in 0usize..4 {
+            let v = &vars[(224 * f).div_ceil(64) * 64..];
             let z0 = u32_at_t(v, 164) >> 13;
             assert!(z0 == 0 || z0 == 32, "chunk {f} in-pane z0");
         }
@@ -4579,7 +4579,7 @@ mod tests {
             let mut n = 0;
             let mut slot = 0usize;
             loop {
-                let off = (224 * slot + 63) / 64 * 64;
+                let off = (224 * slot).div_ceil(64) * 64;
                 if off + 224 > v.len() {
                     break;
                 }
@@ -4591,7 +4591,7 @@ mod tests {
             n
         };
         assert_eq!(count_slots(vars), 16); // 8448/528 chunks
-        let z0 = |f: usize| u32_at_t(&vars[(224 * f + 63) / 64 * 64..], 164) >> 13;
+        let z0 = |f: usize| u32_at_t(&vars[(224 * f).div_ceil(64) * 64..], 164) >> 13;
         assert_eq!(z0(0), 0);
         assert_eq!(z0(7), 7 * 528);
         assert_eq!(z0(8), 0, "pane 1 restarts te_beg z at 0");

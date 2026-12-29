@@ -92,7 +92,7 @@ fn io_byte_size(info: &crate::vpux::frontend::ir_ext::DataInfo) -> u64 {
         .iter()
         .map(|&d| d.max(0) as u64)
         .product();
-    elems * ((info.user_type.elem.bit_width() as u64 + 7) / 8)
+    elems * (info.user_type.elem.bit_width() as u64).div_ceil(8)
 }
 
 /// Assemble the full NPU blob ELF for a chain + its imported module.

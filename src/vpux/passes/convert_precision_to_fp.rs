@@ -309,7 +309,7 @@ fn is_splat(ctx: &IrContext, op: OpId) -> Option<bool> {
         return None;
     };
     let ty = &ctx.value(ctx.op(op).results[0]).ty;
-    let elem_size = (ty.elem_type.bit_width() as usize + 7) / 8;
+    let elem_size = (ty.elem_type.bit_width() as usize).div_ceil(8);
     if bytes.is_empty() || bytes.len() % elem_size != 0 {
         return Some(bytes.is_empty());
     }

@@ -367,7 +367,7 @@ impl DpuConvSpec {
 }
 
 pub fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 /// One output slab of a layered NCE task — the workload-split unit the
@@ -584,9 +584,9 @@ impl DpuConvSpec {
 /// tile except the last spans max_tile, the last the remainder.
 fn split_dim(size: usize, cap: usize) -> (usize, usize) {
     assert!(size >= 1, "empty output dim");
-    let n = (size + cap - 1) / cap;
-    let max_tile = align_up((size + n - 1) / n, 16).max(1);
-    let n_actual = (size + max_tile - 1) / max_tile;
+    let n = size.div_ceil(cap);
+    let max_tile = align_up(size.div_ceil(n), 16).max(1);
+    let n_actual = size.div_ceil(max_tile);
     (n_actual, max_tile)
 }
 

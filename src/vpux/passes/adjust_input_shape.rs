@@ -290,7 +290,7 @@ fn expand_eltwise_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch> 
                 Some(b) => {
                     let storage = crate::vpux::dialect::ie::storage_elem_of(ctx, c)
                         .unwrap_or(ctx.value(ctx.op(c).results[0]).ty.elem_type);
-                    let w = ((storage.bit_width() as usize) + 7) / 8;
+                    let w = (storage.bit_width() as usize).div_ceil(8);
                     b.len() >= w && b.chunks(w).all(|g| g == &b[..w])
                 }
                 None => false,

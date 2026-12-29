@@ -2345,7 +2345,7 @@ fn apfloat_default_form(v: f64, sem_bits: u32) -> String {
     // the FIRST AdjustToPrecision (the APInt form): integer-division
     // truncation toward the precision's bit requirement
     let bl = n.bit_len();
-    let bits_required = (format_precision * 196 + 58) / 59;
+    let bits_required = (format_precision * 196).div_ceil(59);
     if bl > bits_required {
         let tens = (bl - bits_required) * 59 / 196;
         if tens > 0 {

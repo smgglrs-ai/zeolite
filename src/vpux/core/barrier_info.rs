@@ -247,7 +247,7 @@ impl BitVector {
     /// BitVector(n, false).
     pub fn new(len: usize) -> BitVector {
         BitVector {
-            bits: vec![0; (len + 63) / 64],
+            bits: vec![0; len.div_ceil(64)],
             len,
         }
     }
@@ -255,7 +255,7 @@ impl BitVector {
     pub fn resize(&mut self, len: usize, value: bool) {
         if len > self.len {
             let old = self.len;
-            self.bits.resize((len + 63) / 64, 0);
+            self.bits.resize(len.div_ceil(64), 0);
             self.len = len;
             if value {
                 for i in old..len {
@@ -264,7 +264,7 @@ impl BitVector {
             }
         } else {
             self.len = len;
-            self.bits.truncate((len + 63) / 64);
+            self.bits.truncate(len.div_ceil(64));
             let rem = self.len % 64;
             if rem != 0 {
                 let last = self.bits.len() - 1;

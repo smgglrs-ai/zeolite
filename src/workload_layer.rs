@@ -368,7 +368,7 @@ impl QwenLayerSpec {
         let max_k = k_split_of(cols).iter().copied().max().unwrap();
         // the te-pane rule: N > 8192 splits into <=8192-wide panes and
         // the chunk must tile the pane exactly (N=8960 -> 2 x 4480)
-        let n_panes = (rows + 8191) / 8192;
+        let n_panes = rows.div_ceil(8192);
         let pane_w = rows / n_panes;
         let mut chunk = 16;
         let mut d = 16;
@@ -417,8 +417,8 @@ pub fn k_split_of(k: usize) -> Vec<usize> {
     if k <= 8192 {
         return vec![k];
     }
-    let n = (k + 8191) / 8192;
-    let chunk = align_up((k + n - 1) / n, 16);
+    let n = k.div_ceil(8192);
+    let chunk = align_up(k.div_ceil(n), 16);
     let mut chunks = Vec::new();
     let mut left = k;
     while left > 0 {
@@ -1210,7 +1210,7 @@ pub fn build_layer_blob_w(
                 proj_kc[g].len() <= 2,
                 "projection {g}: >2 K-chunks (the 8192 cap never produces this)"
             );
-            let n_panes = (rows + 8191) / 8192;
+            let n_panes = rows.div_ceil(8192);
             let pane_w = rows / n_panes;
             assert!(
                 rows % n_panes == 0 && pane_w % ch == 0 && pane_w <= 8192,
@@ -1354,7 +1354,7 @@ pub fn build_layer_blob_w(
             }
             Some(chunk_n) => {
                 let kcs = &proj_kc[g];
-                let n_panes = (rows + 8191) / 8192;
+                let n_panes = rows.div_ceil(8192);
                 let pane_w = rows / n_panes;
                 let out_p: Vec<u64> = if kcs.len() > 1 {
                     (0..kcs.len())
@@ -4240,7 +4240,7 @@ pub fn build_layer_blob_w(
 }
 
 fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) / a * a
+    v.div_ceil(a) * a
 }
 
 #[cfg(test)]

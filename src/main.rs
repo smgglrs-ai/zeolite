@@ -436,7 +436,7 @@ fn run_token_gate(
             let xf: Vec<f32> = x.iter().map(|&b| lut[b as usize]).collect();
             let t_st = std::time::Instant::now();
             let n_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let chunk = (151_936 + n_threads - 1) / n_threads;
+            let chunk = 151_936_usize.div_ceil(n_threads);
             let results: Vec<(usize, f32)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..n_threads)
                     .map(|ti| {

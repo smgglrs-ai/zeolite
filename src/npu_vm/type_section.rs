@@ -467,7 +467,7 @@ fn extract_primitive_type_byte_size(
                 npu_vm_log!(error, "Failed to parse integer type entry {}", type_index);
                 return None;
             }
-            Some(((t.bit_width as u16) + 7) / 8)
+            Some((t.bit_width as u16).div_ceil(8))
         }
         TypeCode::Float => {
             let mut t = FloatType {
@@ -478,7 +478,7 @@ fn extract_primitive_type_byte_size(
                 npu_vm_log!(error, "Failed to parse float type entry {}", type_index);
                 return None;
             }
-            Some(((t.bit_width as u16) + 7) / 8)
+            Some((t.bit_width as u16).div_ceil(8))
         }
         TypeCode::Opaque => {
             let mut t = OpaqueType::default();
@@ -486,7 +486,7 @@ fn extract_primitive_type_byte_size(
                 npu_vm_log!(error, "Failed to parse opaque type entry {}", type_index);
                 return None;
             }
-            Some(((t.bit_width as u16) + 7) / 8)
+            Some((t.bit_width as u16).div_ceil(8))
         }
         _ => Some(0), // BUFFER / FUNCTION -> 0 (type_section.cpp:52-53)
     }

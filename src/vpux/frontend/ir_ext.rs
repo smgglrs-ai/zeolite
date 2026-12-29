@@ -74,8 +74,8 @@ impl TensorType {
         // per byte; everything ≥ 8 bits is byte-aligned.
         match self.elem {
             ElemType::Boolean => n as u64,
-            ElemType::I4 | ElemType::U4 => ((n + 1) / 2) as u64,
-            _ => (n * ((self.elem.bit_width() as u128 + 7) / 8)) as u64,
+            ElemType::I4 | ElemType::U4 => n.div_ceil(2) as u64,
+            _ => (n * (self.elem.bit_width() as u128).div_ceil(8)) as u64,
         }
     }
 }

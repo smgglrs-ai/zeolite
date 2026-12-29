@@ -274,7 +274,7 @@ impl ManagedBuffer {
         // alignUp (utils.cpp:30-35).
         let align_up = |size: usize, alignment: usize| -> usize {
             if size != 0 && alignment != 0 {
-                ((size + alignment - 1) / alignment) * alignment
+                size.div_ceil(alignment) * alignment
             } else {
                 size
             }

@@ -75,8 +75,7 @@ impl VpuCopyCommand {
             return false;
         }
 
-        descriptor.num_descriptors =
-            ((size + COPY_SIZE_LIMIT as usize - 1) / COPY_SIZE_LIMIT as usize) as u32;
+        descriptor.num_descriptors = size.div_ceil(COPY_SIZE_LIMIT as usize) as u32;
         descriptor.data.resize(
             std::mem::size_of::<T>() * descriptor.num_descriptors as usize,
             0,

@@ -68,7 +68,7 @@ impl DepsMapClosure {
     /// async_deps_info.cpp:80-99 — full transitive closure via BitVectors.
     fn compute_full_closure_with_bit_vector(deps_map: &[BTreeSet<usize>]) -> Vec<Vec<u64>> {
         let n = deps_map.len();
-        let words = (n + 63) / 64;
+        let words = n.div_ceil(64);
         let mut closure = vec![vec![0u64; words]; n];
 
         let set_bit = |row: &mut Vec<u64>, i: usize| row[i / 64] |= 1u64 << (i % 64);

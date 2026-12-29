@@ -102,7 +102,7 @@ pub fn lm_head_gemv_pairwise(hidden: usize, vocab: usize, x_f16: &[u16]) -> Vec<
         // bottom-up pairing; the odd tail folds in at the end.
         let mut level: Vec<f32> = terms.to_vec();
         while level.len() > 1 {
-            let mut next = Vec::with_capacity((level.len() + 1) / 2);
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
             let mut i = 0;
             while i + 1 < level.len() {
                 next.push(level[i] + level[i + 1]);

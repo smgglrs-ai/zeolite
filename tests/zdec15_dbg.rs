@@ -276,7 +276,7 @@ fn zdec15_band_order_probe() {
             Some(b) => b.len(),
             None => 0,
         };
-        let aligned = (slot + 63) / 64 * 64;
+        let aligned = slot.div_ceil(64) * 64;
         out.push_str(&format!(
             "band[{idx:3}] slot={aligned:6} bytes={bytes:6} loc={loc} readers={:?}\n",
             readers

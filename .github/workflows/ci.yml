@@ -164,7 +164,6 @@ jobs:
           -A clippy::inherent_to_string
           -A clippy::items_after_test_module
           -A clippy::manual_c_str_literals
-          -A clippy::manual_div_ceil
           -A clippy::manual_is_multiple_of
           -A clippy::manual_memcpy
           -A clippy::manual_range_contains
