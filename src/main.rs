@@ -6604,7 +6604,9 @@ fn run_rope_blob(
             let read_f16 = |p: String| -> Vec<u16> {
                 std::fs::read(p)
                     .expect("probe input file")
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect()
             };
