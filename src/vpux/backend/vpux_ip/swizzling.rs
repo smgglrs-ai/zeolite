@@ -831,11 +831,20 @@ mod tests {
     /// The probe plumbing smoke test — the LFM r34 debugging aid.
     #[test]
     fn swz_probe_writes_the_file() {
-        std::env::set_var("ZEOLITE_SWZ_PROBE", "/tmp/opencode/probe-smoke.txt");
-        let _ = std::fs::remove_file("/tmp/opencode/probe-smoke.txt");
+        // std::env::temp_dir(): the FIRST CI run (52541065167, the
+        // ci.yml master->main fix) failed this test DETERMINISTICALLY —
+        // the path was a hardcoded /tmp/opencode/... (a session
+        // environment convention leaked into repo code) and
+        // OpenOptions::create does not create parent dirs, so on any
+        // host without that directory the probe write silently no-ops
+        // and the assert fails. temp_dir() exists everywhere.
+        let probe_path = std::env::temp_dir().join("zeolite-probe-smoke.txt");
+        let probe_path = probe_path.to_str().expect("utf-8 temp dir");
+        std::env::set_var("ZEOLITE_SWZ_PROBE", probe_path);
+        let _ = std::fs::remove_file(probe_path);
         swz_probe("hello-probe");
         assert!(
-            std::path::Path::new("/tmp/opencode/probe-smoke.txt").exists(),
+            std::path::Path::new(probe_path).exists(),
             "the probe file must exist after the first call"
         );
     }
