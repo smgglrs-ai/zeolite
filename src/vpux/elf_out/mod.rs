@@ -184,8 +184,8 @@ fn elf64_r_type(info: u64) -> u32 {
     (info & 0xffff_ffff) as u32
 }
 
-/// Unused import guard removed: the writer API types are re-exported
-/// through crate::elf::writer directly where needed.
+// Unused import guard removed: the writer API types are re-exported
+// through crate::elf::writer directly where needed.
 
 #[cfg(test)]
 mod tests {

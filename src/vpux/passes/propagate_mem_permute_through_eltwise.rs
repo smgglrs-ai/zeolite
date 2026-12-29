@@ -502,7 +502,7 @@ fn perm_attr_string(order: &DimsOrder) -> String {
     )
 }
 
-/// IE::MemPermuteOp::create (already shared) — see the softmax module.
+// IE::MemPermuteOp::create (already shared) — see the softmax module.
 
 /// IE::PermuteCastOp::create before `anchor`.
 fn create_permute_cast_op(

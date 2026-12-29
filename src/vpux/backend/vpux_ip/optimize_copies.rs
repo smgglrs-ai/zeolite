@@ -161,11 +161,12 @@ fn is_excluded_user(ctx: &IrContext, op: OpId) -> bool {
     false
 }
 
-/// `CMXToCMXCopy` (:970-1179), the isInputCompatible arm (:1028-1066)
-/// + the SIMPLE no-SubView arm (:1163-1175):/// a CMX→CMX Copy with EQUAL input/output types and a compatible input
+/// `CMXToCMXCopy` (:970-1179), the isInputCompatible arm (:1028-1066) +
+/// the SIMPLE no-SubView arm (:1163-1175):
+/// a CMX→CMX Copy with EQUAL input/output types and a compatible input
 /// is removed — every user of the copy's output reads the input
-/// directly (`replaceAllUsesWith(copyOp.getOutput(), copyOp.getInput())`
-/// + erase). isInputCompatible (:1028-1066, the LFM round-15
+/// directly (`replaceAllUsesWith(copyOp.getOutput(), copyOp.getInput())` +
+/// erase). isInputCompatible (:1028-1066, the LFM round-15
 /// translation): a SubView input runs the CMX-OOM check — the per-user
 /// `VPUIP::getRequiredCMXSize` (utils.cpp:2359-2385, the
 /// returnNonViewLikeType walk) minus the copy input's size plus the

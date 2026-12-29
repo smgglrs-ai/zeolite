@@ -1,6 +1,6 @@
 //! AddBuffersForNetResults — translated 1:1
-//! (conversion/passes/VPU2VPUIP/add_buffers_for_net_results.cpp:35-105
-//! + the utils it drives,
+//! (conversion/passes/VPU2VPUIP/add_buffers_for_net_results.cpp:35-105 +
+//! the utils it drives,
 //! dialect/VPUIP/utils/allocate_buffers_for_net_results.cpp:30-397).
 //!
 //! The golden-config resolution: `useMemrefForHostFunctionBufferization`
@@ -23,8 +23,8 @@
 //! The func TYPE judgment: the reference sets
 //! `FunctionType::get(inputs ++ results, results)` (:38-40) — the
 //! results stay in the type while the entry block gains the appended
-//! args. This substrate carries the func type implicitly (block args
-//! + the return operands), so the appended args ARE the type change;
+//! args. This substrate carries the func type implicitly (block args +
+//! the return operands), so the appended args ARE the type change;
 //! the kept-results half is the return op's operands, unchanged in
 //! count.
 

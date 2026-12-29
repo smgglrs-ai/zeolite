@@ -2,8 +2,8 @@
 //! npu_compiler `src/vpux_compiler/src/dialect/VPURT/interfaces/
 //! barrier_simulator.cpp` (1,023 l).
 //!
-//! The engine of `AssignPhysicalBarriers`: parse the virtual barriers
-//! + tasks off the IR, simulate the barrier flow over the task FIFOs,
+//! The engine of `AssignPhysicalBarriers`: parse the virtual barriers +
+//! tasks off the IR, simulate the barrier flow over the task FIFOs,
 //! and assign every virtual barrier a PHYSICAL id (PID) under the WLM
 //! page discipline. The golden m4 blob's program.managedBarrier table
 //! is this pass's output serialized (4 entries, real_id 3-2-1-0 — the

@@ -13,8 +13,8 @@
 //!   BarrierSimulator::checkProducerAndConsumerCount over the
 //!   POST-rewrite IR — the ConfigureBarrier form parses in the
 //!   simulator's static arm.
-//! - `countIndependentTaskExecutors` (:147-157) = dmaPorts x channels
-//!   + tiles x (dpu + shave executors per tile) — the QueueConfig
+//! - `countIndependentTaskExecutors` (:147-157) = dmaPorts x channels +
+//!   tiles x (dpu + shave executors per tile) — the QueueConfig
 //!   numbers for the 1-tile NPU4000 descriptor (1 port, 2 channels,
 //!   1 DPU + 2 SHAVE_ACT per tile).
 

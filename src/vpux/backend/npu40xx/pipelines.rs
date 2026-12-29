@@ -34,6 +34,7 @@
 //!   LegalizeRepeatingFuncCalls is skipped (DebatcherOptions::isAvailable
 //!   gates it out for the non-debatch default) and the barrier-sched-
 //!   with-function-outlining branch is not entered.
+//!
 //! The not-yet-audited options are recorded in the report's ledger.
 
 use crate::vpux::backend::vpux_ip::pipelines as vpip;

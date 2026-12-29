@@ -1,7 +1,7 @@
 //! THE TRANSFORMER LAYER — LLM ladder rung 5 (the RUNG GATE): one full
 //! Qwen-class decoder layer assembled from the rungs 1-4 primitives, on
-//! the NPU, every output verified bit-exactly. `src/workload_layer.rs`
-//! + the `zeolite layer --steps N` host loop. Stage 16 chains L of
+//! the NPU, every output verified bit-exactly. `src/workload_layer.rs` +
+//! the `zeolite layer --steps N` host loop. Stage 16 chains L of
 //! these into a MODEL (`zeolite model --layers L`): the spec's `salt`
 //! field gives every layer its own weights (see the salt notes on
 //! `QwenLayerSpec`); docs/layer.md §9 is the multi-layer report.
@@ -45,8 +45,8 @@
 //! layer_out = res2             (the blob output)
 //! ```
 //!
-//! 17 DPU work items (3 proj + 4 QK^T + mask eltwise + 4 PV + O proj
-//! + res1 eltwise + up + down + res2 eltwise), ONE SHV work item with
+//! 17 DPU work items (3 proj + 4 QK^T + mask eltwise + 4 PV + O proj +
+//! res1 eltwise + up + down + res2 eltwise), ONE SHV work item with
 //! a 9-invocation linked list (rms1, rope_q, rope_k, softmax x4, rms2,
 //! swish — all FOUR prebuilt kernels: rms_norm, rope_ilv,
 //! softmax_inner_mask_aware, activation_swish), 29 managed barriers,

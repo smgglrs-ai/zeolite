@@ -436,8 +436,8 @@ mod tests {
         NdType::new(Shape(vec![n]), DimsOrder::C, ElemType::F16, MemoryKind::DDR)
     }
 
-    /// The m4-shaped single-page form: the start barrier + 3 DMA tasks
-    /// + 1 SHAVE task — the kernel gets the start barrier as its
+    /// The m4-shaped single-page form: the start barrier + 3 DMA tasks +
+    /// 1 SHAVE task — the kernel gets the start barrier as its
     /// enqueue barrier, the DMAs get none (bootstrap).
     #[test]
     fn the_kernel_enqueues_at_the_start_barrier() {

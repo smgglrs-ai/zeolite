@@ -1349,8 +1349,8 @@ zeGetFabricEdgeExpProcAddrTable, ze_fabric_edge_exp_dditable_t }
 null_proc_addr_table! { /// api/ze_misc.cpp:487-516
 zeGetFabricVertexExpProcAddrTable, ze_fabric_vertex_exp_dditable_t }
 
-/// api/zes_driver.cpp — zesGetGlobalProcAddrTable is translated in
-/// src/l0/zes.rs (Stage 7b: zesInit installed at version >= 1.5).
+// api/zes_driver.cpp — zesGetGlobalProcAddrTable is translated in
+// src/l0/zes.rs (Stage 7b: zesInit installed at version >= 1.5).
 
 /// zes_ddi.h zes_global_dditable_t (single pfnInit field).
 #[repr(C)]

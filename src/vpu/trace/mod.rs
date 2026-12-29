@@ -9,8 +9,8 @@
 //!   lines in VPUDriverApi::doIoctl (vpu_driver_api.cpp:55, 61).
 //! - perfetto: the TRACE_EVENT/TRACE_COUNTER layer and the BO counters,
 //!   gated behind the `tracing` cargo feature (the C++ ENABLE_NPU_
-//! PERFETTO_BUILD). Off by default — a perfetto-less build, no-ops at
-//! compile time (trace_perfetto.hpp:48-64).
+//!   PERFETTO_BUILD). Off by default — a perfetto-less build, no-ops at
+//!   compile time (trace_perfetto.hpp:48-64).
 
 pub mod command_buffer_trace;
 pub mod ioctl_trace;

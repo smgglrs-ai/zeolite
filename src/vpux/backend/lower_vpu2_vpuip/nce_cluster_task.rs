@@ -51,6 +51,7 @@
 //!   (strides/pad/static_raw_filter_shape/ppe_*/mpe_engine)
 //! - NCE.MaxPool: [input] + kernel_size/strides/pad/ppe_*/mpe_engine
 //! - NCE.Eltwise: [input1, input2] + op_type/ppe_*/mpe_engine
+//!
 //! Any other operand count fails LOUDLY with the layout contract
 //! named (a scale/bias/zp operand would mean the new weight-table
 //! format — not the golden config).

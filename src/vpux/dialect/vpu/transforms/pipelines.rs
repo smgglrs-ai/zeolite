@@ -542,6 +542,7 @@ fn no_vf_merge_pattern_root(ctx: &IrContext) -> bool {
 ///   is an AffineReshape with non-4D output and 4D input;
 /// - MergeConvertBeforeSliceBranches (:164-338): an AffineReshape with
 ///   ≥8 Slice users.
+///
 /// The pass-created Converts are si32→i64 with Reshape producers —
 /// every precondition fails (dump-proven on gqa-rot).
 #[allow(dead_code)]
@@ -611,6 +612,7 @@ fn no_move_convert_firing_form(ctx: &IrContext) -> bool {
 ///   the FIRST order dim with size != 1) already carries the full
 ///   tensor — shapeAtTileDim == totalSize (:264) — the gqa-rot
 ///   [1,1,4,1] form.
+///
 /// `config::getTotalNumOfEngines(op, SHAVE_ACT)` — tileCount(1) × the
 /// per-tile SHAVE_ACT executor count (the 1-tile 0x643E device the
 /// goldens target — resources.cpp:186-196, the same pin

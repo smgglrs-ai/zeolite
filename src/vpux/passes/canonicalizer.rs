@@ -2683,7 +2683,7 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
 /// merge/split mapping preserves the linear element order — the
 /// non-decreasing dim_mapping gate below) and
 /// `#const.AffineReshape<dimMapping, shapeValue>` is appended.
-
+///
 /// const/utils/affine_reshape.cpp:14-55 `inferElemTypeAffineReshape` —
 /// the per-axis quantized element type's remap through an
 /// AffineReshape's dimMapping. Returns None on the C++'s std::nullopt
@@ -5776,7 +5776,7 @@ fn fuse_permutations_pc_rooted(
 }
 
 // permute_cast.cpp:58-66 + 76-81 `FusePermuteCasts` — the outer
-/// PermuteCast over an inner PermuteCast becomes ONE PermuteCast over
+// PermuteCast over an inner PermuteCast becomes ONE PermuteCast over
 
 /// permute_cast.cpp:60-74 `FusePermuteCasts` — the outer PermuteCast
 /// whose input is another PermuteCast becomes ONE PermuteCast over the
@@ -7240,13 +7240,13 @@ impl RewritePattern for FuseConcat {
     }
 }
 
-/// VPU::ConcatOp::getCanonicalizationPatterns' FuseConcat twin
-/// (VPU/IR/ops/concat.cpp:495-553, registered :795-798, second) — the
-/// same-axis splice over the VPU form. MILE-24 (the tiling band): the
-/// band's canonicalizer slot runs it next to
-/// VpuFuseConcatsWithDifferentAxes — the FFN tiles' C-axis Concats
-/// under the 12-way layer Concats flatten THERE (different axes), so
-/// this same-axis arm declines on the band's products.
+// VPU::ConcatOp::getCanonicalizationPatterns' FuseConcat twin
+// (VPU/IR/ops/concat.cpp:495-553, registered :795-798, second) — the
+// same-axis splice over the VPU form. MILE-24 (the tiling band): the
+// band's canonicalizer slot runs it next to
+// VpuFuseConcatsWithDifferentAxes — the FFN tiles' C-axis Concats
+// under the 12-way layer Concats flatten THERE (different axes), so
+// this same-axis arm declines on the band's products.
 // ---------------------------------------------------------------------------
 // VPU.CopyOp::getCanonicalizationPatterns (VPU/IR/ops/copy.cpp:258-262)
 // — FuseCopies then EliminateCopyPairs, the registration order.

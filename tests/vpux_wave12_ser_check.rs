@@ -472,8 +472,8 @@ fn the_rope_work_item_and_mapped_inference_content() {
 /// bufferize_vpu_nce_ops_interface → NCEClusterTask), while our chain's
 /// ConvertIEToVPUNCE declined it (the un-converted fallback). The DPU
 /// form is the round-3 composition dependency (the NCE conversion of
-/// the FC-route conv); the original descriptor assertions (the SyncDMA
-/// + io-copy matching the golden's task.dma.0.0 entries [2]/[3]) are
+/// the FC-route conv); the original descriptor assertions (the SyncDMA +
+/// io-copy matching the golden's task.dma.0.0 entries [2]/[3]) are
 /// pinned on the SW-form rows that DO overlap.
 #[test]
 fn the_m4_dma_descriptors_match_where_the_forms_overlap() {

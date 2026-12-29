@@ -20,8 +20,8 @@
 //!   invariant, layout/alignment checks OFF — nce_invariant.cpp:343+)
 //!   on the DefaultHW mode (not ReferenceSW).
 //!
-//! The rewriters (expand_activation_channels.cpp): generalRewrite (:41-90)
-//! + Convolution (:130-191), MaxPool (:96-127), Eltwise<Add>
+//! The rewriters (expand_activation_channels.cpp): generalRewrite (:41-90) +
+//! Convolution (:130-191), MaxPool (:96-127), Eltwise<Add>
 //! (expand_activation_channels.hpp:98-144), SoftMax (:542-560), MatMul
 //! (:211-343). The corpus-irrelevant rewriters (GroupConvolution,
 //! AvgPool, Interpolate, TransposedConvolution, Pad, Attention,

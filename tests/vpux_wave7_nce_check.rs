@@ -147,8 +147,8 @@ Box::new(SwishFusionPass),
 }
 
 /// 1. THE CORPUS NO-OP: the pass changes nothing on every convertible
-/// entry (each op class's failing check is derived in the lib tests +
-/// the report; this pins the aggregate).
+///    entry (each op class's failing check is derived in the lib tests +
+///    the report; this pins the aggregate).
 #[test]
 fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
     for name in [
@@ -269,12 +269,12 @@ fn convert_ie_to_vpu_nce_is_a_corpus_no_op() {
 }
 
 /// 2. THE UPSTREAM-DIVERGENCE EVIDENCE: the reference-compiled golden
-/// blobs carry DPU tasks (the task.dpu.invariant sections; 352 B per
-/// task — docs/dpu-golden-decode.md) on every entry except zattn-rope
-/// (RoPE is SW on 40XX). The reference DID route corpus layers to the
-/// NCE; the substrate's pre-conversion IR diverges (the recorded
-/// IE-tail residual) — the constraint is upstream of
-/// ConvertIEToVPUNCE, not in it.
+///    blobs carry DPU tasks (the task.dpu.invariant sections; 352 B per
+///    task — docs/dpu-golden-decode.md) on every entry except zattn-rope
+///    (RoPE is SW on 40XX). The reference DID route corpus layers to the
+///    NCE; the substrate's pre-conversion IR diverges (the recorded
+///    IE-tail residual) — the constraint is upstream of
+///    ConvertIEToVPUNCE, not in it.
 #[test]
 fn the_golden_blobs_carry_reference_dpu_tasks() {
     for (name, expect_task_sections) in [
@@ -297,18 +297,18 @@ fn the_golden_blobs_carry_reference_dpu_tasks() {
 }
 
 /// 3. THE PROOF-FLIP MECHANISM: a VPU.NCE.Eltwise on a corpus-shaped
-/// zattn-m4 module (the entry whose DefaultHW prefix is clean — it
-/// crosses 26 members today) breaks the no-op proofs at the FIRST
-/// NCE-facing member. FOUR FLIPS: ConvertOpToDMA +
-/// EnsureNCEOpsSizeRequirements carry the chain across the legality
-/// member; SparsifyWeights translates the weights-sparsity member;
-/// DetectInPlaceEltwise translates the in-place member (the
-/// probe's own NCE.Eltwise DECLINES — fitIntoCMX); the tiling-family
-/// pass translates TilingStrategyAssignment's decision skeleton and
-/// derives the tilingStrategy-attr-absence no-ops — the probe's chain
-/// now advances to the workloads split: **VPU.SplitNCEOpsOntoWorkloads**
-/// (the genuinely-firing member whose VPU.DPU.Workload regions +
-/// minimumHardwareExecutionCost attrs the zdec2 reference dump pins).
+///    zattn-m4 module (the entry whose DefaultHW prefix is clean — it
+///    crosses 26 members today) breaks the no-op proofs at the FIRST
+///    NCE-facing member. FOUR FLIPS: ConvertOpToDMA +
+///    EnsureNCEOpsSizeRequirements carry the chain across the legality
+///    member; SparsifyWeights translates the weights-sparsity member;
+///    DetectInPlaceEltwise translates the in-place member (the
+///    probe's own NCE.Eltwise DECLINES — fitIntoCMX); the tiling-family
+///    pass translates TilingStrategyAssignment's decision skeleton and
+///    derives the tilingStrategy-attr-absence no-ops — the probe's chain
+///    now advances to the workloads split: **VPU.SplitNCEOpsOntoWorkloads**
+///    (the genuinely-firing member whose VPU.DPU.Workload regions +
+///    minimumHardwareExecutionCost attrs the zdec2 reference dump pins).
 #[test]
 fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
     let Some(mut ctx) = to_vpu_dialect("zattn-m4") else {
@@ -427,11 +427,11 @@ fn the_default_hw_no_op_proofs_flip_when_nce_ops_appear() {
 }
 
 /// 5. THE CHAIN-CROSSING GATE (DetectInPlaceEltwise + the tiling-family
-/// work): with SparsifyWeights + RecomputeSparsityPtrs +
-/// DetectInPlaceEltwise + TilingStrategyAssignment + the
-/// tilingStrategy-attr-absence members (OutputPipelineTiling /
-/// ApplyTiling / ConvolutionSplitOverInputChannel) TRANSLATED or
-/// derived no-ops, both entries cross their recorded blockers —
+///    work): with SparsifyWeights + RecomputeSparsityPtrs +
+///    DetectInPlaceEltwise + TilingStrategyAssignment + the
+///    tilingStrategy-attr-absence members (OutputPipelineTiling /
+///    ApplyTiling / ConvolutionSplitOverInputChannel) TRANSLATED or
+///    derived no-ops, both entries cross their recorded blockers —
 /// - **mnist-12**: SparsifyWeights FIRES on all 3 convs (3
 ///   VPU.GroupSparseTensor forms — the EAC-expanded IC padding is
 ///   exactly-zero weight data, so the ratio clears the 0.0625
@@ -565,7 +565,7 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — stage 2 moves to TRANSLATED with
-/// the corpus no-op derivation + the upstream constraint named.
+///    the corpus no-op derivation + the upstream constraint named.
 #[test]
 fn the_zattn_m4_divergence_ledger_stage2_is_translated() {
     let ledger: &[(&str, &str, &str)] = &[
@@ -996,24 +996,24 @@ fn stage_2a_expansion_flips_the_nce_no_op() {
 }
 
 /// 6. THE ZDEC2 FULL-CONVERSION CROSSING (the Concat-rename unlock,
-/// the tiling-family work): with the IE.Concat -> VPU.Concat DRR
-/// rename (convert_layers_to_VPU.td:124-137) in the pattern set,
-/// zdec2's stage-2a chain COMPLETES ConvertLayers2VPU — the
-/// previously-recorded stage-25 blocker (the last unrenamed IE op
-/// class on the zdec2 chain). The DefaultHW chain then crosses the
-/// leading members — MILE-23: AdjustForOptimizedLayers is TRANSLATED
-/// and FIRES on OUR IR's [8,256,1,1] N=8 Swish/Multiply forms (the
-/// multi-shave gather: dim N != 1 never declines — the pass's own
-/// Clustering-prevention arm; the reference's own IR carries the
-/// reshaped [1,256,4,2] NHWC forms
-/// where every pattern declines — the dump-proven reference NO-OP at
-/// the position; the divergence owner is the recorded IE-tail
-/// residual, round-7's middle-chain remainder: 13-vs-17 NCE convs,
-/// PC 19-vs-37, the missing NCE.MaxPool pair) — and MILE-25: CROSSES
-/// THE ENTIRE DefaultHW chain (the old WrapVerticalFusionRegion stop
-/// was the stale no-SoftMax predicate; the family's net-identity
-/// proof is now "no VPU.VerticalFusion region survives", which holds
-/// on zdec2 too).
+///    the tiling-family work): with the IE.Concat -> VPU.Concat DRR
+///    rename (convert_layers_to_VPU.td:124-137) in the pattern set,
+///    zdec2's stage-2a chain COMPLETES ConvertLayers2VPU — the
+///    previously-recorded stage-25 blocker (the last unrenamed IE op
+///    class on the zdec2 chain). The DefaultHW chain then crosses the
+///    leading members — MILE-23: AdjustForOptimizedLayers is TRANSLATED
+///    and FIRES on OUR IR's [8,256,1,1] N=8 Swish/Multiply forms (the
+///    multi-shave gather: dim N != 1 never declines — the pass's own
+///    Clustering-prevention arm; the reference's own IR carries the
+///    reshaped [1,256,4,2] NHWC forms
+///    where every pattern declines — the dump-proven reference NO-OP at
+///    the position; the divergence owner is the recorded IE-tail
+///    residual, round-7's middle-chain remainder: 13-vs-17 NCE convs,
+///    PC 19-vs-37, the missing NCE.MaxPool pair) — and MILE-25: CROSSES
+///    THE ENTIRE DefaultHW chain (the old WrapVerticalFusionRegion stop
+///    was the stale no-SoftMax predicate; the family's net-identity
+///    proof is now "no VPU.VerticalFusion region survives", which holds
+///    on zdec2 too).
 #[test]
 fn zdec2_crosses_convert_layers_2_vpu_and_stops_at_the_residual() {
     let Some(mut ctx) = stage2a_run("zdec2") else {

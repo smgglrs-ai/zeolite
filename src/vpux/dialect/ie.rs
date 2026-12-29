@@ -187,12 +187,12 @@ pub fn clone_matmul(
     new
 }
 
-/// IE::MatMulOp::inferReturnTypeComponents (dialect/IE/IR/ops/matmul.cpp:
-/// 17-24 doc rules): 1D operands lift ([K]→[1,K] as lhs, [K]→[K,1] as
-/// rhs); the transpose flags swap each operand's H/W; ranks align by
-/// left-1-padding; batch dims broadcast elementwise; output = batch ++
-/// [M, N]. The 1D squeeze-backs (vector-matrix drops the M axis,
-/// matrix-vector drops N, [M]x[M]→[1]) follow the same doc.
+// IE::MatMulOp::inferReturnTypeComponents (dialect/IE/IR/ops/matmul.cpp:
+// 17-24 doc rules): 1D operands lift ([K]→[1,K] as lhs, [K]→[K,1] as
+// rhs); the transpose flags swap each operand's H/W; ranks align by
+// left-1-padding; batch dims broadcast elementwise; output = batch ++
+// [M, N]. The 1D squeeze-backs (vector-matrix drops the M axis,
+// matrix-vector drops N, [M]x[M]→[1]) follow the same doc.
 // ---------------------------------------------------------------------------
 // IE/utils/matmul.cpp — the grouped-matmul cost model (MILE-12: the
 // enable-grouped-matmul TRUE flip needs it; dump-first pinned on the
@@ -1416,10 +1416,10 @@ pub fn apply_perm<T: Copy>(shape: &[T], perm: &[i64]) -> Vec<T> {
 
 // ---------------------------------------------------------------------------
 // IE.AffineReshapeOp accessors + builders (shape_manipulation.td def
-// IE_AffineReshapeOp: operand input, attrs dim_mapping (array-of-arrays)
-// + shape_value (IntArray)). The substrate encodes dim_mapping as the
+// IE_AffineReshapeOp: operand input, attrs dim_mapping (array-of-arrays) +
+// shape_value (IntArray)). The substrate encodes dim_mapping as the
 // StrArray of comma-joined groups (the recorded judgment from
-/// ConvertToAffineReshape's landing).
+// ConvertToAffineReshape's landing).
 // ---------------------------------------------------------------------------
 
 /// parseIntArrayOfArrayAttr<int64_t>(dim_mapping).

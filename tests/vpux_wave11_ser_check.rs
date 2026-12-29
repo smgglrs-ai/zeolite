@@ -413,8 +413,8 @@ fn the_wlm_sections_are_byte_identical_to_the_golden() {
 }
 
 /// THE ELF-LOWERING FIRE ANALYSIS — every member of
-/// buildLowerVPUIP2ELFPipeline (NPU40XX/conversion/pipelines.cpp:28-80
-/// + both elf subsets, :86-168) classified against the m4/rope corpus
+/// buildLowerVPUIP2ELFPipeline (NPU40XX/conversion/pipelines.cpp:28-80 +
+/// both elf subsets, :86-168) classified against the m4/rope corpus
 /// form. The statuses:
 /// - BYTE-GREEN: the section content is emitted and byte-proven.
 /// - NO-OPTION: the branch is not taken under the golden config

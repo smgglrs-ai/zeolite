@@ -117,8 +117,8 @@ fn lower_ie2vpu_pipeline_is_pinned() {
 /// The wave-4 translated IE subset (tests/vpux_wave4_ie_check.rs) + the
 /// wave-6 tail (propagate-affine-reshape at the AdjustLayout entry
 /// [pipelines.cpp:222], the optimize-reorders AdjustLayout tail
-/// [CSE + canonicalizer, :234-239], convert-reorder-to-permute-quantize
-/// + convert-to-mem-permute [pipelines.cpp:264/:310 via
+/// [CSE + canonicalizer, :234-239], convert-reorder-to-permute-quantize +
+/// convert-to-mem-permute [pipelines.cpp:264/:310 via
 /// buildOptimizeMemPermuteAndActivationChannelsExpandPipeline]) — the
 /// translated-prefix contract entering LowerIE2VPU.
 ///

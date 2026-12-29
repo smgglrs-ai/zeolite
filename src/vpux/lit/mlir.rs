@@ -27,6 +27,7 @@
 //!   - ops with regions (scf/loop)
 //!   - attr values with nested dicts / string attrs with commas
 //!   - non-tensor types (memref, !vpux.*)
+//!
 //!   (multi-result ops `%a, %b = Op(..)` parse on the generic path —
 //!   the MaxPool8 form)
 //!

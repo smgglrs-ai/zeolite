@@ -27,6 +27,7 @@
 //!   rope_ilv) + the same 128-B tail = 0x80 B.
 //! - `shave.runtime` = nnActEntry.4000xx.elf ".text" (0x22f2 B) +
 //!   the 128-B tail = 0x2372 B.
+//!
 //! The delivery is translated; the kernel-byte PRODUCER (the external
 //! shave toolchain that builds the prebuild files) remains outside —
 //! our bytes come from the same resource the reference reads.

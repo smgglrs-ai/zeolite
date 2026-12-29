@@ -24,8 +24,8 @@
 //!
 //! The strategy set (:11-18): FuseDequantizeWithMultiplier (cpp:122-
 //! 183 — a Dequantize feeding a scale-Multiplier user; NO-FIRE on
-//! this corpus, every Dequantize feeds an AffineReshape — recorded)
-//! + `PropagateDequantize<IE::DequantizeOp>` (THE member). The pass's
+//! this corpus, every Dequantize feeds an AffineReshape — recorded) +
+//! `PropagateDequantize<IE::DequantizeOp>` (THE member). The pass's
 //! first stage, `PropagateQuantize` (cpp:190-285), is QuantizeOp-
 //! rooted — zero IE.Quantize in the graph, a recorded no-fire. The
 //! NPU37XX strategy does NOT register PropagateDynamicDequantize (the

@@ -3851,8 +3851,8 @@ fn emit_act_kernel_ranges(
 /// 133-150, 96 B). The barrier masks are the task's wait/update masks
 /// over the ConfigureBarrier REAL ids (the same computeMaskLo/Hi the
 /// DMA descriptors carry); the golden rope's form is wait_lo=4 (the
-/// input barrier, real 2) / post_lo=2 (the kernel-exec barrier, real
-/// 1) with the deprecated_pad word 0x401 (the golden's verbatim
+/// input barrier, real 2) / post_lo=2 (the kernel-exec barrier, real 1)
+/// with the deprecated_pad word 0x401 (the golden's verbatim
 /// content, workload_dpu.rs:232-234).
 fn emit_act_kernel_invocations(
     ctx: &IrContext,

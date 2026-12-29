@@ -215,8 +215,8 @@ fn run_chain_until_bufferize(name: &str) -> Option<(IrContext, &'static str, Vec
 }
 
 /// 1. THE CHAIN + THE INVENTORY. zattn-m4's post-stage-25 form is
-/// {VPU.MatMul 1, VPU.AffineReshape 2, const.Declare 1}; the bufferized
-/// form (hand-derived from the translated patterns):
+///    {VPU.MatMul 1, VPU.AffineReshape 2, const.Declare 1}; the bufferized
+///    form (hand-derived from the translated patterns):
 /// - const.Declare stays (the buffer-type re-declaration)
 /// - VPU.AffineReshape ×2 → VPUIP.GenericReshape ×2 (pure views)
 /// - VPU.MatMul → memref.alloc + VPUIP.SW.Kernel(builtin_MatMul) with
@@ -299,11 +299,11 @@ fn rope_and_gqa_rot_cross_the_boundary() {
 }
 
 /// 3. THE SECTION-LEVEL vpux-diff vs the golden blob (the honest form):
-/// the golden's task sections vs our VPURT task classes. The golden
-/// m4 blob has ONE DPU task + TWO DMA tasks and NO shave tasks — the
-/// reference routed the MatMul to the DPU (NCE.MatMul) and the IO to
-/// DMA; our chain has the MatMul as a SW.Kernel task. The delta owners
-/// are recorded, not papered over.
+///    the golden's task sections vs our VPURT task classes. The golden
+///    m4 blob has ONE DPU task + TWO DMA tasks and NO shave tasks — the
+///    reference routed the MatMul to the DPU (NCE.MatMul) and the IO to
+///    DMA; our chain has the MatMul as a SW.Kernel task. The delta owners
+///    are recorded, not papered over.
 #[test]
 fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
     // NCE-BUFFERIZATION: m4 crosses in the SW form
@@ -372,7 +372,7 @@ fn the_golden_blob_task_sections_vs_our_vpurt_tasks() {
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — stage 3 moves to TRANSLATED
-/// (corpus-scoped); the remaining owners named.
+///    (corpus-scoped); the remaining owners named.
 #[test]
 fn the_zattn_m4_divergence_ledger_is_updated() {
     let ledger: &[(&str, &str, &str)] = &[

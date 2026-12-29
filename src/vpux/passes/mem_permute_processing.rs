@@ -1372,8 +1372,8 @@ mod tests {
 
     /// The zdec2 pv_0 filter MP (the member-292 BEFORE form):
     /// MP{(3,1,2,0)} (64,8,1,1)#(1,2,3,0) -> (64,8,1,1)#(0,2,3,1) takes
-    /// the WithPermuteCast -> ToMaxPool cascade — the member-292 AFTER
-    /// + member-293 canon form: PC{(1,0,2,3)} -> MaxPool(1x64x8,1) ->
+    /// the WithPermuteCast -> ToMaxPool cascade — the member-292 AFTER +
+    /// member-293 canon form: PC{(1,0,2,3)} -> MaxPool(1x64x8,1) ->
     /// PC{(1,0,2,3)} (the dump's PC 41->37 exit composition).
     #[test]
     fn convert_mem_permute_to_op_takes_the_pv_filter_route() {

@@ -834,13 +834,13 @@ impl ConversionPattern for RmsConverter {
     }
 }
 
-/// ConcatConverter (convert_shape_to_4d.cpp:2503-2624 +
-/// reshapeInputWithMergeMap :492-505): the concat axis moves to dim 2
-/// (or dim 1 on the extendOnH special form — axis 1, output C
-/// 16-aligned, rank<=4); every input is reshaped through the merge
-/// map [before-axis | axis | after-axis] and the output reshaped back.
-/// MILE-3 DSIE2: the LLM graph's rank-2/3 Concats (the SDPA mask
-/// chains) reach it at member 89.
+// ConcatConverter (convert_shape_to_4d.cpp:2503-2624 +
+// reshapeInputWithMergeMap :492-505): the concat axis moves to dim 2
+// (or dim 1 on the extendOnH special form — axis 1, output C
+// 16-aligned, rank<=4); every input is reshaped through the merge
+// map [before-axis | axis | after-axis] and the output reshaped back.
+// MILE-3 DSIE2: the LLM graph's rank-2/3 Concats (the SDPA mask
+// chains) reach it at member 89.
 // ---------------------------------------------------------------------------
 // TileConverter (convert_shape_to_4d.cpp:1978-2019) +
 // getAdjustedShapeForTile (:601-663) + alignTileShapeRepeatsTo4D

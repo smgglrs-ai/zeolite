@@ -24,6 +24,7 @@
 //!   WLM chain (AddSwKernelInstructionPrefetch → InsertBarrier →
 //!   AddPlaceholderFetchDMAsPWLM → AddFinalBarrier → AddStartBarrier →
 //!   WlmSplitGraphToPages) depends on.
+//!
 //! The pass was a REGISTERED PIPELINE GAP (assumed no-op; the corpus
 //! models' byte gates stayed green without it — the corpus graphs are
 //! fully barrier-linked so the pass is provably a NO-OP there).

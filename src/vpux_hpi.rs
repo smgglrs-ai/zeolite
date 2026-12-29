@@ -392,10 +392,10 @@ pub const VPU_WORKSPACE_SIZE_40XX: u64 = 1440 * 1024;
 pub const VPU_METADATA_STORAGE_ADDR: u64 = 0x4020_0000 + (1024 + 14 * 1024);
 pub const VPU_WORKSPACE_ADDR: u64 = 0x4020_0000 + (15 * 1024 + 81 * 1024);
 
-/// BufferSpecs as used by getParsedInferenceBufferSpecs/getEntryBufferSpecs
-/// (hpi_common_interface.hpp:35-40) — the shared elf::BufferSpecs
-/// (crate::vpux_loader::BufferSpecs, buffer_specs.hpp:15-28); re-exported
-/// here as the HPI surface.
+// BufferSpecs as used by getParsedInferenceBufferSpecs/getEntryBufferSpecs
+// (hpi_common_interface.hpp:35-40) — the shared elf::BufferSpecs
+// (crate::vpux_loader::BufferSpecs, buffer_specs.hpp:15-28); re-exported
+// here as the HPI surface.
 
 fn align_up(value: u64, alignment: u64) -> u64 {
     if alignment == 0 {

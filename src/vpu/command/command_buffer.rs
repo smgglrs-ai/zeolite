@@ -741,10 +741,10 @@ impl VpuCommandBuffer {
         OFF_HEADER as u32
     }
 
-    /// command_buffer.hpp:123 printCommandBuffer /
-    /// command_buffer_trace.cpp:331-336 — translated with the rest of
-    /// command_buffer_trace.cpp in vpu::trace::command_buffer_trace
-    /// (the C++ keeps them in a separate file too).
+    // command_buffer.hpp:123 printCommandBuffer /
+    // command_buffer_trace.cpp:331-336 — translated with the rest of
+    // command_buffer_trace.cpp in vpu::trace::command_buffer_trace
+    // (the C++ keeps them in a separate file too).
 
     /// Test access to the command deque (the C++ `commands` member is
     /// private but friended by the dump code).

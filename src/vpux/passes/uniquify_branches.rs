@@ -11,6 +11,7 @@
 //!     Reorder 3592 -> 735 (-2857, `MoveReorderBeforeSlice` — the
 //!     reorder-per-slice-branch population collapses to one reorder
 //!     before the sliced root);
+//!
 //! plus the third pinned site in the expansion builder (:116) and the
 //! `IE::ReshapeOp::getCanonicalizationPatterns` the pass seeds its
 //! pattern set with (reshape.cpp:230-234: FuseReshapes +

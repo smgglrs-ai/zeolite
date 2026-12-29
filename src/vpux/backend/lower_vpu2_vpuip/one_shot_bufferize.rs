@@ -1510,8 +1510,8 @@ mod tests {
         body
     }
 
-    /// The VPU.Convolution SW-model form (bufferize_sw_ops_interface.cpp:518
-    /// + sw_kernel.cpp:3072-3085): SW.Kernel with entry "convolution" and
+    /// The VPU.Convolution SW-model form (bufferize_sw_ops_interface.cpp:518 +
+    /// sw_kernel.cpp:3072-3085): SW.Kernel with entry "convolution" and
     /// the {strides, padsBegin, padsEnd, dilations, group=1} run args.
     #[test]
     fn convolution_bufferizes_to_the_sw_kernel_form() {

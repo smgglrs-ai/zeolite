@@ -1835,6 +1835,7 @@ impl<'m, 'a> Importer<'m, 'a> {
     ///   fill values 0/0/1 at the non-sliced axes (align_indices'
     ///   ScatterUpdate on a splat, folded to a Constant); the aligned
     ///   case passes the inputs through unchanged.
+    ///
     /// The other masks (new_axis/shrink_axis/ellipsis) are zero — the
     /// pass constructs StridedSlice with only begin/end masks
     /// (cpp:124-128).

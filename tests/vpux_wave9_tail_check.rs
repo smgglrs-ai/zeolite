@@ -163,7 +163,7 @@ Box::new(SwishFusionPass),
 /// the bounded-buffer members are derivable corpus no-ops, cited in
 /// lower_vpu2_vpuip/mod.rs), then the FULL DefaultHW tail with the
 /// fire analysis.
-
+///
 /// DUMP-DERIVED ROUND 2 (2026-11-30): m4's MatMul is now the FC-route
 /// Convolution (the reference dump's own pre-conversion form), so the
 /// SW.Kernel task graph the wave-8/9/10 m4 gates pinned is GONE — the
@@ -383,11 +383,11 @@ fn task_segments(
 }
 
 /// 1. THE CHAIN + THE INVENTORY: m4 now carries the io-DMA form —
-/// AddCopyBetweenSWKernelsAndNetworkIO inserts the input-side DDR copy
-/// (the SW.Kernel read the func arg directly before), and
-/// ConvertTransferOpsToDMAs turns BOTH copies (the new input copy +
-/// the net-result copy) into NNDMA. The async family then wraps
-/// 3 layer ops: 1 SW.Kernel + 2 NNDMA → 3 VPURT tasks.
+///    AddCopyBetweenSWKernelsAndNetworkIO inserts the input-side DDR copy
+///    (the SW.Kernel read the func arg directly before), and
+///    ConvertTransferOpsToDMAs turns BOTH copies (the new input copy +
+///    the net-result copy) into NNDMA. The async family then wraps
+///    3 layer ops: 1 SW.Kernel + 2 NNDMA → 3 VPURT tasks.
 #[test]
 fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
     // NCE-BUFFERIZATION: m4 crosses the tail in the SW form:
@@ -466,8 +466,8 @@ fn zattn_m4_crosses_the_tail_with_the_io_dmas() {
 }
 
 /// 2. THE FIRE-ANALYSIS REPORT — the classification of every member
-/// on the m4 IR. The counts are the contract: what ran, what is
-/// proven dead, what owns divergence.
+///    on the m4 IR. The counts are the contract: what ran, what is
+///    proven dead, what owns divergence.
 #[test]
 fn the_m4_fire_analysis_report() {
     // NCE-BUFFERIZATION: the fire-analysis classification over
@@ -484,13 +484,13 @@ fn the_m4_fire_analysis_report() {
 
 /// 3. rope + gqa-rot cross the tail too (the other NCE-free entries).
 ///
-/// NOTE on task counts vs the golden blob: the golden's task.dma.0.<n>
-/// sections are DMA descriptor LISTS (zattn-rope: 1344+224 B across
-/// two sections), not one section per task — the per-descriptor count
-/// is only knowable at serialization (the ELF lowering). The honest
-/// gate here is the task CLASS inventory: rope carries 1 shave task +
-/// io DMAs, matching the golden's task.shave.* + task.dma.* section
-/// classes.
+///    NOTE on task counts vs the golden blob: the golden's task.dma.0.<n>
+///    sections are DMA descriptor LISTS (zattn-rope: 1344+224 B across
+///    two sections), not one section per task — the per-descriptor count
+///    is only knowable at serialization (the ELF lowering). The honest
+///    gate here is the task CLASS inventory: rope carries 1 shave task +
+///    io DMAs, matching the golden's task.shave.* + task.dma.* section
+///    classes.
 #[test]
 fn rope_and_gqa_rot_cross_the_tail() {
     // STAGE28-MNIST RE-PIN: the tiling family is TRANSLATED
@@ -556,7 +556,7 @@ fn rope_and_gqa_rot_cross_the_tail() {
 }
 
 /// 4. THE UPDATED DIVERGENCE LEDGER — the tail's io-DMA stage moves to
-/// TRANSLATED; the remaining owners named.
+///    TRANSLATED; the remaining owners named.
 #[test]
 fn the_zattn_m4_divergence_ledger_is_updated() {
     let ledger: &[(&str, &str, &str)] = &[
@@ -602,12 +602,12 @@ fn the_zattn_m4_divergence_ledger_is_updated() {
 }
 
 /// 5. THE SECTION-LEVEL DIVERGENCE LEDGER (gate (b) at section
-/// granularity): the golden m4 blob parsed through OUR 1:1 reader
-/// (structural validity of the target form — gate (a)'s read side),
-/// every section mapped to the pass that owns its content and the
-/// current status. The table must stay TOTAL over the golden's
-/// section set: a section appearing without an owner row fails, and a
-/// row going green (TRANSLATED) is the queue advancing.
+///    granularity): the golden m4 blob parsed through OUR 1:1 reader
+///    (structural validity of the target form — gate (a)'s read side),
+///    every section mapped to the pass that owns its content and the
+///    current status. The table must stay TOTAL over the golden's
+///    section set: a section appearing without an owner row fails, and a
+///    row going green (TRANSLATED) is the queue advancing.
 #[test]
 fn the_golden_m4_section_ledger() {
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden blob");

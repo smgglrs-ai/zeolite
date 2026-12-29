@@ -122,6 +122,11 @@ jobs:
   #     VPUIP/SW.Kernel condition — the second branch is unreachable)
   #   - modulo_one: elf_out/work_items.rs:306 (queue.id % 1 — the
   #     identity in a slot encoding)
+  # doc_overindented_list_items stays DELIBERATE: the aligned-continuation
+  # typography in vpux/mod.rs's module map (and kin) — rendering-correct,
+  # the translator's choice. doc_lazy_continuation and
+  # empty_line_after_doc_comments were BURNED (2026-12-29, org#10): every
+  # site fixed, the classes left the list.
   clippy:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -154,8 +159,6 @@ jobs:
           -A clippy::chunks_exact_to_as_chunks
           -A clippy::clone_on_copy
           -A clippy::derivable_impls
-          -A clippy::doc_lazy_continuation
-          -A clippy::empty_line_after_doc_comments
           -A clippy::explicit_auto_deref
           -A clippy::extra_unused_type_parameters
           -A clippy::field_reassign_with_default

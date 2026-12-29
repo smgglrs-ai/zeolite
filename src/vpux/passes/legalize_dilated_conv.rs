@@ -314,8 +314,8 @@ fn is_legal_conv_op(ctx: &IrContext, op: OpId) -> bool {
 }
 
 /// The conv output window (ngraph op::v1::Convolution's spatial
-/// formula — utils/infer_output_shape.cpp:443-478's engine): floor((in
-/// + padBegin + padEnd - kernel) / stride) + 1 over the positive
+/// formula — utils/infer_output_shape.cpp:443-478's engine): floor((in +
+/// padBegin + padEnd - kernel) / stride) + 1 over the positive
 /// domain the pass's windows produce.
 fn conv_out_size(in_size: i64, pad_begin: i64, pad_end: i64, kernel: i64, stride: i64) -> i64 {
     (in_size + pad_begin + pad_end - kernel).div_euclid(stride) + 1

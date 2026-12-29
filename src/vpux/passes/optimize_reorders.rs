@@ -22,9 +22,9 @@ use crate::vpux::passes::drivers;
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
 
-/// The wave-4 loud-gate list — ALL THIRTEEN members (plus the cleanup
-/// trio) were translated 2026-11-29 (wave-6); the list stays as
-/// the historical record of the wave-4 remainder:
+// The wave-4 loud-gate list — ALL THIRTEEN members (plus the cleanup
+// trio) were translated 2026-11-29 (wave-6); the list stays as
+// the historical record of the wave-4 remainder:
 // ---------------------------------------------------------------------------
 // IE::ReorderOp::getCanonicalizationPatterns — rewriters/reorder.td:19-25
 // `FuseReorders`: Reorder(Reorder(x, o1), o2) => Reorder(x, o2)
@@ -1152,7 +1152,7 @@ fn create_slice(
 
 // ---------------------------------------------------------------------------
 // ExpandWithLayer (rewriters/expand_with_layer_rewriter.cpp) with
-/// isBeneficialToSwapExpandReorders (:661-738)
+// isBeneficialToSwapExpandReorders (:661-738)
 // ---------------------------------------------------------------------------
 
 fn swap_expand_with_reorder(rw: &mut PatternRewriter, expand: OpId, orig_reorder: OpId) -> ValueId {

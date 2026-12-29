@@ -34,6 +34,7 @@
 //!   upstream; the SHAVE kernels are RMS/Convert/Gather/...).
 //! - 0 PermuteDMA probes (FuseDistributedMemPermuteWithViewLikeOps
 //!   roots on VPUIP.PermuteDMA — created later, by ConvertToDMA).
+//!
 //! THE MEMBER CENSUS DELTA (the reference's own BEFORE/AFTER): exactly
 //! **[−1 VPUIP.Expand, −1 VPUIP.Copy, +1 VPUIP.ExpandDMA, −1
 //! memref.alloc]** — the Expand's orphaned DDR output_buff dies at the
