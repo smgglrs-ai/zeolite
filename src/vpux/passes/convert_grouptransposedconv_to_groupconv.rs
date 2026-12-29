@@ -767,7 +767,7 @@ mod tests {
         ConvertGroupTransposedConvToGroupConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// The negative-equivalent-pad fallback: the direct path declines

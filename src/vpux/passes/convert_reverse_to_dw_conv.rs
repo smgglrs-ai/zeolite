@@ -627,7 +627,7 @@ mod tests {
         ConvertReverseToDWConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @NotConvertReverseToGroupConvolutionWithLargeAxes — the
@@ -648,7 +648,7 @@ mod tests {
         ConvertReverseToDWConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @NotConvertReverseToGroupConvForUnsupportedDataType — the ui8
@@ -669,6 +669,6 @@ mod tests {
         ConvertReverseToDWConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 }

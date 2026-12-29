@@ -960,7 +960,7 @@ mod tests {
         ConvertGroupTransposedConvToTransposedConvPass
             .run(&mut ctx2, &PassContext::default())
             .unwrap();
-        assert!(ctx2.walk_block(body2).iter().any(|&o| o == op2));
+        assert!(ctx2.walk_block(body2).contains(&op2));
     }
 
     /// @ConvertGroupTransposedConvToTransposedConvDepthwise — the
@@ -985,7 +985,7 @@ mod tests {
             body,
         );
         // the content: all-ones f16 window (dense<1.0>)
-        let n: i64 = 64 * 1 * 1 * 4 * 4;
+        let n: i64 = 64 * 4 * 4;
         let bytes: Vec<u8> = (0..n).flat_map(|_| 0x3C00u16.to_le_bytes()).collect();
         let weights_op = ctx.defining_op(weights).unwrap();
         let shared: std::sync::Arc<[u8]> = bytes.into();

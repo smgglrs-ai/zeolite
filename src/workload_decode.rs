@@ -1380,8 +1380,8 @@ pub fn build_decode_blob(spec: &DecodeWindowSpec) -> Vec<u8> {
         dma01_sec,
         outputs_symtab,
     );
-    add_reloc(&mut writer, rlt_out, 0 * 224 + 48, s_out_newkv, 0);
-    add_reloc(&mut writer, rlt_out, 1 * 224 + 48, s_out_rms, 0);
+    add_reloc(&mut writer, rlt_out, 48, s_out_newkv, 0);
+    add_reloc(&mut writer, rlt_out, 224 + 48, s_out_rms, 0);
 
     // .rlt.task.dma.0.1 — the OUTPUT list's link chain (two descriptors:
     // e_newkv -> e_rms; the FFN blob's single-descriptor list needed no
@@ -1588,8 +1588,8 @@ mod tests {
         assert_eq!(rlt_out.data.len(), 2 * 24);
         let o0 = u64::from_le_bytes(rlt_out.data[0..8].try_into().unwrap());
         let o1 = u64::from_le_bytes(rlt_out.data[24..32].try_into().unwrap());
-        assert_eq!(o0, 0 * 224 + 48); // e_newkv dst_word
-        assert_eq!(o1, 1 * 224 + 48); // e_rms dst_word
+        assert_eq!(o0, 48); // e_newkv dst_word
+        assert_eq!(o1, 224 + 48); // e_rms dst_word
     }
 
     /// The barrier graph is well-formed: producer/consumer counts vs the

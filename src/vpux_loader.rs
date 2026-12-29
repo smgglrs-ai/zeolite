@@ -3589,7 +3589,7 @@ mod tests {
         let v = u32::from_le_bytes(buf[0..4].try_into().unwrap());
         let src = 0x3Fu32;
         let converted = ((src & !1) << 16) | ((src & 1) << 14);
-        let kept = 0xFFFF_FFFFu32 & !0xFFFE_4000u32;
+        let kept = !0xFFFE_4000u32;
         assert_eq!(v, kept | converted);
     }
 

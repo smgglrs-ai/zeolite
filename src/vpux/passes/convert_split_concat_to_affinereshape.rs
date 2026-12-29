@@ -704,7 +704,7 @@ mod tests {
         ConvertSplitConcatToAffineReshapePass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == concat));
+        assert!(ctx.walk_block(body).contains(&concat));
     }
 
     /// A split whose axis does NOT split to shape 1 declines.
@@ -771,6 +771,6 @@ mod tests {
         ConvertSplitConcatToAffineReshapePass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == concat));
+        assert!(ctx.walk_block(body).contains(&concat));
     }
 }

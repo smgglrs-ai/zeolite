@@ -1107,7 +1107,7 @@ mod tests {
         ConvertDivideToMultiplyPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @DoNotConvertIntegerDivide — the integer divide declines.
@@ -1140,7 +1140,7 @@ mod tests {
         ConvertDivideToMultiplyPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @NonConstDivisorConvert — the 1.0 const + Divide + Multiply.
@@ -1164,7 +1164,7 @@ mod tests {
             .run(&mut ctx, &PassContext::default())
             .unwrap();
         let ops = ctx.walk_block(body);
-        assert!(!ops.iter().any(|&o| o == op), "the original is replaced");
+        assert!(!ops.contains(&op), "the original is replaced");
         let divides: Vec<OpId> = ops
             .iter()
             .copied()
@@ -1208,6 +1208,6 @@ mod tests {
         ConvertDivideToMultiplyPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 }

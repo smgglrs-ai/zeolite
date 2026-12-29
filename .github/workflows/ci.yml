@@ -160,7 +160,6 @@ jobs:
           -A clippy::explicit_auto_deref
           -A clippy::extra_unused_type_parameters
           -A clippy::field_reassign_with_default
-          -A clippy::identity_op
           -A clippy::inherent_to_string
           -A clippy::items_after_test_module
           -A clippy::manual_c_str_literals
@@ -217,7 +216,6 @@ jobs:
           -A clippy::let_unit_value
           -A clippy::manual_checked_ops
           -A clippy::manual_clamp
-          -A clippy::manual_contains
           -A clippy::manual_find
           -A clippy::manual_flatten
           -A clippy::manual_pattern_char_comparison

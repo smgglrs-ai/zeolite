@@ -1427,7 +1427,7 @@ mod tests {
             448 + 224
         );
         assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 11 * 224);
-        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 1 * 224);
+        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 224);
         assert_eq!(
             elf.find("program.managedBarrier").unwrap().data.len(),
             6 * 24
@@ -2234,7 +2234,7 @@ mod tests {
         m.outputs[0].dims = vec![1, 4, 8200, 8];
         for t in m.tensors.iter_mut() {
             if t.name == m.convs[0].weights {
-                t.data = TensorData::F16(vec![0u16; 4 * 4 * 1 * 1]);
+                t.data = TensorData::F16(vec![0u16; 4 * 4]);
             }
         }
         let e = lower(&m).unwrap_err();

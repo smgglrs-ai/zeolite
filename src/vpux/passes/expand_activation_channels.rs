@@ -1372,10 +1372,10 @@ mod tests {
             // the [7,0,4,4] element (value 199, the last original) at
             // its MEMORY-order offset in the padded OYXI tensor
             // (mem [O,Y,X,I] = [16,5,5,16]: o*400 + y*80 + x*16 + i)
-            let off = (7 * 400 + 4 * 80 + 4 * 16 + 0) * 2;
+            let off = (7 * 400 + 4 * 80 + 4 * 16) * 2;
             assert_eq!(&b[off..off + 2], &199u16.to_le_bytes());
             // the IC pad region (element [0,1,0,0], mem offset 1) is zero
-            assert_eq!(&b[1 * 2..1 * 2 + 2], &0u16.to_le_bytes());
+            assert_eq!(&b[2..2 + 2], &0u16.to_le_bytes());
         } else {
             panic!("padded filter const has no content");
         }

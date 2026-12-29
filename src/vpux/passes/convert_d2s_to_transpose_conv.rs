@@ -548,7 +548,7 @@ mod tests {
         ConvertDepth2SpaceToTransposedConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// The verifier's inputChannels > 256 decline.
@@ -570,7 +570,7 @@ mod tests {
         ConvertDepth2SpaceToTransposedConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// BLOCKS_FIRST declines twice — the verifier first, the mode arm
@@ -593,6 +593,6 @@ mod tests {
         ConvertDepth2SpaceToTransposedConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 }

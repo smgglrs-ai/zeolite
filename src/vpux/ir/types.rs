@@ -1036,7 +1036,7 @@ impl QuantizedType {
             QuantizedType::Uniform { zero_point, .. } => self.is_signed() && *zero_point == 0,
             // QuantTypes.h:396-401 — per-axis: signed and NO zero point 0.
             QuantizedType::UniformPerAxis { zero_points, .. } => {
-                self.is_signed() && !zero_points.iter().any(|&zp| zp == 0)
+                self.is_signed() && !zero_points.contains(&0)
             }
             QuantizedType::Quantile { .. } => false,
         }

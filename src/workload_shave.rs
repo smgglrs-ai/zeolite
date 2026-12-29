@@ -1177,8 +1177,8 @@ pub fn build_shave_blob(cfg: &ShaveConfig) -> Vec<u8> {
     for i in 0..8u64 {
         add_reloc(&mut writer, rlt_d00, i * 224, s_dma00, (i + 1) * 224);
     }
-    add_reloc(&mut writer, rlt_d00, 0 * 224 + 40, s_range, 0); // d0 <- shave range
-    add_reloc(&mut writer, rlt_d00, 1 * 224 + 40, s_invo, 0); // d1 <- shave invocation
+    add_reloc(&mut writer, rlt_d00, 40, s_range, 0); // d0 <- shave range
+    add_reloc(&mut writer, rlt_d00, 224 + 40, s_invo, 0); // d1 <- shave invocation
     add_reloc(&mut writer, rlt_d00, 2 * 224 + 40, s_inv, 0); // d2 <- invariants
     add_reloc(&mut writer, rlt_d00, 3 * 224 + 40, s_var, 0); // d3 <- variants
     add_reloc(&mut writer, rlt_d00, 4 * 224 + 40, s_const, 0x400); // d4 tick scratch

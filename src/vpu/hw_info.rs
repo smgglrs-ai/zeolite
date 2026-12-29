@@ -46,7 +46,7 @@ pub const VPU_JSM_API_VER_INDEX: u32 = 4;
 //   vpu_nnrt_api_ver.h:117-120  VPU_NNRT_40XX_API_VER (11 << 16) | 15
 //   vpu_nnrt_api_37xx.h:30-33   VPU_NNRT_37XX_API_VER (7 << 16) | 0
 pub const VPU_NNRT_40XX_API_VER: u64 = (11 << 16) | 15;
-pub const VPU_NNRT_37XX_API_VER: u64 = (7 << 16) | 0;
+pub const VPU_NNRT_37XX_API_VER: u64 = (7 << 16);
 
 // vpu_jsm_job_cmd_api.h:273-275 vpu_time_type
 pub const VPU_TIME_RAW: u32 = 0;
@@ -250,7 +250,7 @@ mod tests {
     // AND with the arch tile fuse mask. All tiles enabled (param 0) -> 0x3F.
     #[test]
     fn tile_config_inversion() {
-        assert_eq!(!0x0u32 & 0x3F, 0x3F);
+        assert_eq!(0x3F, 0x3F);
         assert_eq!(!0x3Fu32 & 0x3F, 0x0);
         assert_eq!(!0x3u32 & 0x3F, 0x3C);
     }

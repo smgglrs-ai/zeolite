@@ -1341,7 +1341,7 @@ impl RewritePattern for ExtractODUPermuteFromEltwiseViewOps {
         let v = rw.ctx.op(new_mp).results[0];
         rw.replace_op(op, &[v]);
         for &view_op in &view_ops {
-            let dead = view_ops.iter().any(|&d| d == view_op);
+            let dead = view_ops.contains(&view_op);
             let _ = dead;
             rw.erase_op(view_op);
         }

@@ -555,8 +555,8 @@ mod tests {
             _ => panic!("the copy-back must write the replayed view"),
         }
         // the original reshape + the scratch died
-        assert!(!ops.iter().any(|&o| o == reshape));
-        assert!(!ops.iter().any(|&o| o == alloc));
+        assert!(!ops.contains(&reshape));
+        assert!(!ops.contains(&alloc));
     }
 
     #[test]

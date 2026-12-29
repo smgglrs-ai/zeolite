@@ -752,6 +752,6 @@ mod tests {
         ret(&mut ctx, op_result, body);
         let mut pass = ConvertUpsamplingToStridedConcatPass;
         pass.run(&mut ctx, &PassContext::default()).unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 }

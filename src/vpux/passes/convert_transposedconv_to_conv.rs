@@ -1078,7 +1078,7 @@ mod tests {
             .run(&mut ctx, &PassContext::default())
             .unwrap();
         // the SE model claims it — the op stays
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// The canConvert decline: a channel-mismatched filter (the
@@ -1116,6 +1116,6 @@ mod tests {
         ConvertTransposedConv2DToConv2DPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 }

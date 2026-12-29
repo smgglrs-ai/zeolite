@@ -1535,7 +1535,7 @@ mod tests {
         ret(&mut ctx, interp_result, body);
         let mut pass = ConvertNearestToBroadcastOrStridedConcatPass;
         pass.run(&mut ctx, &PassContext::default()).unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == interp));
+        assert!(ctx.walk_block(body).contains(&interp));
 
         // LINEAR mode: neither converter's business
         let mut ctx2 = IrContext::default();
@@ -1555,7 +1555,7 @@ mod tests {
         ret(&mut ctx2, interp2_result, body2);
         let mut pass = ConvertNearestToBroadcastOrStridedConcatPass;
         pass.run(&mut ctx2, &PassContext::default()).unwrap();
-        assert!(ctx2.walk_block(body2).iter().any(|&o| o == interp2));
+        assert!(ctx2.walk_block(body2).contains(&interp2));
 
         // SEPtrs enabled + supported (the large-spatial <8-channel
         // case): the interpolate declines and survives
@@ -1583,7 +1583,7 @@ mod tests {
         let mut pass = ConvertNearestToBroadcastOrStridedConcatPass;
         pass.run(&mut ctx3, &PassContext::default()).unwrap();
         assert!(
-            ctx3.walk_block(body3).iter().any(|&o| o == interp3),
+            ctx3.walk_block(body3).contains(&interp3),
             "the SEPtrs-supported interpolate must survive"
         );
 
@@ -1613,7 +1613,7 @@ mod tests {
         let mut pass = ConvertNearestToBroadcastOrStridedConcatPass;
         pass.run(&mut ctx4, &PassContext::default()).unwrap();
         assert!(
-            !ctx4.walk_block(body4).iter().any(|&o| o == interp4),
+            !ctx4.walk_block(body4).contains(&interp4),
             "the small-spatial SEPtrs case still converts"
         );
     }

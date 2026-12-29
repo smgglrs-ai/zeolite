@@ -850,10 +850,7 @@ impl RewritePattern for ConvertMultiplyToScaleShift {
         // :605-612 — the dynamic-shape decline (DefaultHW mode: a
         // non-static output shape stays a Multiply; isHostCompileMode
         // is false at every site this substrate runs)
-        if mul_out_shape
-            .iter()
-            .any(|&d| d == crate::vpux::ir::types::DYNAMIC_DIM)
-        {
+        if mul_out_shape.contains(&crate::vpux::ir::types::DYNAMIC_DIM) {
             return Ok(false);
         }
         // :620-627

@@ -1452,7 +1452,7 @@ pub fn build_layer_blob_w(
             cursor0,
             max_data_slot,
             max_table_slot,
-            VPU_WORKSPACE_BASE + 0, // placeholder
+            VPU_WORKSPACE_BASE, // placeholder
             352 * total_invariants,
             slot_off(total_variants - 1) as usize + 224,
             cursor.get()

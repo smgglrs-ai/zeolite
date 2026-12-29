@@ -684,7 +684,7 @@ mod tests {
         SwapD2SAndScaleShiftPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == ss));
+        assert!(ctx.walk_block(body).contains(&ss));
     }
 
     /// A D2S with TWO consumers declines (hasOneUse).
@@ -759,6 +759,6 @@ mod tests {
         SwapD2SAndScaleShiftPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == ss));
+        assert!(ctx.walk_block(body).contains(&ss));
     }
 }

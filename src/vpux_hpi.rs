@@ -389,7 +389,7 @@ pub const DEFAULT_ALIGN: u64 = 64;
 
 /// vpu_cmx_info_40xx.h:19,42-44.
 pub const VPU_WORKSPACE_SIZE_40XX: u64 = 1440 * 1024;
-pub const VPU_METADATA_STORAGE_ADDR: u64 = 0x4020_0000 + (1 * 1024 + 14 * 1024);
+pub const VPU_METADATA_STORAGE_ADDR: u64 = 0x4020_0000 + (1024 + 14 * 1024);
 pub const VPU_WORKSPACE_ADDR: u64 = 0x4020_0000 + (15 * 1024 + 81 * 1024);
 
 /// BufferSpecs as used by getParsedInferenceBufferSpecs/getEntryBufferSpecs

@@ -2595,7 +2595,7 @@ mod tests {
     #[test]
     fn scratch_slice_arithmetic() {
         // ALIGN with a zero alignment must degrade to 1 (:120).
-        assert_eq!(align_up(4096, 0 + 1), 4096);
+        assert_eq!(align_up(4096, 1), 4096);
         // Typical ALIGN behavior for the shared scratch offsets.
         assert_eq!(align_up(0, 64), 0);
         assert_eq!(align_up(1, 64), 64);

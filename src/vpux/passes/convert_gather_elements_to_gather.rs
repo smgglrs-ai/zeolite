@@ -734,7 +734,7 @@ mod tests {
         ConvertGatherElementsToGatherPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @NotConvertGatherElementsToGatherAsDifferentAxis — the Tile
@@ -775,6 +775,6 @@ mod tests {
         ConvertGatherElementsToGatherPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 }

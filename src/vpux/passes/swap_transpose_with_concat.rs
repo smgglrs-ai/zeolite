@@ -367,10 +367,7 @@ mod tests {
             .run(&mut ctx, &PassContext::default())
             .unwrap();
         let ops = ctx.walk_block(body);
-        assert!(
-            !ops.iter().any(|&o| o == op),
-            "the original concat is replaced"
-        );
+        assert!(!ops.contains(&op), "the original concat is replaced");
         // the new concat: over the raw args, axis-2 offsets re-based
         let new_concat = ops
             .iter()
@@ -462,6 +459,6 @@ mod tests {
         SwapTransposeConcatPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 }

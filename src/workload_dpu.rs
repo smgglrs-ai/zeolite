@@ -1394,8 +1394,8 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
     // Sources: d0 <- invariants, d1 <- variants, d2 (tick) src+dst <- the
     // constant scratch tail, d3 <- user input (JIT), d4 <- zeros, d5 <-
     // weights, d6 <- KG table.
-    add_reloc(&mut writer, rlt_d00, 0 * 224 + 40, s_inv, 0);
-    add_reloc(&mut writer, rlt_d00, 1 * 224 + 40, s_var, 0);
+    add_reloc(&mut writer, rlt_d00, 40, s_inv, 0);
+    add_reloc(&mut writer, rlt_d00, 224 + 40, s_var, 0);
     add_reloc(&mut writer, rlt_d00, 2 * 224 + 40, s_const, 0x400);
     add_reloc(&mut writer, rlt_d00, 2 * 224 + 48, s_const, 0x400);
     add_reloc(&mut writer, rlt_d00, 4 * 224 + 40, s_const, 0x0);
@@ -1428,7 +1428,7 @@ pub fn build_dpu_blob(cfg: &DpuConfig) -> Vec<u8> {
         dma01_sec,
         outputs_symtab,
     );
-    add_reloc(&mut writer, rlt_out, 1 * 224 + 48, s_out, 0); // e1.dst <- user output
+    add_reloc(&mut writer, rlt_out, 224 + 48, s_out, 0); // e1.dst <- user output
 
     // Backend flow: size, allocate, emit, write payloads.
     writer.prepare_writer().expect("prepareWriter");

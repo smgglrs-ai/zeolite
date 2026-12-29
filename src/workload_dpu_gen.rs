@@ -2520,8 +2520,8 @@ pub fn build_dpu_blob_gen_data(
     // Sources: d0 <- invariants, d1 <- variants, d2 (tick) <- constant
     // scratch tail, d3 <- user input (JIT), d4 <- conv0 pad zeros,
     // d(5+2j) <- conv j KG data, d(6+2j) <- conv j KG table.
-    add_reloc(&mut writer, rlt_d00, 0 * 224 + 40, s_inv, 0);
-    add_reloc(&mut writer, rlt_d00, 1 * 224 + 40, s_var, 0);
+    add_reloc(&mut writer, rlt_d00, 40, s_inv, 0);
+    add_reloc(&mut writer, rlt_d00, 224 + 40, s_var, 0);
     add_reloc(
         &mut writer,
         rlt_d00,
@@ -2584,7 +2584,7 @@ pub fn build_dpu_blob_gen_data(
         dma01_sec,
         outputs_symtab,
     );
-    add_reloc(&mut writer, rlt_out, 0 * 224 + 48, s_out, 0); // e0.dst <- user output
+    add_reloc(&mut writer, rlt_out, 48, s_out, 0); // e0.dst <- user output
     let _ = rlt_d01;
 
     writer.prepare_writer().expect("prepareWriter");
@@ -2632,7 +2632,7 @@ mod tests {
         let spec = DpuConvSpec::golden();
         let plan = DpuCmxPlan::golden();
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 1_u64,
+            own_variant_addr: plan.variant_addr + 224,
             inv_idx: 1, // the conv is invariant[1] (the eltwise is [0])
             workload_id: 1,
             wait_mask_lo: 0x4,  // b2: weights + act ready
@@ -2666,7 +2666,7 @@ mod tests {
         let spec = DpuConvSpec::golden();
         let plan = DpuCmxPlan::golden();
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 1_u64,
+            own_variant_addr: plan.variant_addr + 224,
             inv_idx: 1,
             workload_id: 1,
             wait_mask_lo: 0x4,
@@ -2702,7 +2702,7 @@ mod tests {
         let mut spec = DpuConvSpec::second();
         let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 0_u64,
+            own_variant_addr: plan.variant_addr,
             inv_idx: 0,
             workload_id: 0,
             wait_mask_lo: 0x2,
@@ -2966,7 +2966,7 @@ mod tests {
         assert_eq!(tb0, 0);
         assert_eq!(tb1, 0);
         assert_eq!(ws0, 16 | (249 << 14));
-        assert_eq!(ws1, 16 | (0 << 14) | (1 << 17) | (1 << 20) | (1 << 23));
+        assert_eq!(ws1, 16 | (1 << 17) | (1 << 20) | (1 << 23));
         assert_eq!(te0, 247 | (15 << 13));
         assert_eq!(te1, 15);
         // The plan sizes the FULL output (the slabs write disjoint rows
@@ -2988,7 +2988,7 @@ mod tests {
 
         let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 0_u64,
+            own_variant_addr: plan.variant_addr,
             inv_idx: 0,
             workload_id: 0,
             wait_mask_lo: 0x2,
@@ -3156,7 +3156,7 @@ mod tests {
         assert_eq!(f(out[0]), 352.0);
         // out(1,1): full 3x3 window, values (r*8+c+1) for r,c in 0..2:
         // 1,2,3 / 9,10,11 / 17,18,19 = 90; x 16 channels = 1440.
-        assert_eq!(f(out[(1 * 8 + 1) * 16]), 1440.0);
+        assert_eq!(f(out[(8 + 1) * 16]), 1440.0);
     }
 
     // Structural round-trip of the generated blob (second shape).
@@ -3174,7 +3174,7 @@ mod tests {
         assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352);
         assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224);
         assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 7 * 224);
-        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 1 * 224);
+        assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 224);
         assert_eq!(
             elf.find("program.managedBarrier").unwrap().data.len(),
             4 * 24
@@ -3252,7 +3252,7 @@ mod tests {
             };
             let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
             let task = DpuTaskCfg {
-                own_variant_addr: plan.variant_addr + 224 * 0_u64,
+                own_variant_addr: plan.variant_addr,
                 inv_idx: 0,
                 workload_id: 0,
                 wait_mask_lo: 0x2,

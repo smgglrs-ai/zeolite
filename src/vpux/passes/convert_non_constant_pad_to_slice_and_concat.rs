@@ -546,6 +546,6 @@ mod tests {
 
         let mut pass = ConvertNonConstantPadToSliceAndConcatPass;
         pass.run(&mut ctx, &PassContext::default()).unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == pad_op));
+        assert!(ctx.walk_block(body).contains(&pad_op));
     }
 }

@@ -272,7 +272,7 @@ mod tests {
         ConvertSpace2DepthLayerPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @convertSpaceToDepth_BLOCKS_FIRST (the 37XX file's form — the

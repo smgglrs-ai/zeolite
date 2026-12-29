@@ -475,14 +475,11 @@ fn the_m4_fire_analysis_report() {
     // ConvertAsyncOpsToTasks ran (the report's ran list), the loud-gap
     // set unchanged (the DPU-form members stay loud).
     let (_ctx, _stop, _skipped, report) = m4_tail_state();
-    assert!(report
-        .ran
-        .iter()
-        .any(|m| *m == "VPUIP.ConvertAsyncOpsToTasks"));
-    assert!(report.ran.iter().any(|m| *m == "VPUIP.AddStartBarrier"));
+    assert!(report.ran.contains(&"VPUIP.ConvertAsyncOpsToTasks"));
+    assert!(report.ran.contains(&"VPUIP.AddStartBarrier"));
     // FeasibleAllocation is TRANSLATED now (stage-26-gate:
     // the corpus-scoped CMX workspace allocation); it must RUN, not gap
-    assert!(report.ran.iter().any(|m| *m == "VPUIP.FeasibleAllocation"));
+    assert!(report.ran.contains(&"VPUIP.FeasibleAllocation"));
 }
 
 /// 3. rope + gqa-rot cross the tail too (the other NCE-free entries).

@@ -1016,7 +1016,7 @@ mod tests {
         ret(&mut ctx, pad_result, body);
         let mut pass = ConvertPadToConcatPass;
         pass.run(&mut ctx, &PassContext::default()).unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == pad_op));
+        assert!(ctx.walk_block(body).contains(&pad_op));
 
         // missing pads attrs: the operand-carried pads are not this
         // pass's arm — decline
@@ -1039,7 +1039,7 @@ mod tests {
         ret(&mut ctx2, pad2_result, body2);
         let mut pass = ConvertPadToConcatPass;
         pass.run(&mut ctx2, &PassContext::default()).unwrap();
-        assert!(ctx2.walk_block(body2).iter().any(|&o| o == pad2));
+        assert!(ctx2.walk_block(body2).contains(&pad2));
 
         // missing pad_value_attr: VPUX_THROW_UNLESS (:91-93)
         let mut ctx3 = IrContext::default();

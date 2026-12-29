@@ -1887,7 +1887,7 @@ mod tests {
         ret(&mut ctx, interp_result, body);
         let mut pass = ConvertBilinearToStridedConcatAndConvPass;
         pass.run(&mut ctx, &PassContext::default()).unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == interp));
+        assert!(ctx.walk_block(body).contains(&interp));
 
         // the 1x1 runtime fast path
         let mut ctx2 = IrContext::default();
@@ -1904,7 +1904,7 @@ mod tests {
         ret(&mut ctx2, interp2_result, body2);
         let mut pass = ConvertBilinearToStridedConcatAndConvPass;
         pass.run(&mut ctx2, &PassContext::default()).unwrap();
-        assert!(ctx2.walk_block(body2).iter().any(|&o| o == interp2));
+        assert!(ctx2.walk_block(body2).contains(&interp2));
 
         // the non-integer scaler (200/80): the SmallChannel gate's
         // accuracy decline
@@ -1922,7 +1922,7 @@ mod tests {
         ret(&mut ctx3, interp3_result, body3);
         let mut pass = ConvertBilinearToStridedConcatAndConvPass;
         pass.run(&mut ctx3, &PassContext::default()).unwrap();
-        assert!(ctx3.walk_block(body3).iter().any(|&o| o == interp3));
+        assert!(ctx3.walk_block(body3).contains(&interp3));
 
         // channel >= 8 keeps the SEP-interp path in the SmallChannel
         // sweep (and the main sweep's alignment gate lets it through

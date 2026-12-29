@@ -1587,8 +1587,8 @@ pub fn build_dpu_mm_blob_probe(
     for i in 0..(dma00.len() - 1) as u64 {
         add_reloc(&mut writer, rlt_d00, i * 224, s_dma00, (i + 1) * 224);
     }
-    add_reloc(&mut writer, rlt_d00, 0 * 224 + 40, s_inv, 0);
-    add_reloc(&mut writer, rlt_d00, 1 * 224 + 40, s_var, 0);
+    add_reloc(&mut writer, rlt_d00, 40, s_inv, 0);
+    add_reloc(&mut writer, rlt_d00, 224 + 40, s_var, 0);
     add_reloc(
         &mut writer,
         rlt_d00,
@@ -1643,7 +1643,7 @@ pub fn build_dpu_mm_blob_probe(
         dma01_sec,
         outputs_symtab,
     );
-    add_reloc(&mut writer, rlt_out, 0 * 224 + 48, s_out, 0);
+    add_reloc(&mut writer, rlt_out, 48, s_out, 0);
 
     writer.prepare_writer().expect("prepareWriter");
     let mut blob = vec![0u8; writer.get_total_size()];

@@ -1901,7 +1901,7 @@ mod tests {
         ConvertGroupConvToConvPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @ConvertGroupConvToMultiConvDueToNonConstWeights — the

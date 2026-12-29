@@ -1385,7 +1385,7 @@ mod tests {
         LegalizeDilatedConvolutionPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == conv));
+        assert!(ctx.walk_block(body).contains(&conv));
     }
 
     /// The bias partition: the FIRST sub-conv carries the original
@@ -1542,7 +1542,7 @@ mod tests {
             .unwrap();
         // the SE model claims it (the symmetric dilation/pad window,
         // the shrunk pads 1 <= KY/2) — the op stays
-        assert!(ctx.walk_block(body).iter().any(|&o| o == conv));
+        assert!(ctx.walk_block(body).contains(&conv));
 
         // WITHOUT the option the same op converts
         let mut ctx2 = IrContext::default();
@@ -1588,7 +1588,7 @@ mod tests {
         LegalizeDilatedConvolutionPass
             .run(&mut ctx2, &PassContext::default())
             .unwrap();
-        assert!(!ctx2.walk_block(body2).iter().any(|&o| o == conv2));
+        assert!(!ctx2.walk_block(body2).contains(&conv2));
     }
 
     /// The single-pixel W=1 alignment fallback: a 1-wide input forces

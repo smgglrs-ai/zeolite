@@ -284,7 +284,7 @@ fn the_rope_fused_and_fetched_geometry() {
     // the DMA lists: 6 (DDR: the fetch pair + SyncDMA + 3 io) + 1 (the
     // fused result on the CMX channel)
     assert_eq!(sections.dma_lists[0].data.len(), 6 * 224);
-    assert_eq!(sections.dma_lists[1].data.len(), 1 * 224);
+    assert_eq!(sections.dma_lists[1].data.len(), 224);
     // the fetch pair: the golden's widths + dsts (the task locations)
     let w = |i: usize| {
         u32::from_le_bytes(
@@ -333,7 +333,7 @@ fn the_m4_fused_and_fetched_geometry() {
     let ctx = run_chain("zattn-m4");
     let sections = zeolite::vpux::elf_out::task_sections::emit_task_sections(&ctx).unwrap();
     assert_eq!(sections.dma_lists[0].data.len(), 5 * 224);
-    assert_eq!(sections.dma_lists[1].data.len(), 1 * 224);
+    assert_eq!(sections.dma_lists[1].data.len(), 224);
     let w = |i: usize| {
         u32::from_le_bytes(
             sections.dma_lists[0].data[i * 224 + 24..i * 224 + 28]

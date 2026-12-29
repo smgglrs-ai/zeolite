@@ -487,9 +487,9 @@ mod tests {
     // DRM_IVPU_BO_* values.
     #[test]
     fn bo_type_flag_values() {
-        assert_eq!(BoType::CACHED_FW.bits(), 0x0 | 0x2);
-        assert_eq!(BoType::CACHED_SHAVE.bits(), 0x0 | 0x2 | 0x1);
-        assert_eq!(BoType::CACHED_DMA.bits(), 0x0 | 0x2 | 0x4);
+        assert_eq!(BoType::CACHED_FW.bits(), 0x2);
+        assert_eq!(BoType::CACHED_SHAVE.bits(), 0x2 | 0x1);
+        assert_eq!(BoType::CACHED_DMA.bits(), 0x2 | 0x4);
         assert_eq!(BoType::CACHED_DMA_UNMAPPABLE.bits(), 0x4);
         assert_eq!(BoType::CACHED_DMA_UNMAPPABLE_READ_ONLY.bits(), 0x4 | 0x8);
         assert_eq!(BoType::UNCACHED_FW.bits(), 0x1_0000);

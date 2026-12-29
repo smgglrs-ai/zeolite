@@ -217,7 +217,7 @@ fn the_rope_dma_descriptors_match_the_golden_form() {
     let golden_list0 = &elf.find("task.dma.0.0").unwrap().data;
     let golden_list1 = &elf.find("task.dma.0.1").unwrap().data;
     assert_eq!(golden_list0.len(), 6 * 224);
-    assert_eq!(golden_list1.len(), 1 * 224);
+    assert_eq!(golden_list1.len(), 224);
 
     // our chain: the DDR-channel list [Fetch, Fetch, SyncDMA, input,
     // cos, sin] + the CMX-channel list [the FUSED result DMA] — THE
@@ -228,7 +228,7 @@ fn the_rope_dma_descriptors_match_the_golden_form() {
     assert_eq!(ours0.list, 0);
     assert_eq!(ours1.list, 1);
     assert_eq!(ours0.data.len(), 6 * 224, "Fetch + Fetch + SyncDMA + 3 io");
-    assert_eq!(ours1.data.len(), 1 * 224, "the fused result DMA");
+    assert_eq!(ours1.data.len(), 224, "the fused result DMA");
 
     // every descriptor vs the golden counterpart: widths, cfg, masks,
     // pads, and the fetch dsts EXACT
@@ -495,7 +495,7 @@ fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
         5 * 224,
         "Fetch + Fetch + SyncDMA + input + weights (the SW form)"
     );
-    assert_eq!(sections.dma_lists[1].data.len(), 1 * 224);
+    assert_eq!(sections.dma_lists[1].data.len(), 224);
     assert_eq!(sections.work_items.len(), 3 * 64);
     assert_eq!(sections.work_items[8], 1, "wi[0] is a DMA work item");
     assert_eq!(sections.work_items[64 + 8], 1, "wi[1] is a DMA work item");
@@ -525,7 +525,7 @@ fn the_m4_dma_descriptors_match_where_the_forms_overlap() {
     let blob = std::fs::read(corpus_dir().join("zattn-m4.blob")).expect("golden");
     let elf = zeolite::elf::ElfFile::parse(&blob).expect("reader");
     assert_eq!(elf.find("task.dma.0.0").unwrap().data.len(), 5 * 224);
-    assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 1 * 224);
+    assert_eq!(elf.find("task.dma.0.1").unwrap().data.len(), 224);
     assert_eq!(elf.find("program.workItem").unwrap().data.len(), 3 * 64);
     assert_eq!(elf.find("task.dpu.invariant.0.0").unwrap().data.len(), 352);
     assert_eq!(elf.find("task.dpu.variant.0.0").unwrap().data.len(), 224);

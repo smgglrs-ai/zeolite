@@ -258,8 +258,7 @@ mod tests {
         // W[o][i][y][x] = o*16+i*4+y*2+x; NCE position of (o=1, y=1, x=0,
         // i=2) = 16*1 + 4*2 + 2 = 26.
         let bits = u16::from_le_bytes(t.swizzled_data[52..54].try_into().unwrap());
-        let expect =
-            crate::workload_dpu::f32_to_f16_bits_generic_pub((1 * 16 + 2 * 4 + 1 * 2 + 0) as f32);
+        let expect = crate::workload_dpu::f32_to_f16_bits_generic_pub((16 + 2 * 4 + 2) as f32);
         assert_eq!(bits, expect);
         // Negative / fractional values survive the f16 conversion.
         // Conv [o=2, i=2, kh=1, kw=2] (8 elements, OIYX flat order

@@ -303,7 +303,7 @@ fn queue_sort_key(kind: &WiKind, queue: &TaskQueueType) -> (u8, i64, i64) {
         WiKind::Shv => {
             // the SHV queue id encodes list*numTiles + tile (1 tile:
             // shave.cpp:15)
-            (1, queue.id % 1, queue.id / 1)
+            (1, queue.id % 1, queue.id)
         }
         WiKind::Dma { list } => (2, 0, *list as i64),
     }

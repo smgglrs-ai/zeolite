@@ -23,7 +23,7 @@ use crate::elf::*;
 pub const NPU4000_CMX_PER_TILE: u32 = 1_473_536;
 /// Reserved CMX per tile (VPUASM/utils.cpp setResourceRequirement: 2 x
 /// CMX_SHAVE_STACK_SIZE (7K) + HW_RESERVED_CMX (1K) + CMX_METADATA_SIZE (81K)).
-pub const NPU4000_RESERVED_CMX: u32 = 2 * 7 * 1024 + 1 * 1024 + 81 * 1024;
+pub const NPU4000_RESERVED_CMX: u32 = 2 * 7 * 1024 + 1024 + 81 * 1024;
 /// nn_slice_length = available CMX - reserved (utils.cpp:134-146).
 pub const NPU4000_NN_SLICE_LENGTH: u32 = NPU4000_CMX_PER_TILE - NPU4000_RESERVED_CMX;
 /// nn_slice_count = the tile-executor count (VPUIP::getNumTilesUsed —

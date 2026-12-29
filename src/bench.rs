@@ -286,7 +286,7 @@ fn bench_dma(ctx: &Arc<VpuDeviceContext>, json: &mut JsonLog) {
     let mut queue = make_queue(ctx);
     let mut sizes: Vec<usize> = (12..=24).map(|p| 1usize << p).collect(); // 4 KB .. 16 MB
     sizes.push(96 * 1024); // interesting point between the powers of two
-    sizes.push(3 * 1 << 20); // 3 MB
+    sizes.push(3 << 20); // 3 MB
     sizes.sort();
 
     let mut rows_json: Vec<String> = Vec::new();

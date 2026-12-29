@@ -983,7 +983,7 @@ mod tests {
         ConvertSubtractToAddPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @NotConvertSubtractWithInputNeedsExpansion — the
@@ -1019,7 +1019,7 @@ mod tests {
         ConvertSubtractToAddPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == op));
+        assert!(ctx.walk_block(body).contains(&op));
     }
 
     /// @ConvertSubtractWithConstantMultiplyInput — Scenario 4: the

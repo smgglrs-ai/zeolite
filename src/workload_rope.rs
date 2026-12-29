@@ -880,7 +880,7 @@ pub fn build_rope_blob(spec: &RopeSpec) -> Vec<u8> {
         dma01_sec,
         outputs_symtab,
     );
-    add_reloc(&mut writer, rlt_out, 0 * 224 + 48, s_out, 0);
+    add_reloc(&mut writer, rlt_out, 48, s_out, 0);
 
     writer.prepare_writer().expect("prepareWriter");
     let mut blob = vec![0u8; writer.get_total_size()];

@@ -396,7 +396,7 @@ mod tests {
         SwapPadLayerPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == transpose));
+        assert!(ctx.walk_block(body).contains(&transpose));
     }
 
     /// A Pad with OPERAND pads (no pads_*_attr) declines — extractPads
@@ -457,6 +457,6 @@ mod tests {
         SwapPadLayerPass
             .run(&mut ctx, &PassContext::default())
             .unwrap();
-        assert!(ctx.walk_block(body).iter().any(|&o| o == transpose));
+        assert!(ctx.walk_block(body).contains(&transpose));
     }
 }

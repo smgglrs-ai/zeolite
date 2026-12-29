@@ -722,7 +722,7 @@ mod tests {
             .run(&mut ctx, &PassContext::default())
             .unwrap();
         let ops = ctx.walk_block(body);
-        assert!(!ops.iter().any(|&o| o == op));
+        assert!(!ops.contains(&op));
         let interp = ops
             .iter()
             .copied()
@@ -824,7 +824,7 @@ mod tests {
             .run(&mut ctx, &PassContext::default())
             .unwrap();
         let ops = ctx.walk_block(body);
-        assert!(!ops.iter().any(|&o| o == roll));
+        assert!(!ops.contains(&roll));
         // tail [59..64) size 5, head [0..59), concat at axis 1 with
         // the head offset 5
         let concat = ops
