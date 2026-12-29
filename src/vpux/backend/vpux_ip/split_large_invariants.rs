@@ -24,11 +24,11 @@
 //! HW_DPU_PROFILING_BUFFER_SIZE / HW_DPU_PROFILING_SIZE_BYTES_40XX
 //! = 1024 / 32 = **16** (utils.hpp:44-45; the static_assert pins
 //! >= 16). The `maxVariantCount` OPTION overrides it — the golden
-//! compile runs `--options ''` (no override), so 16 is the operative
-//! value. getNumVariants (nce_cluster_task.cpp:296-300) counts ALL
-//! ops of the variants region's front block; keepOnlyVariantChunk
-//! (:100-110) filters by DPUTask INDEX (llvm::to_vector of
-//! getOps<DPUTaskOp> in order, erasing outside [begin, end)).
+//! > compile runs `--options ''` (no override), so 16 is the operative
+//! > value. getNumVariants (nce_cluster_task.cpp:296-300) counts ALL
+//! > ops of the variants region's front block; keepOnlyVariantChunk
+//! > (:100-110) filters by DPUTask INDEX (llvm::to_vector of
+//! > getOps<DPUTaskOp> in order, erasing outside [begin, end)).
 //!
 //! Substrate notes: the variants region is the NCEClusterTask's
 //! regions[0] (the `SizedRegion<1>:$variants` of ops.td —

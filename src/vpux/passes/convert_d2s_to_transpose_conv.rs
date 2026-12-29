@@ -29,7 +29,7 @@
 //!    :24-53, translated 1:1): blockSize >= 4 declines ("Better to map
 //!    larger block size to DMA"), BLOCKS_FIRST declines, inputChannels
 //!    > BENEFICIAL_INPUT_CHANNEL_MAX (256) declines. seOpsEnabled is
-//!    ignored on 40XX (the `const bool` parameter);
+//!    > ignored on 40XX (the `const bool` parameter);
 //!  - the match gates (:227-244): blockSize <= 0, padded_channels
 //!    (E#109929), C % blockSize² != 0;
 //!  - convertDepthFirstOp (:128-200): the u8/i8 decline (E#109658),

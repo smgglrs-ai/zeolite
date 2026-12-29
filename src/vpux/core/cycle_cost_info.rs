@@ -46,7 +46,7 @@ impl CycleCostInfo {
 
     /// cycle_cost_info.cpp:29-47 updateAndStoreInvalidCostCycles — costs
     /// >= INVALID_COST_BASE (or NO_COST) are counted, attributed to the
-    /// layer, and replaced by UNIT_COST.
+    /// > layer, and replaced by UNIT_COST.
     pub fn update_and_store_invalid_cost_cycles(
         &mut self,
         cycle_cost: &mut u64,
