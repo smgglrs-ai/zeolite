@@ -364,7 +364,8 @@ fn the_wlm_sections_are_byte_identical_to_the_golden() {
     // (the wave-12 named dependency — see the enqueue test note); rope
     // carries the byte gate. m4 re-enters when the conv bufferize
     // pattern lands and the DPU-chain form is rebuilt.
-    for entry in ["zattn-rope"] {
+    {
+        let entry = "zattn-rope";
         let (ctx, _, _, _) = run_chain(entry);
         let blob = std::fs::read(corpus_dir().join(format!("{entry}.blob"))).expect("golden");
         let elf = zeolite::elf::ElfFile::parse(&blob).expect("the 1:1 reader");

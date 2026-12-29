@@ -1177,7 +1177,7 @@ mod tests {
             let _ = ret;
             (conv, ())
         };
-        let _ = run_args;
+        run_args;
         bufferize_nce_convolution(&mut ctx, task, &PassContext::default()).unwrap();
         let ops = ctx.walk_block(body);
         let t = ops

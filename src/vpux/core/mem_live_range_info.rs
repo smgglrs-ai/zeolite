@@ -102,7 +102,7 @@ pub fn get_inputs_sanitized(ctx: &IrContext, layer: OpId) -> Vec<ValueId> {
             let seg = nce_segment_offsets(ctx, layer);
             let parent_output = seg.get(17).and_then(|&o| operands.get(o).copied());
             let parent_output_sp = seg.get(18).and_then(|&o| operands.get(o).copied());
-            let input = seg.get(0).and_then(|&o| operands.get(o).copied());
+            let input = seg.first().and_then(|&o| operands.get(o).copied());
             let input_sp = seg.get(1).and_then(|&o| operands.get(o).copied());
             let weights = seg.get(3).and_then(|&o| operands.get(o).copied());
             let weights_sp = seg.get(4).and_then(|&o| operands.get(o).copied());

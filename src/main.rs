@@ -967,7 +967,7 @@ fn main() {
             };
             // ZEOLITE_DPU_GEN_SZ=HxW: probe another input geometry with
             // the same conv (the workload-extent probes of stage11-tiling).
-            if let Some(sz) = std::env::var("ZEOLITE_DPU_GEN_SZ").ok() {
+            if let Ok(sz) = std::env::var("ZEOLITE_DPU_GEN_SZ") {
                 let parts: Vec<&str> = sz.split('x').collect();
                 if parts.len() == 2 {
                     if let (Some(h), Some(w)) = (

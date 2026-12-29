@@ -203,16 +203,12 @@ jobs:
           -A clippy::explicit_counter_loop
           -A clippy::for_kv_map
           -A clippy::format_in_format_args
-          -A clippy::get_first
           -A clippy::if_same_then_else
           -A clippy::implicit_saturating_sub
           -A clippy::int_plus_one
           -A clippy::iter_cloned_collect
           -A clippy::iter_kv_map
           -A clippy::iter_next_slice
-          -A clippy::len_zero
-          -A clippy::let_and_return
-          -A clippy::let_unit_value
           -A clippy::manual_checked_ops
           -A clippy::manual_clamp
           -A clippy::manual_find
@@ -224,7 +220,6 @@ jobs:
           -A clippy::map_clone
           -A clippy::map_flatten
           -A clippy::map_identity
-          -A clippy::match_result_ok
           -A clippy::match_single_binding
           -A clippy::mut_range_bound
           -A clippy::needless_bool
@@ -245,7 +240,6 @@ jobs:
           -A clippy::redundant_slicing
           -A clippy::same_item_push
           -A clippy::should_implement_trait
-          -A clippy::single_element_loop
           -A clippy::slow_vector_initialization
           -A clippy::some_filter
           -A clippy::to_string_in_format_args
@@ -258,8 +252,6 @@ jobs:
           -A clippy::unusual_byte_groupings
           -A clippy::useless_borrows_in_formatting
           -A clippy::useless_conversion
-          -A clippy::useless_format
-          -A clippy::while_let_loop
           -A clippy::zero_repeat_side_effects
       - name: Clippy (tools/zeolite-l0)
         # The path-dep zeolite lib recompiles with DEFAULT lint levels

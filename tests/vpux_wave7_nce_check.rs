@@ -487,7 +487,8 @@ fn zdec2_and_mnist_cross_the_recorded_blockers() {
         let mut post = post;
         post.remove("VPU.GroupSparseTensor");
         let mut want_inv = pre.clone();
-        for dead in ["const.Declare"] {
+        {
+            let dead = "const.Declare";
             post.remove(dead);
             want_inv.remove(dead);
         }

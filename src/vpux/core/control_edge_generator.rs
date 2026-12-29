@@ -335,7 +335,7 @@ impl DisjointIntervalSet {
         // interval covering ibeg)
         let mut start_key = (ibeg, LEFT_END);
         let keys: Vec<(usize, u8)> = self.tree.keys().copied().collect();
-        if let Some(pos) = keys.binary_search(&start_key).ok() {
+        if let Ok(pos) = keys.binary_search(&start_key) {
             start_key = keys[pos];
         } else if let Some(pos) = keys.binary_search(&start_key).err() {
             // first key > start_key

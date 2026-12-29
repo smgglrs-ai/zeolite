@@ -55,9 +55,7 @@ fn check_no_unbounded_allocation(
         if ty.shape.0.iter().any(|&d| d < 0) {
             return Err(PassError {
                 pass: PASS,
-                message: format!(
-                    "cannot allocate a buffer of unbounded dynamic shape (static_allocation.cpp:239-246)"
-                ),
+                message: "cannot allocate a buffer of unbounded dynamic shape (static_allocation.cpp:239-246)".to_string(),
             });
         }
     }

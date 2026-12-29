@@ -72,7 +72,9 @@ pub fn emit_platform_info() -> Vec<u8> {
 /// reference compiler 8.5, platform 4000, 1 tile, elf ABI 1.2.2, MI
 /// 11.4.10.
 pub fn emit_compatibility_string() -> Vec<u8> {
-    format!("compiler=8.5;npu=4000;t=1;elf=1.2.2;mi=11.4.10\0").into_bytes()
+    "compiler=8.5;npu=4000;t=1;elf=1.2.2;mi=11.4.10\0"
+        .to_string()
+        .into_bytes()
 }
 
 /// info.compiler.hash — the 4-u64 header + the reference-build git

@@ -449,7 +449,8 @@ fn handle_constant_input(
     );
     rw.ctx.op_mut(negative_mul).loc =
         Some(crate::vpux::dialect::ie::take_op_loc(rw.ctx, mul_op, "neg"));
-    for key in ["auto_broadcast"] {
+    {
+        let key = "auto_broadcast";
         if let Some(a) = rw.ctx.get_attr(mul_op, key).cloned() {
             rw.ctx.set_attr(negative_mul, key, a);
         }
@@ -462,7 +463,8 @@ fn handle_constant_input(
         vec![add_ty],
     );
     rw.ctx.op_mut(add).loc = Some(append_loc_str(sub_op_loc, "as_add"));
-    for key in ["auto_broadcast"] {
+    {
+        let key = "auto_broadcast";
         if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
             rw.ctx.set_attr(add, key, a);
         }
@@ -734,7 +736,8 @@ impl RewritePattern for ConvertSubtractToDWConvAdd {
             vec![add_ty],
         );
         rw.ctx.op_mut(add).loc = Some(append_loc_str(&sub_op_loc, "add_out"));
-        for key in ["auto_broadcast"] {
+        {
+            let key = "auto_broadcast";
             if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
                 rw.ctx.set_attr(add, key, a);
             }

@@ -160,7 +160,8 @@ fn is_supported_post_op(ctx: &IrContext, main_op: OpId, post_op: &PostOpAttr) ->
 /// intersection + isSupportedClampProperties) are LOUD — no IE.Clamp
 /// exists on the corpus.
 fn get_fused_clamp(ctx: &IrContext, producer: OpId) -> Result<Option<Attribute>, String> {
-    for key in ["clamp"] {
+    {
+        let key = "clamp";
         if ctx.get_attr(producer, key).is_some() {
             return Err(
                 "fuse-activation-ops: the clamp-fusion machinery (ops_interfaces.cpp:\

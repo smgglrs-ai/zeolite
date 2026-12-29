@@ -505,12 +505,11 @@ fn conv_c_tiling_with(ctx: &mut IrContext, op: OpId, divisors: Vec<i64>) -> Resu
     if strides.iter().any(|&s| s != 1) || pad.iter().any(|&p| p != 0) {
         return Err(PassError {
             pass: PASS,
-            message: format!(
-                "a strided/padded NCE.Convolution needs tiling — \
+            message: "a strided/padded NCE.Convolution needs tiling — \
                  backInferConvTile's window arithmetic (a corpus firing \
                  form does not exist; the LLM FFN/lm_head convs are \
                  1x1/stride-1/unpadded)"
-            ),
+                .to_string(),
         });
     }
     let out_c = act_channel_dim(ctx.value_type(ctx.op(op).results[0]).shape.raw().len())?;

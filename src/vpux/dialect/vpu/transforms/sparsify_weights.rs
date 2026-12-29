@@ -315,7 +315,7 @@ fn try_to_sparsify(ctx: &mut IrContext, nce_op: OpId, weights_op: OpId) -> Resul
                 OpName::new("const", "Declare"),
                 vec![],
                 vec![sparsified_ty],
-                Some(format!("{loc}")),
+                Some(loc.to_string()),
                 InsertPos::Before(weights_op),
             );
             ctx.set_attr(
@@ -341,7 +341,7 @@ fn try_to_sparsify(ctx: &mut IrContext, nce_op: OpId, weights_op: OpId) -> Resul
                 OpName::new("const", "Declare"),
                 vec![],
                 vec![map_ty],
-                Some(format!("{loc}")),
+                Some(loc.to_string()),
                 InsertPos::Before(weights_op),
             );
             ctx.set_attr(map_const, "content", Attribute::Bytes(sparsity_map.into()));

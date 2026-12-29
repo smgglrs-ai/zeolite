@@ -353,10 +353,7 @@ fn get_tiled_sibling_ops(
         // :1056-1061 — walk the copy's input through view-likes
         let orig_input = ctx.op(copy_op).operands[0];
         let mut input = orig_input;
-        loop {
-            let Some(def) = ctx.defining_op(input) else {
-                break;
-            };
+        while let Some(def) = ctx.defining_op(input) {
             let n = &ctx.op(def).name;
             if n.dialect == "VPUIP" && (n.op == "GenericReshape" || n.op == "PermuteCast") {
                 input = ctx.op(def).operands[0];
@@ -1320,10 +1317,7 @@ fn check_dynamic_dequant_conv_vf(ctx: &IrContext, op: OpId) -> bool {
     }
     // :625-629 — walk through the view-like ops
     let mut current: Option<OpId> = Some(op);
-    loop {
-        let Some(c) = current else {
-            break;
-        };
+    while let Some(c) = current {
         let n = ctx.op(c).name.clone();
         let is_vl = n.dialect == "VPUIP"
             && (n.op == "GenericReshape" || n.op == "PermuteCast" || n.op == "ConcatView");

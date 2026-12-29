@@ -36,7 +36,7 @@ pub use gqa_stages::stages;
 fn bar_loc(ctx: &zeolite::vpux::ir::IrContext, v: zeolite::vpux::ir::ValueId) -> String {
     match ctx.value(v).def {
         zeolite::vpux::ir::ValueDef::OpResult { op, .. } => {
-            format!("{}", ctx.op(op).loc.clone().unwrap_or_default())
+            ctx.op(op).loc.clone().unwrap_or_default().to_string()
         }
         _ => "?".into(),
     }

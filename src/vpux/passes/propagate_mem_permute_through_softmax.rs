@@ -105,7 +105,8 @@ pub fn parse_order_attr(a: &Attribute) -> Option<DimsOrder> {
 /// DimsOrder::fromName — the canonical spellings (dims_order.cpp:324+).
 fn dims_order_from_name(name: &str) -> Option<DimsOrder> {
     use DimsOrder as D;
-    let known = Some(match name {
+
+    Some(match name {
         "C" => D::C,
         "NC" => D::NC,
         "CN" => D::CN,
@@ -133,8 +134,7 @@ fn dims_order_from_name(name: &str) -> Option<DimsOrder> {
         "NCDHW" => D::NCDHW,
         "NDHWC" => D::NDHWC,
         _ => return dims_order_from_letters(name),
-    });
-    known
+    })
 }
 
 /// The general letter-name fallback — the reference spells orders by

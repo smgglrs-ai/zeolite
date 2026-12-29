@@ -389,7 +389,7 @@ impl Pass for AddStartBarrierPass {
                         .map(|idx| barrier_info.get_task_op_at_index(module, idx as usize));
                     let needs_consumer_sync = match first_dma_op {
                         None => true,
-                        Some(op) => task_barrier_segments(module, op).0.len() > 0,
+                        Some(op) => !task_barrier_segments(module, op).0.is_empty(),
                     };
                     let mut anchor_task = first_dma_op;
                     if needs_consumer_sync {

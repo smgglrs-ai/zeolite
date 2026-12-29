@@ -3608,7 +3608,7 @@ fn generate_elem_aliases(
     // resolve an attr's type spelling (dstElemType) to its QuantizedType
     let resolve = |text: &str| -> Option<std::rc::Rc<crate::vpux::ir::types::QuantizedType>> {
         let t = text.trim().trim_start_matches('!');
-        if let Some(q) = crate::vpux::ir::types::parse_quantized_type(t).ok() {
+        if let Ok(q) = crate::vpux::ir::types::parse_quantized_type(t) {
             return Some(std::rc::Rc::new(q));
         }
         split

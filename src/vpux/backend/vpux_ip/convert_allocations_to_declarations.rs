@@ -70,9 +70,9 @@ pub fn convert_allocations_to_declarations(
             .and_then(|a| a.as_int())
             .ok_or_else(|| PassError {
                 pass: PASS,
-                message: format!(
+                message:
                     "StaticAlloc without the 'offset' attr (the .td:29-33 matcher requires it)"
-                ),
+                        .to_string(),
             })?;
         let section = match ty.mem_kind {
             MemoryKind::DDR => "DDR",

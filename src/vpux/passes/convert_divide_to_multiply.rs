@@ -421,7 +421,8 @@ fn divide_to_multiply(
     );
     let loc = rw.ctx.op(divide).loc.clone().unwrap_or_default();
     rw.ctx.op_mut(multiply).loc = Some(append_loc_str(&loc, "as_mul"));
-    for key in ["auto_broadcast"] {
+    {
+        let key = "auto_broadcast";
         if let Some(a) = rw.ctx.get_attr(divide, key).cloned() {
             rw.ctx.set_attr(multiply, key, a);
         }
@@ -788,7 +789,8 @@ fn replace_with_new_dequantize_op(
         vec![out_ty],
     );
     rw.ctx.op_mut(new_dq).loc = rw.ctx.op(dq).loc.clone();
-    for key in ["dst_elem_type"] {
+    {
+        let key = "dst_elem_type";
         if let Some(a) = rw.ctx.get_attr(dq, key).cloned() {
             rw.ctx.set_attr(new_dq, key, a);
         }
@@ -957,7 +959,8 @@ impl RewritePattern for NonConstDivisorRewriter {
             vec![rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone()],
         );
         rw.ctx.op_mut(multiply).loc = Some(take_op_loc(rw.ctx, op, "multiply"));
-        for key in ["auto_broadcast"] {
+        {
+            let key = "auto_broadcast";
             if let Some(a) = rw.ctx.get_attr(op, key).cloned() {
                 rw.ctx.set_attr(multiply, key, a);
             }

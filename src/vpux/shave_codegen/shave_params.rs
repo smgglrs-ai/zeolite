@@ -284,7 +284,7 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
             }
         }
     }
-    let _ = group_marker();
+    group_marker();
     fn group_marker() {}
     // NO per-chunk tail: KernelParamsOp::serializeCached
     // (kernel_params.cpp:24-44) appends ONLY the params struct + the

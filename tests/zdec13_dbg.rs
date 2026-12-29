@@ -183,8 +183,8 @@ fn zdec13_op_order_per_stage() {
     for mut s in stages.drain(..) {
         let name = {
             // the stage number + a short tag from the pass name
-            let full = s.name();
-            full
+
+            s.name()
         };
         let tag = name.replace('.', "_");
         s.run(&mut ctx, &pc).unwrap();

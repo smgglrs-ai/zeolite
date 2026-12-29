@@ -253,7 +253,7 @@ fn def_chain(ctx: &IrContext, v: zeolite::vpux::ir::ValueId) -> String {
             }
         };
         match next {
-            Some(n) if ctx.value(n).uses.len() >= 1 => v = n,
+            Some(n) if !ctx.value(n).uses.is_empty() => v = n,
             _ => break,
         }
     }

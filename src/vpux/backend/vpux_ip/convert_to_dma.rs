@@ -627,7 +627,7 @@ fn convert_tile_sw_kernel(ctx: &mut IrContext, op: OpId) {
         last_result = ctx.op(dma).results[0];
     }
     assert!(
-        dims_order.len() > 0,
+        !dims_order.is_empty(),
         "Unexpected Tile Op at '{:?}', not find repeats Axis",
         loc
     );

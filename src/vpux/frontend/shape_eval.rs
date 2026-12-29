@@ -408,7 +408,7 @@ impl<'m, 'a> ShapeEval<'m, 'a> {
             inputs.push(self.eval_input(layer, i)?);
         }
         let first = &inputs[0];
-        let axis = if first.shape.len() == 0 { 0 } else { axis };
+        let axis = if first.shape.is_empty() { 0 } else { axis };
         let mut shape = first.shape.clone();
         let mut is_float = matches!(first.data, EvalData::Floats(_));
         for t in &inputs[1..] {

@@ -1495,10 +1495,11 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::unroll_fully_connected::UnrollFullyConnectedPass,
     ));
-    for (id, cite) in [(
-        "IE.move-multiply-divide-post-op",
-        "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
-    )] {
+    {
+        let (id, cite) = (
+            "IE.move-multiply-divide-post-op",
+            "dialect/IE/transforms/passes/move_multiply_divide_post_op.cpp",
+        );
         v.push(gap(id, cite));
     }
     v.push(pass(

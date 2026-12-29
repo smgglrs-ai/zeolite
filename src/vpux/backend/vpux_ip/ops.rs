@@ -194,10 +194,7 @@ pub fn view_like_view_source(ctx: &IrContext, op: OpId) -> Option<ValueId> {
 pub fn return_non_view_like_type(ctx: &IrContext, v: ValueId) -> crate::vpux::ir::types::NdType {
     let mut ty = ctx.value(v).ty.clone();
     let mut cur = v;
-    loop {
-        let Some(def) = ctx.defining_op(cur) else {
-            break;
-        };
+    while let Some(def) = ctx.defining_op(cur) {
         let Some(src) = view_like_view_source(ctx, def) else {
             break;
         };

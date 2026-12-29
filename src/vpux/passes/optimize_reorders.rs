@@ -3464,13 +3464,12 @@ mod tests {
             let mut b = OpBuilder::new(&mut ctx);
             // 4D f16 same-shape batch-1 — the NCE-eligible eltwise form
             let mk_add = |b: &mut crate::vpux::ir::OpBuilder, order: DimsOrder| {
-                let a = b.create(
+                b.create(
                     OpName::new("IE", "Add"),
                     vec![],
                     vec![typed(vec![1, 8, 4, 4], order)],
                     body,
-                );
-                a
+                )
             };
             // the mnist fc-bias form: input1 through a Reorder, input2
             // the bias CONST (the const path — :1772-1775)

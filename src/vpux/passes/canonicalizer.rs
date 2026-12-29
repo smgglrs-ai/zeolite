@@ -2499,7 +2499,7 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
         // tiles: sizes[0]*strides[0] is a multiple of 2 elements). The
         // element-indexed gather below cannot express sub-byte widths
         // (width == 0) — this is the only folding path for them.
-        let outer_contiguous = sizes.len() >= 1
+        let outer_contiguous = !sizes.is_empty()
             && (1..sizes.len()).all(|d| offsets[d] == 0 && sizes[d] == src_shape[d])
             && sizes[0] > 0;
         // MILE-46 round 3 (lever 5): the outer-contiguous tile — THE
@@ -2557,7 +2557,7 @@ fn fold_const_slice(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
             // single elements. The decompression chain's 2968 per-group
             // [OC,1,Gs] slices are exactly this shape (B's member-66 fold
             // went from minutes to seconds).
-            let contiguous_tail = sizes.len() > 0
+            let contiguous_tail = !sizes.is_empty()
                 && sizes[sizes.len() - 1] == src_shape[src_shape.len() - 1]
                 && src_shape[src_shape.len() - 1] > 1;
             if contiguous_tail {

@@ -205,9 +205,7 @@ fn transposed_conv_out_type(
         ));
     }
     if input_shape[1] != filter_shape[1] {
-        return Err(format!(
-            "The filter channels are inconsistent with activation channels"
-        ));
+        return Err("The filter channels are inconsistent with activation channels".to_string());
     }
     let eff_ky = (filter_shape[2] - 1) * dilations[0] + 1;
     let eff_kx = (filter_shape[3] - 1) * dilations[1] + 1;
