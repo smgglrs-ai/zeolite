@@ -1627,6 +1627,20 @@ impl NdType {
         self.quant.is_some()
     }
 
+    /// NDTypeInterface::getElementType isa<quant::UniformQuantizedPer
+    /// AxisType> — the PER-AXIS form only (QuantTypes.h:342-406). The
+    /// reference's eltwise-permute gates decline per-axis quant types
+    /// and let the per-tensor `Uniform` form pass (the propagate-mem-
+    /// permute-through-eltwise family: propagate_mem_permute_through_
+    /// eltwise.cpp:402/:550/:812/:1021/:1186 — `dyn_cast<
+    /// UniformQuantizedPerAxisType>`, never `isa<QuantizedType>`).
+    pub fn is_per_axis_quantized(&self) -> bool {
+        matches!(
+            self.quant.as_deref(),
+            Some(QuantizedType::UniformPerAxis { .. })
+        )
+    }
+
     /// type_interfaces.hpp getMemShape — shape in memory order.
     pub fn mem_shape(&self) -> MemShape {
         self.order.to_memory_order(&self.shape)

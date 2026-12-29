@@ -60,23 +60,27 @@ pub fn apply_patterns(
 }
 
 /// GreedyPatternRewriteDriver.cpp's WORKLIST FOLD INTERLEAVING (the
-/// `applyPatternsAndFoldGreedily` semantics — `applyPatternsGreedily`
-/// is its deprecated alias, the driver MovePermutePostEltwise and every
-/// vpux `applyPatternsGreedily` site calls): the driver pops the
-/// worklist LIFO, so a rewrite's FRESH products get fold-tried BEFORE
-/// the older ops still stacked below it — an identity product (e.g.
-/// the move-permute output-side ShapeCast whose shape equals its
-/// input's) folds away IN TIME for the next op's pattern match to see
-/// the folded chain. The plain round-based `apply_patterns` +
-/// end-of-round fold approximates this only when the fold is not
-/// match-relevant within the round; LFM r37 pinned the divergent site
-/// (the conv-rewrite's identity tail SC kept our mask_add match from
-/// seeing the conv-side permute as the Add's DIRECT parent — the
-/// isParentOfThisEltwise gate — so the sixth Add took the SC path
-/// where the reference's bare-PC path set the [1,1152,32,1] frame that
-/// reaches the layer-14 DPU record). After each successful rewrite the
-/// whole-block try_fold sweep runs — the closest transcription of the
-/// pop-order folds for a snapshot-collected round.
+/// `applyPatternsGreedily` semantics under the pinned config —
+/// GreedyRewriteConfig's `fold = true` DEFAULT,
+/// GreedyPatternRewriteDriver.h:143, which
+/// `vpux::getDefaultGreedyRewriteConfig()` never disables — the driver
+/// MovePermutePostEltwise and every vpux `applyPatternsGreedily` site
+/// runs it): the driver pops the worklist LIFO, so a rewrite's FRESH
+/// products get fold-tried BEFORE the older ops still stacked below it
+/// — an identity product (e.g. the move-permute output-side ShapeCast
+/// whose shape equals its input's) folds away IN TIME for the next
+/// op's pattern match to see the folded chain (processWorklist's
+/// tryToFold at GreedyPatternRewriteDriver.cpp:497-531). The plain
+/// round-based `apply_patterns` + end-of-round fold approximates this
+/// only when the fold is not match-relevant within the round; LFM r37
+/// pinned the divergent site (the conv-rewrite's identity tail SC kept
+/// our mask_add match from seeing the conv-side permute as the Add's
+/// DIRECT parent — the isParentOfThisEltwise gate — so the sixth Add
+/// took the SC path where the reference's bare-PC path set the
+/// [1,1152,32,1] frame that reaches the layer-14 DPU record). After
+/// each successful rewrite the whole-block try_fold sweep runs — the
+/// closest transcription of the pop-order folds for a
+/// snapshot-collected round.
 fn apply_patterns_fold_interleaved(
     ctx: &mut IrContext,
     block: crate::vpux::ir::BlockId,
@@ -260,10 +264,30 @@ pub fn walk_and_apply_patterns(
 }
 
 /// mlir `applyPatternsGreedily` (llvm mlir/lib/Transforms/Utils/
-/// GreedyPatternRewriteDriver.cpp:436-478) — the worklist driver the
+/// GreedyPatternRewriteDriver.cpp:912-936) — the worklist driver the
 /// reference's propagate-transpose, optimize-reorders and the rewriter
 /// executors run on (`getDefaultGreedyRewriteConfig()`: maxIterations=10;
 /// optimize-reorders raises it x10, optimize_reorders.cpp:2457-2458).
+///
+/// THE PINNED CONFIG (compiler-followups round, read fresh from the
+/// vendored MLIR): `GreedyRewriteConfig` defaults `fold = true` and
+/// `cseConstants = true` (GreedyPatternRewriteDriver.h:143-144), and
+/// `vpux::getDefaultGreedyRewriteConfig()` (utils/rewriter.cpp:428-434)
+/// overrides only useTopDownTraversal/regionSimplification/maxIterations
+/// — so EVERY vpux `applyPatternsGreedily` site runs the
+/// fold-per-pop-worklist driver (processWorklist's tryToFold at
+/// GreedyPatternRewriteDriver.cpp:497-531) AND the OperationFolder
+/// constant CSE at every worklist population. The mid-round fold
+/// TIMING is therefore the shared default's own semantics, not a
+/// per-site property: a rewrite's fresh products fold BEFORE the older
+/// ops are popped (the LFM r37 root — the identity tail ShapeCast).
+/// This substrate's form: after each successful pattern rewrite the
+/// whole-block try_fold sweep runs (the closest transcription of the
+/// pop-order folds for a snapshot-collected round — see
+/// apply_patterns_fold_interleaved); the const-CSE half stays
+/// SITE-SCOPED (the zdec2 stage deltas pin sites that keep duplicate
+/// consts alive; the empirical record, unchanged this round).
+///
 /// MLIR's driver keeps a LIFO worklist and re-adds the users of every
 /// value a rewrite changed; this substrate's PatternRewriter has no
 /// notification channel, so the driver's form here is a bounded fixpoint
@@ -287,17 +311,28 @@ pub fn apply_patterns_greedily(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false, false)
+    apply_patterns_greedily_impl(
+        ctx,
+        block,
+        patterns,
+        max_iterations,
+        true,
+        false,
+        false,
+        true,
+    )
 }
 
-/// The WORKLIST-FOLD-INTERLEAVED variant — the full
-/// `applyPatternsAndFoldGreedily` pop-order semantics (see
-/// apply_patterns_fold_interleaved). Site-scoped: the vpux pass sites
-/// whose products' mid-round folds are match-relevant run on this
-/// driver (MovePermutePostEltwise — the LFM r37 layer-14 SDPA root);
-/// the round-based variant above remains the default for the sites
-/// whose convergence was proven under the end-of-round fold (the same
-/// site-scoping discipline as the const_cse driver note).
+/// The WORKLIST-FOLD-INTERLEAVED entry point — the LFM r37 form, kept
+/// as its own signature for its SITE-SCOPED ENTRY CONDITION: unlike
+/// the shared default this variant does NOT fold on a no-change round
+/// (MLIR's processWorklist folds the initial population as each op is
+/// first popped; this approximation skips that entry sweep — the
+/// difference is observable only on graphs whose patterns never fire
+/// while folds are pending, which the blob gates cover). The r37
+/// convergence was proven under exactly this form, so it stays put;
+/// the shared default (above) now carries the same per-rewrite fold
+/// interleaving.
 pub fn apply_patterns_greedily_fold_interleaved(
     ctx: &mut IrContext,
     block: crate::vpux::ir::BlockId,
@@ -328,7 +363,16 @@ pub fn apply_patterns_greedily_cse_consts(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, true, false)
+    apply_patterns_greedily_impl(
+        ctx,
+        block,
+        patterns,
+        max_iterations,
+        true,
+        true,
+        false,
+        true,
+    )
 }
 
 /// The FULL OperationFolder-population variant (GreedyPatternRewrite
@@ -352,7 +396,16 @@ pub fn apply_patterns_greedily_const_folder(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, true, false, true)
+    apply_patterns_greedily_impl(
+        ctx,
+        block,
+        patterns,
+        max_iterations,
+        true,
+        false,
+        true,
+        true,
+    )
 }
 
 /// MILE-5 DSIE (A): the fold-on-entry variant for rewriter executors
@@ -372,7 +425,16 @@ pub fn apply_patterns_greedily_fold_on_change(
     patterns: PatternSet,
     max_iterations: usize,
 ) -> Result<bool, String> {
-    apply_patterns_greedily_impl(ctx, block, patterns, max_iterations, false, false, false)
+    apply_patterns_greedily_impl(
+        ctx,
+        block,
+        patterns,
+        max_iterations,
+        false,
+        false,
+        false,
+        true,
+    )
 }
 
 fn apply_patterns_greedily_impl(
@@ -383,6 +445,7 @@ fn apply_patterns_greedily_impl(
     fold_on_entry: bool,
     const_cse: bool,
     const_hoist: bool,
+    fold_interleaved: bool,
 ) -> Result<bool, String> {
     let mut changed_any = false;
     let debug_rounds = std::env::var("ZEOLITE_DEBUG_GREEDY_ROUNDS").is_ok();
@@ -409,7 +472,21 @@ fn apply_patterns_greedily_impl(
             changed_any |= const_folder_population(ctx, block);
         }
         let relevant = collect_ops_for_patterns(ctx, block, &patterns);
-        let changed = apply_patterns(ctx, &patterns, &relevant)?;
+        // THE FOLD RETIMING (the compiler-followups round): the pinned
+        // MLIR's processWorklist folds each op AS IT IS POPPED — a
+        // successful rewrite's fresh products fold before the older
+        // ops are matched (GreedyPatternRewriteDriver.cpp:497-531,
+        // the LFM r37 root). The round-based apply-then-fold-once
+        // approximates this only when no mid-round fold is
+        // match-relevant; the interleaved form sweeps the fold after
+        // EVERY successful rewrite. The blob gates (corpus sha EXACT +
+        // the qwen/ds blob walls + the LFM walk) are the
+        // blob-neutrality evidence either way.
+        let changed = if fold_interleaved {
+            apply_patterns_fold_interleaved(ctx, block, &patterns, &relevant)?
+        } else {
+            apply_patterns(ctx, &patterns, &relevant)?
+        };
         if !changed && !fold_on_entry {
             // fold-on-change mode: the pass entered at a canonicalizer's
             // fold fixed point — a no-change round means there is

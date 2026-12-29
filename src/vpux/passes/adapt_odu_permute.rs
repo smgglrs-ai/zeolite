@@ -218,11 +218,21 @@ impl RewritePattern for AdaptODUPermuteRewriter {
         // H/W-swap ShapeCast chain + the strides/kernel/pads/dilations
         // X/Y re-stamps + the transposed-conv output_shape const) is
         // the recorded scoped gap: it needs a shape-1 H on the input of
-        // an op whose new order ends in H — unreachable on every gated
-        // graph (the LFM's 20 firing maxpools carry input H=3; the
-        // corpus chains don't run this member; the qwen/DS firing
-        // surfaces decline at the 1-dims/order gates). The loud decline
-        // keeps the reachability observable.
+        // an op whose new order ends in H — PROVEN UNREACHABLE on
+        // every gated graph (the compiler-followups round's probe
+        // census, ZEOLITE_DEBUG_ODU over the LFM/qwen/DS walks: ZERO
+        // arm-reached firings; the corpus chains never run this member
+        // — their pinned stage lists end at convert-mem-permute-to-op).
+        // The structural why: the arm needs the ODU-benefit move to
+        // hoist the output's single 1-dim to an order ENDING in H
+        // (the W==1 NCHW->NWCH move, or the H-hoist's push-last arm)
+        // AND the input's LOGICAL H to be 1 — the LFM's 20 firing
+        // maxpools carry input H=3 ([1,2048,3,1], the W==1 class, so
+        // the new order NWCH does end in H but in_shape[H]=3 declines
+        // the arm); every other gated op declines at the earlier
+        // in==out / 1-dims / best-order gates. The loud decline keeps
+        // the reachability OBSERVABLE for any future graph that does
+        // reach it.
         if need_permute_cast_on_input {
             if std::env::var("ZEOLITE_DEBUG_ODU").is_ok() {
                 eprintln!(
