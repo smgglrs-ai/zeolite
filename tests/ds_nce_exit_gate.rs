@@ -10,7 +10,7 @@
 //! The IE-exit gate (tests/ds_ie_exit_gate.rs) must PASS first — the
 //! NCE stage is skipped when the IE walk stops early. Run with:
 //! `cargo test --test ds_nce_exit_gate --release -- --ignored`
-//! (skips when the DeepSeek genai golden is absent from the cache).
+//! (FAILS CLOSED when the DeepSeek genai golden is absent -- regeneration: scripts/dsgolden-export.py, docs/vpux-dsgolden.md steps 1-3).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -29,8 +29,15 @@ fn nce_exit_census_gate() {
     let xml = dir.join("openvino_model.xml");
     let bin = dir.join("openvino_model.bin");
     if !xml.is_file() || !bin.is_file() {
-        eprintln!("ds_nce_exit_gate: the DeepSeek genai golden is absent, skipping");
-        return;
+        panic!(
+            "ds_nce_exit_gate: FAIL-CLOSED -- the DeepSeek genai golden is absent: {xml:?}/{bin:?}. \
+This gate does not silently skip (an unrun harness is a vacuous pass). \
+Regenerate with scripts/dsgolden-export.py over ~/.cache/zeolite/deepseek-r1-1.5b/ \
+(the NPU genai export, docs/vpux-dsgolden.md steps 1-3), or run the gate on a \
+host that carries the golden export.",
+            xml = xml,
+            bin = bin
+        );
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ie_ref = manifest.join("docs/data/census/ds-ie-exit.txt");
