@@ -40,6 +40,7 @@ jobs:
               - 'src/**'
               - 'tools/**'
               - 'scripts/**'
+              - 'tests/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
