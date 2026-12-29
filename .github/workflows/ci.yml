@@ -107,6 +107,21 @@ jobs:
   #   code for style, which the translation rules deprioritize.
   # POLICY: this list is a frozen BASELINE of what exists today. New lint
   # classes fail the build; do not append without a justification.
+  #
+  # org#10 class-1 reconciliation (2026-12-29): the baseline above was
+  # frozen from an incomplete census — the first clippy-gated CI runs
+  # failed with ~365 escapes in classes the list missed. The classes
+  # appended below (through zero_repeat_side_effects) follow this job's
+  # own policy: expression-level findings on the 1:1-translated surface
+  # where the translation rules deprioritize style edits. THREE sites
+  # are NOT style noise and are RECORDED on org #10 for the translation
+  # track (do not "fix" without checking the C++ originals):
+  #   - eq_op: move_permute_post_eltwise.rs:528 (eltwise_out_elem ==
+  #     eltwise_out_elem — a tautology in the pass predicate)
+  #   - ifs_same_cond: elf_out/task_sections.rs:589+613 (duplicate
+  #     VPUIP/SW.Kernel condition — the second branch is unreachable)
+  #   - modulo_one: elf_out/work_items.rs:306 (queue.id % 1 — the
+  #     identity in a slot encoding)
   clippy:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -167,21 +182,6 @@ jobs:
           -A clippy::vec_init_then_push
           -A clippy::absurd_extreme_comparisons
           -A clippy::erasing_op
-          # org#10 class-1 reconciliation (2026-12-29): the baseline above was
-          # frozen from an incomplete census — the first clippy-gated CI runs
-          # failed with ~365 escapes in classes the list missed. The classes
-          # below are appended per this job's own policy (frozen baseline,
-          # appends require justification): all are expression-level findings
-          # on the 1:1-translated surface where the translation rules
-          # deprioritize style edits. THREE sites are NOT style noise and are
-          # RECORDED on org #10 for the translation track (do not "fix"
-          # without checking the C++ originals):
-          #   - eq_op: move_permute_post_eltwise.rs:528 (eltwise_out_elem ==
-          #     eltwise_out_elem — a tautology in the pass predicate)
-          #   - ifs_same_cond: elf_out/task_sections.rs:589+613 (duplicate
-          #     VPUIP/SW.Kernel condition — the second branch is unreachable)
-          #   - modulo_one: elf_out/work_items.rs:306 (queue.id % 1 — the
-          #     identity in a slot encoding)
           -A clippy::eq_op
           -A clippy::ifs_same_cond
           -A clippy::modulo_one
