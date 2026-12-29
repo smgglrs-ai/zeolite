@@ -324,11 +324,10 @@ fn zdec10_constant_slots() {
             .op(inner)
             .operands
             .first()
-            .map(|&sv| match ctx.value(sv).def {
+            .and_then(|&sv| match ctx.value(sv).def {
                 zeolite::vpux::ir::ValueDef::OpResult { op, .. } => slots.get(&op).copied(),
                 _ => None,
-            })
-            .flatten();
+            });
         out.push_str(&format!(
             "DMA {loc} {} src_root={root} src_slot={}\n",
             n.op,

@@ -241,7 +241,7 @@ fn the_streaming_emission_is_byte_identical_dpu_form() {
     let (ctx, module) = run_chain_with_module("zattn-m4");
     let perf = PerfInput {
         ticks: [[148; 5], [121; 5], [102; 5], [89; 5], [78; 5]],
-        activity_factor: 0.0006349662435241044,
+        activity_factor: 0.000_634_966_24,
     };
     let vec_blob = emit_blob(&ctx, &module, &perf).expect("the m4 blob emission");
     std::fs::create_dir_all("/tmp/opencode").ok();
@@ -361,7 +361,7 @@ fn the_m4_full_blob_diff() {
         // the golden's exact activity word (0x3a2673dd = 0.00063496624
         // — the round 0.000635 misses the
         // f32 bits; the value is a pinned VPUNN-boundary input)
-        activity_factor: 0.0006349662435241044,
+        activity_factor: 0.000_634_966_24,
     };
     let blob = emit_blob(&ctx, &module, &perf).expect("the m4 blob emission");
     std::fs::write("/tmp/opencode/m4_ours.blob", &blob).unwrap();
@@ -391,7 +391,7 @@ fn the_m4_compile_perf() {
     let bin = std::fs::read(dir.join("zattn-m4.bin")).unwrap();
     let perf = PerfInput {
         ticks: [[148; 5], [121; 5], [102; 5], [89; 5], [78; 5]],
-        activity_factor: 0.0006349662435241044,
+        activity_factor: 0.000_634_966_24,
     };
     // warm-up (the page cache + the allocator)
     for _ in 0..2 {

@@ -19,7 +19,7 @@ mod zdec17_common {
 fn ds46_freelist_blob_is_byte_identical() {
     let perf = zeolite::vpux::elf_out::blob::PerfInput {
         ticks: [[2254; 5], [1844; 5], [1560; 5], [1352; 5], [1193; 5]],
-        activity_factor: 0.037824519,
+        activity_factor: 0.037_824_52,
     };
     let (ctx_a, module_a) = zdec17_common::run_chain_fenced("zdec2", false, false);
     let blob_a =

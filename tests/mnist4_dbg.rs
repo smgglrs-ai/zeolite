@@ -627,7 +627,7 @@ fn mnist4_compile_perf() {
     let bin = std::fs::read(dir.join("mnist-12.bin")).unwrap();
     let perf = zeolite::vpux::elf_out::blob::PerfInput {
         ticks: [[494; 5], [404; 5], [342; 5], [296; 5], [262; 5]],
-        activity_factor: 0.04710538685321808,
+        activity_factor: 0.047_105_387,
     };
     let mut times: Vec<u128> = Vec::new();
     for _ in 0..7 {

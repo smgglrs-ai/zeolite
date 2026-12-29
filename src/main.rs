@@ -241,8 +241,8 @@ fn run_token_gate(
                     1,
                     &[x],
                     &mut kv_shadow,
-                    &[cos.clone()],
-                    &[sin.clone()],
+                    std::slice::from_ref(&cos),
+                    std::slice::from_ref(&sin),
                     &mask,
                     false,
                 );
@@ -2138,7 +2138,7 @@ fn main() {
                     .map(|l| (l.friendly_name.as_str(), l.type_name.as_str()))
                     .collect();
                 let mut violations = 0usize;
-                for (name, _ty) in &before_names {
+                for name in before_names.keys() {
                     let ours_now = model
                         .layers
                         .iter()
@@ -2883,7 +2883,7 @@ fn main() {
                         continue;
                     }
                     for (k, &v) in od.operands.iter().enumerate() {
-                        let users: Vec<String> = ctx.users(v).into_iter().map(|u| tag(u)).collect();
+                        let users: Vec<String> = ctx.users(v).into_iter().map(&tag).collect();
                         println!(
                             "vpux-dsie: USETRACE[{i:3}] {} opnd[{k}] n={:<2} [{}]",
                             tag(op),
@@ -7364,10 +7364,10 @@ fn run_layer_gate(
                     spec,
                     t,
                     1,
-                    &[x.clone()],
+                    std::slice::from_ref(&x),
                     &mut kv_shadow,
-                    &[cos.clone()],
-                    &[sin.clone()],
+                    std::slice::from_ref(&cos),
+                    std::slice::from_ref(&sin),
                     &mask,
                     false,
                 );
@@ -8885,8 +8885,8 @@ fn run_real_token_gate(
                         1,
                         &[cur_ref.clone()],
                         &mut shadows[l],
-                        &[cos.clone()],
-                        &[sin.clone()],
+                        std::slice::from_ref(&cos),
+                        std::slice::from_ref(&sin),
                         &mask,
                         false,
                         Some(&rws[l]),
@@ -9288,8 +9288,8 @@ fn run_real_model_gate(
                     1,
                     &[cur.clone()],
                     &mut shadows[l],
-                    &[cos.clone()],
-                    &[sin.clone()],
+                    std::slice::from_ref(&cos),
+                    std::slice::from_ref(&sin),
                     &mask,
                     false,
                     Some(&rws[l]),
@@ -9698,8 +9698,8 @@ fn run_model_gate(
                     1,
                     &[cur.clone()],
                     &mut shadows[l],
-                    &[cos.clone()],
-                    &[sin.clone()],
+                    std::slice::from_ref(&cos),
+                    std::slice::from_ref(&sin),
                     &mask,
                     false,
                 );

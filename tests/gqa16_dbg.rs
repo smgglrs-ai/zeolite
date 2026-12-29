@@ -358,7 +358,7 @@ fn gqa16_region_costs_at_feasible_alloc() {
             .and_then(|&v| ctx.defining_op(v))
             .map(|p| ctx.op(p).name.op.clone())
             .unwrap_or_default();
-        let all_keys: Vec<String> = d.attrs.iter().map(|(k, _)| k.clone()).collect();
+        let all_keys: Vec<String> = d.attrs.keys().map(|k| k.clone()).collect();
         println!(
             "COST loc={:?} {executor:10} {cost:6} yield={yield_kind}@{yield_loc} keys={all_keys:?}",
             d.loc

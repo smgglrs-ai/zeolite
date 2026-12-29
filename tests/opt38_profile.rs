@@ -84,7 +84,7 @@ fn opt38_complete_pass_profile() {
     let bin = std::fs::read(dir.join("zdec2.bin")).unwrap();
     let perf = PerfInput {
         ticks: [[2254; 5], [1844; 5], [1560; 5], [1352; 5], [1193; 5]],
-        activity_factor: 0.037824519,
+        activity_factor: 0.037_824_52,
     };
     let mut out = String::new();
     for run in 0..2 {

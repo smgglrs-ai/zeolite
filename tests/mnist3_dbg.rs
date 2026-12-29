@@ -223,7 +223,7 @@ fn mnist3_vpu_pipeline_error_ledger() {
         let module2 = unsafe { std::mem::transmute::<IeModule, IeModule<'static>>(module) };
         let perf = zeolite::vpux::elf_out::blob::PerfInput {
             ticks: [[494; 5], [404; 5], [342; 5], [296; 5], [262; 5]],
-            activity_factor: 0.04710538685321808,
+            activity_factor: 0.047_105_387,
         };
         match zeolite::vpux::elf_out::blob::emit_blob(&ctx, &module2, &perf) {
             Ok(blob) => {

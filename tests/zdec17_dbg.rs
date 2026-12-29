@@ -659,7 +659,7 @@ fn zdec17_the_full_blob_diff() {
     // 0.037824519 = 0x3d1aede2)
     let perf = zeolite::vpux::elf_out::blob::PerfInput {
         ticks: [[2254; 5], [1844; 5], [1560; 5], [1352; 5], [1193; 5]],
-        activity_factor: 0.037824519,
+        activity_factor: 0.037_824_52,
     };
     let blob =
         zeolite::vpux::elf_out::blob::emit_blob(&ctx, &module, &perf).expect("the zdec2 emission");
