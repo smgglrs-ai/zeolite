@@ -86,7 +86,10 @@ fn section_of(blob: &[u8], name: &str) -> Option<Vec<u8>> {
 fn gqa7_params_probe() {
     let blob = emit_gqa_blob();
     // (ds31: 311 KB, staged in the refdump cache — /tmp is wiped on
-    // reboots and the /tmp rule caps artifacts at 10 MB)
+    // reboots and the /tmp rule caps artifacts at 10 MB; create the
+    // dir first — the first CI runs failed the write on the fresh
+    // runner, org #9 sweep)
+    std::fs::create_dir_all(format!("{}/.cache/zeolite/refdump", env!("HOME"))).unwrap();
     std::fs::write(
         format!("{}/.cache/zeolite/refdump/gqa7.blob", env!("HOME")),
         &blob,
@@ -179,11 +182,23 @@ fn gqa7_alloc_slot_map() {
     // (ds31: the reference dump moved out of /tmp — the 2026-12-05
     // reboot wiped it; regenerated into the refdump cache via
     // `mem-gate vpux-refdump.sh zattn-gqa-rot FeasibleAllocation AFTER`)
-    let refir = std::fs::read_to_string(format!(
-        "{}/.cache/zeolite/refdump/zattn-gqa-rot.AFTER.ir",
-        env!("HOME")
-    ))
-    .unwrap();
+    let refir = {
+        // Repo-first (tests/refdump — the pinned 104-K reference dump,
+        // committed; regenerable via `mem-gate vpux-refdump.sh
+        // zattn-gqa-rot FeasibleAllocation AFTER` against the reference
+        // compiler, which CI runners do not carry), cache fallback.
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/refdump/zattn-gqa-rot.AFTER.ir");
+        if repo.is_file() {
+            std::fs::read_to_string(repo).unwrap()
+        } else {
+            std::fs::read_to_string(format!(
+                "{}/.cache/zeolite/refdump/zattn-gqa-rot.AFTER.ir",
+                env!("HOME")
+            ))
+            .unwrap()
+        }
+    };
     for line in refir.lines() {
         if line.contains("DeclareBuffer <CMX_NN>") {
             println!("REF  {line}");
