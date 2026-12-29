@@ -613,10 +613,8 @@ fn is_input_quantization_supported(
     };
     let act_int = matches!(act_q.storage(), QuantStorage::Elem(_));
     let fil_int = matches!(fil_q.storage(), QuantStorage::Elem(_));
-    if act_int && fil_int {
-        if act_q.is_signed() != fil_q.is_signed() {
-            return false;
-        }
+    if act_int && fil_int && act_q.is_signed() != fil_q.is_signed() {
+        return false;
     }
     true
 }

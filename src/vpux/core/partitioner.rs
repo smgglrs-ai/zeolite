@@ -166,23 +166,21 @@ impl Partitioner {
             let gap = self.gaps[i];
             let next_gap = self.gaps[i + 1];
 
-            if addr >= gap.end {
-                if end <= next_gap.begin {
-                    if addr == gap.end {
-                        if end == next_gap.begin {
-                            // merge all three
-                            append(&mut self.gaps[i], size + next_gap.size());
-                            self.gaps.remove(i + 1);
-                        } else {
-                            append(&mut self.gaps[i], size);
-                        }
-                    } else if end == next_gap.begin {
-                        prepend(&mut self.gaps[i + 1], size);
+            if addr >= gap.end && end <= next_gap.begin {
+                if addr == gap.end {
+                    if end == next_gap.begin {
+                        // merge all three
+                        append(&mut self.gaps[i], size + next_gap.size());
+                        self.gaps.remove(i + 1);
                     } else {
-                        self.gaps.insert(i + 1, Gap { begin: addr, end });
+                        append(&mut self.gaps[i], size);
                     }
-                    return;
+                } else if end == next_gap.begin {
+                    prepend(&mut self.gaps[i + 1], size);
+                } else {
+                    self.gaps.insert(i + 1, Gap { begin: addr, end });
                 }
+                return;
             }
         }
 

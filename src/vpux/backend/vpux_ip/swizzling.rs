@@ -192,10 +192,8 @@ fn can_swizzle_activation(ctx: &IrContext, task: OpId, flags: &mut FlagsMap) -> 
         if !(n.dialect == "VPUIP" && n.op == "NCEClusterTask") {
             return false;
         }
-        if ctx.op(task).results.len() > 1 {
-            if seg_slot(ctx, u, 1) != Some(nce_results[1]) {
-                return false;
-            }
+        if ctx.op(task).results.len() > 1 && seg_slot(ctx, u, 1) != Some(nce_results[1]) {
+            return false;
         }
         if seg_slot(ctx, u, 2).is_some() {
             // E#99232: the user reads a storage-element table — the
@@ -343,11 +341,11 @@ impl Pass for SwizzlingPass {
                 continue;
             };
             for u in module.users(w) {
-                if module.op(u).name.dialect == "VPUIP" && module.op(u).name.op == "NCEClusterTask"
+                if module.op(u).name.dialect == "VPUIP"
+                    && module.op(u).name.op == "NCEClusterTask"
+                    && !flags.get(&u).copied().unwrap_or_default().weight_input
                 {
-                    if !flags.get(&u).copied().unwrap_or_default().weight_input {
-                        flags.get_mut(&t).unwrap().weight_input = false;
-                    }
+                    flags.get_mut(&t).unwrap().weight_input = false;
                 }
             }
         }

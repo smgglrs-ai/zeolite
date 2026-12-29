@@ -2598,16 +2598,15 @@ fn is_beneficial_conversion(ctx: &IrContext, op: OpId, mode: InputsMode) -> bool
     }
     // :447-453 — the child softmax must be swappable
     if let Some(first) = ctx.value(out).uses.first().map(|u| u.op) {
-        if ctx.op(first).name.to_string() == "IE.SoftMax" {
-            if get_new_softmax_axis_after_swapping_with_affine_reshape(
+        if ctx.op(first).name.to_string() == "IE.SoftMax"
+            && get_new_softmax_axis_after_swapping_with_affine_reshape(
                 ctx,
                 first,
                 ar_def(ctx, ctx.op(first).operands[0]),
             )
             .is_none()
-            {
-                return false;
-            }
+        {
+            return false;
         }
     }
     // :455-463 — adjacent ARs fold

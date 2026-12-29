@@ -503,10 +503,9 @@ impl RewritePattern for ReshapeNDInputConverter {
             && new_in2_shape.len() > 2
             && new_in1_shape[0] != 1
             && new_in2_shape[0] != 1
+            && ie::is_grouped_matmul_beneficial(rw.ctx, op, &new_in1_shape, &new_in2_shape)
         {
-            if ie::is_grouped_matmul_beneficial(rw.ctx, op, &new_in1_shape, &new_in2_shape) {
-                return Ok(false);
-            }
+            return Ok(false);
         }
         // :678-684 — only convert when the shapes go batch-less, OR the
         // input is NOT the (3D,3D)/(4D-no-batch) form MatMulOpConverter

@@ -3392,12 +3392,13 @@ pub fn print_split(split: &LitSplit) -> String {
                 // IE.Tile prints its repeats attr as `repeats_values`
                 // (the .td pretty name — data_movement.td:IE_TileOp);
                 // the parsed verbatim spelling rides along
-                if k == "repeats_value" && ctx.op(op).name == OpName::new("IE", "Tile") {
-                    if ctx.get_attr(op, "repeats_values").is_none() {
-                        if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
-                            attr_parts.push(format!("repeats_values = {txt}"));
-                            continue;
-                        }
+                if k == "repeats_value"
+                    && ctx.op(op).name == OpName::new("IE", "Tile")
+                    && ctx.get_attr(op, "repeats_values").is_none()
+                {
+                    if let Some(txt) = print_attr_value(ctx.op(op), k, v) {
+                        attr_parts.push(format!("repeats_values = {txt}"));
+                        continue;
                     }
                 }
                 // IE.Reshape prints its shape attr as `shape_value` (the

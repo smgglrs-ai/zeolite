@@ -2889,18 +2889,18 @@ impl BarrierInfo {
             let bar_ind = barriers_range_vec[ind1];
             for ind2 in (ind1 + 1)..barriers_range_vec.len() {
                 let child_bar_ind = barriers_range_vec[ind2];
-                if block_barrier_producer_map[ind1] == block_barrier_producer_map[ind2] {
-                    if legal_merge_slot_count(self, bar_ind, child_bar_ind) {
-                        let consumers: Vec<usize> = self.barrier_consumer_map[child_bar_ind]
-                            .iter()
-                            .copied()
-                            .collect();
-                        for consumer_ind in consumers {
-                            self.add_consumer(bar_ind, consumer_ind);
-                        }
-                        self.reset_barrier(child_bar_ind);
-                        block_barrier_producer_map[ind2].clear();
+                if block_barrier_producer_map[ind1] == block_barrier_producer_map[ind2]
+                    && legal_merge_slot_count(self, bar_ind, child_bar_ind)
+                {
+                    let consumers: Vec<usize> = self.barrier_consumer_map[child_bar_ind]
+                        .iter()
+                        .copied()
+                        .collect();
+                    for consumer_ind in consumers {
+                        self.add_consumer(bar_ind, consumer_ind);
                     }
+                    self.reset_barrier(child_bar_ind);
+                    block_barrier_producer_map[ind2].clear();
                 }
             }
         }

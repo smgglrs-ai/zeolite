@@ -326,16 +326,17 @@ fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
     let func_name = kernel_fn.rsplit('@').next()?;
     for f in ctx.walk_block(ctx.module_block()) {
         let d = ctx.op(f);
-        if d.name.dialect == "func" && d.name.op == "func" {
-            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name) {
-                if let Some(name) = ctx.get_attr(f, "VPU.kernel_name").and_then(|a| a.as_str()) {
-                    return Some(name.to_string());
-                }
-                return ctx
-                    .get_attr(f, "VPU.kernel_entry")
-                    .and_then(|a| a.as_str())
-                    .map(str::to_string);
+        if d.name.dialect == "func"
+            && d.name.op == "func"
+            && ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name)
+        {
+            if let Some(name) = ctx.get_attr(f, "VPU.kernel_name").and_then(|a| a.as_str()) {
+                return Some(name.to_string());
             }
+            return ctx
+                .get_attr(f, "VPU.kernel_entry")
+                .and_then(|a| a.as_str())
+                .map(str::to_string);
         }
     }
     None
@@ -774,10 +775,11 @@ fn sw_kernel_output_tiling(
     // >= 8-bit element type (core/tiling.cpp:3233-3238)
     let byte_addressable_alignment: i64 = 1;
     let n_tiles = MAX_SHAVES_PER_TILE_2.min(shape[tile_dim as usize]);
-    if n_tiles > 1 && byte_addressable_alignment > 1 {
-        if byte_addressable_alignment >= shape[tile_dim as usize] {
-            return None;
-        }
+    if n_tiles > 1
+        && byte_addressable_alignment > 1
+        && byte_addressable_alignment >= shape[tile_dim as usize]
+    {
+        return None;
     }
     // the insertSubview address-alignment arm (:984-1022)
     let alignment_val = if insert_subview {

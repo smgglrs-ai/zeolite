@@ -1174,10 +1174,11 @@ pub(crate) fn parse_mem_perm(ctx: &IrContext, op: OpId) -> Result<Vec<i64>, Pass
 fn get_vpusw_module(ctx: &mut IrContext) -> OpId {
     let mb = ctx.module_block();
     for &o in &ctx.block(mb).ops {
-        if ctx.op(o).name.dialect == "builtin" && ctx.op(o).name.op == "module" {
-            if ctx.get_attr(o, "sym_name").and_then(|a| a.as_str()) == Some("VPU.SW") {
-                return o;
-            }
+        if ctx.op(o).name.dialect == "builtin"
+            && ctx.op(o).name.op == "module"
+            && ctx.get_attr(o, "sym_name").and_then(|a| a.as_str()) == Some("VPU.SW")
+        {
+            return o;
         }
     }
     let sw = crate::vpux::ir::create_op_at(
@@ -1232,28 +1233,29 @@ fn create_builtin_function(
     let mut final_name = func_name.clone();
     let sw_block = ctx.exec_body_block_of_module(sw_module);
     for &f in &ctx.block(sw_block).ops {
-        if ctx.op(f).name.dialect == "func" && ctx.op(f).name.op == "func" {
-            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(final_name.as_str()) {
-                let entry = ctx
-                    .get_attr(f, "VPU.kernel_entry")
-                    .and_then(|a| a.as_str())
-                    .unwrap_or("");
-                if entry == kernel_info.entry_name {
+        if ctx.op(f).name.dialect == "func"
+            && ctx.op(f).name.op == "func"
+            && ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(final_name.as_str())
+        {
+            let entry = ctx
+                .get_attr(f, "VPU.kernel_entry")
+                .and_then(|a| a.as_str())
+                .unwrap_or("");
+            if entry == kernel_info.entry_name {
+                return Attribute::Str(format!("@VPU.SW::@{final_name}"));
+            }
+            // :88-99 — the suffixed name, itself reusable
+            final_name = format!("{}.{}", func_name, kernel_info.entry_name);
+            for &f2 in &ctx.block(sw_block).ops {
+                if ctx.op(f2).name.dialect == "func"
+                    && ctx.op(f2).name.op == "func"
+                    && ctx.get_attr(f2, "sym_name").and_then(|a| a.as_str())
+                        == Some(final_name.as_str())
+                {
                     return Attribute::Str(format!("@VPU.SW::@{final_name}"));
                 }
-                // :88-99 — the suffixed name, itself reusable
-                final_name = format!("{}.{}", func_name, kernel_info.entry_name);
-                for &f2 in &ctx.block(sw_block).ops {
-                    if ctx.op(f2).name.dialect == "func" && ctx.op(f2).name.op == "func" {
-                        if ctx.get_attr(f2, "sym_name").and_then(|a| a.as_str())
-                            == Some(final_name.as_str())
-                        {
-                            return Attribute::Str(format!("@VPU.SW::@{final_name}"));
-                        }
-                    }
-                }
-                break;
             }
+            break;
         }
     }
 

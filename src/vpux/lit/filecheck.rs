@@ -741,30 +741,30 @@ pub fn check(output: &str, directives: &[Directive]) -> Result<(), Vec<CheckFail
                 }
                 i += 1;
                 // a non-DAG directive closes the group
-                if i >= directives.len() || directives[i].kind != DirectiveKind::Dag {
-                    if !dag_group.is_empty() {
-                        match run_dag(&dag_group, &lines, cursor, &vars) {
-                            Ok((new_cursor, new_vars, anchor)) => {
-                                if let Some((al, ac)) = anchor {
-                                    prev_end_line = Some(al);
-                                    prev_end_col = ac;
-                                }
-                                close_not_window(
-                                    &mut pending_not,
-                                    &lines,
-                                    cursor,
-                                    new_cursor,
-                                    &vars,
-                                    &mut failures,
-                                    directives,
-                                );
-                                cursor = new_cursor.max(cursor);
-                                vars.extend(new_vars);
+                if (i >= directives.len() || directives[i].kind != DirectiveKind::Dag)
+                    && !dag_group.is_empty()
+                {
+                    match run_dag(&dag_group, &lines, cursor, &vars) {
+                        Ok((new_cursor, new_vars, anchor)) => {
+                            if let Some((al, ac)) = anchor {
+                                prev_end_line = Some(al);
+                                prev_end_col = ac;
                             }
-                            Err(e) => failures.push(e),
+                            close_not_window(
+                                &mut pending_not,
+                                &lines,
+                                cursor,
+                                new_cursor,
+                                &vars,
+                                &mut failures,
+                                directives,
+                            );
+                            cursor = new_cursor.max(cursor);
+                            vars.extend(new_vars);
                         }
-                        dag_group.clear();
+                        Err(e) => failures.push(e),
                     }
+                    dag_group.clear();
                 }
             }
             DirectiveKind::Check

@@ -811,10 +811,10 @@ impl Graph {
                 &mut (*p).deviceLayout,
             );
 
-            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES {
-                if !self.walk_arg_props_chain((*p).pNext, arg_index as usize) {
-                    return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-                }
+            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES
+                && !self.walk_arg_props_chain((*p).pNext, arg_index as usize)
+            {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             ZE_RESULT_SUCCESS
         }
@@ -848,10 +848,10 @@ impl Graph {
             (*p).quantReverseScale = props.quant_reverse_scale;
             (*p).quantZeroPoint = props.quant_zero_point;
 
-            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_2 {
-                if !self.walk_arg_props_chain((*p).pNext, arg_index as usize) {
-                    return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-                }
+            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_2
+                && !self.walk_arg_props_chain((*p).pNext, arg_index as usize)
+            {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             ZE_RESULT_SUCCESS
         }
@@ -898,10 +898,10 @@ impl Graph {
             }
             (*p).associated_tensor_names_count = props.associated_tensor_names_count;
 
-            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_3 {
-                if !self.walk_arg_props_chain((*p).pNext, arg_index as usize) {
-                    return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-                }
+            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_3
+                && !self.walk_arg_props_chain((*p).pNext, arg_index as usize)
+            {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             ZE_RESULT_SUCCESS
         }
@@ -927,10 +927,10 @@ impl Graph {
             (*p).layout = props.network_layout.to_wire();
             (*p).dims.copy_from_slice(&props.dims);
 
-            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_4 {
-                if !self.walk_arg_props_chain((*p).pNext, arg_index as usize) {
-                    return ZE_RESULT_ERROR_INVALID_ARGUMENT;
-                }
+            if (*p).stype == ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_4
+                && !self.walk_arg_props_chain((*p).pNext, arg_index as usize)
+            {
+                return ZE_RESULT_ERROR_INVALID_ARGUMENT;
             }
             ZE_RESULT_SUCCESS
         }

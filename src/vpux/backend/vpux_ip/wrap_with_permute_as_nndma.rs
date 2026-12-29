@@ -188,10 +188,11 @@ fn kernel_entry_of(ctx: &IrContext, op: OpId) -> Option<&str> {
     let func_name = kernel_fn.rsplit('@').next()?;
     for f in ctx.walk_block(ctx.module_block()) {
         let d = ctx.op(f);
-        if d.name.dialect == "func" && d.name.op == "func" {
-            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name) {
-                return ctx.get_attr(f, "VPU.kernel_entry").and_then(|a| a.as_str());
-            }
+        if d.name.dialect == "func"
+            && d.name.op == "func"
+            && ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name)
+        {
+            return ctx.get_attr(f, "VPU.kernel_entry").and_then(|a| a.as_str());
         }
     }
     None

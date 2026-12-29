@@ -494,10 +494,8 @@ pub fn nce_depth_convolution_is_supported_ie(
             return Ok(false);
         }
     }
-    if check_layout {
-        if !check_layouts_nhwc(&[input_ty, filter_ty]) {
-            return Ok(false);
-        }
+    if check_layout && !check_layouts_nhwc(&[input_ty, filter_ty]) {
+        return Ok(false);
     }
     Ok(true)
 }
@@ -597,10 +595,8 @@ fn pool_is_supported_ie(
             return Ok(false);
         }
     }
-    if check_layout {
-        if !check_layouts_nhwc(&[input_ty]) {
-            return Ok(false);
-        }
+    if check_layout && !check_layouts_nhwc(&[input_ty]) {
+        return Ok(false);
     }
     Ok(true)
 }
@@ -687,10 +683,8 @@ pub fn nce_eltwise_is_supported_ie(
             return Ok(false);
         }
     }
-    if check_layout {
-        if !check_layouts_nhwc(&[t1, t2]) {
-            return Ok(false);
-        }
+    if check_layout && !check_layouts_nhwc(&[t1, t2]) {
+        return Ok(false);
     }
     Ok(true)
 }

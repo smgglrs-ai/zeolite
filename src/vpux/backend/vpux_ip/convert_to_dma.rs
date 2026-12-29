@@ -86,14 +86,15 @@ fn is_mem_perm_sw_kernel(ctx: &IrContext, op: OpId) -> bool {
     };
     for f in ctx.walk_block(ctx.module_block()) {
         let d = ctx.op(f);
-        if d.name.dialect == "func" && d.name.op == "func" {
-            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name) {
-                return ctx
-                    .get_attr(f, "VPU.kernel_entry")
-                    .and_then(|a| a.as_str())
-                    .map(|e| e == "reorder")
-                    .unwrap_or(false);
-            }
+        if d.name.dialect == "func"
+            && d.name.op == "func"
+            && ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name)
+        {
+            return ctx
+                .get_attr(f, "VPU.kernel_entry")
+                .and_then(|a| a.as_str())
+                .map(|e| e == "reorder")
+                .unwrap_or(false);
         }
     }
     false
@@ -471,13 +472,14 @@ fn kernel_entry_name(ctx: &IrContext, op: OpId) -> Option<String> {
     let func_name = kernel_fn.rsplit('@').next()?;
     for f in ctx.walk_block(ctx.module_block()) {
         let d = ctx.op(f);
-        if d.name.dialect == "func" && d.name.op == "func" {
-            if ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name) {
-                return ctx
-                    .get_attr(f, "VPU.kernel_entry")
-                    .and_then(|a| a.as_str())
-                    .map(str::to_string);
-            }
+        if d.name.dialect == "func"
+            && d.name.op == "func"
+            && ctx.get_attr(f, "sym_name").and_then(|a| a.as_str()) == Some(func_name)
+        {
+            return ctx
+                .get_attr(f, "VPU.kernel_entry")
+                .and_then(|a| a.as_str())
+                .map(str::to_string);
         }
     }
     None

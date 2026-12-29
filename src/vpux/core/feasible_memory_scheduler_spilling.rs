@@ -1967,10 +1967,11 @@ impl FeasibleMemorySchedulerSpilling {
                 ctx.value(buffer_alias).def
             {
                 let is_exec = ctx.op(d).name.dialect == "async" && ctx.op(d).name.op == "execute";
-                if is_exec && index >= 1 {
-                    if ctx.op_index_in_block(d) < ctx.op_index_in_block(spill_read_exec_op) {
-                        ops_that_were_spilled.push(d);
-                    }
+                if is_exec
+                    && index >= 1
+                    && ctx.op_index_in_block(d) < ctx.op_index_in_block(spill_read_exec_op)
+                {
+                    ops_that_were_spilled.push(d);
                 }
             }
         }

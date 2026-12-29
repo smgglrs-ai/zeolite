@@ -247,10 +247,9 @@ impl Context {
                 let ext = &mut *(p.pNext as *mut ze_external_memory_export_fd_t);
                 if ext.stype == ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD
                     && ext.flags == ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF
+                    && !bo.export_to_fd(&mut ext.fd)
                 {
-                    if !bo.export_to_fd(&mut ext.fd) {
-                        return ZE_RESULT_ERROR_NOT_AVAILABLE;
-                    }
+                    return ZE_RESULT_ERROR_NOT_AVAILABLE;
                 }
             }
         }

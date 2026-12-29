@@ -550,10 +550,8 @@ fn check_if_need_to_clone_op_chain(
         }
         let is_view = ctx.op(user).name == OpName::new("IE", "Reshape")
             || ctx.op(user).name == OpName::new("IE", "FakeQuantize");
-        if is_view {
-            if check_if_need_to_clone_op_chain(ctx, user, data_const_shape) {
-                return true;
-            }
+        if is_view && check_if_need_to_clone_op_chain(ctx, user, data_const_shape) {
+            return true;
         }
     }
     false

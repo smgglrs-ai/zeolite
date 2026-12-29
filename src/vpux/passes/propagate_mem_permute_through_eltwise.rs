@@ -312,12 +312,12 @@ fn is_supported_mem_permute(
     for &add_input in &ctx.op(eltwise_op).operands {
         let info = classify_branch(ctx, add_input);
         if let Some(in_perm) = info.in_permutation_op {
-            if info.directly_reachable && ctx.op(in_perm).name.op == "PermuteQuantize" {
-                if !can_be_folded(ctx, in_perm, mem_perm, permute_out_type)
-                    && !can_be_fused_into_permute_cast(ctx, in_perm, mem_perm)
-                {
-                    return false;
-                }
+            if info.directly_reachable
+                && ctx.op(in_perm).name.op == "PermuteQuantize"
+                && !can_be_folded(ctx, in_perm, mem_perm, permute_out_type)
+                && !can_be_fused_into_permute_cast(ctx, in_perm, mem_perm)
+            {
+                return false;
             }
             count_in_permutation_op += 1;
         }

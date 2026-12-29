@@ -153,7 +153,6 @@ jobs:
           -A clippy::bool_comparison
           -A clippy::chunks_exact_to_as_chunks
           -A clippy::clone_on_copy
-          -A clippy::collapsible_if
           -A clippy::derivable_impls
           -A clippy::doc_lazy_continuation
           -A clippy::empty_line_after_doc_comments

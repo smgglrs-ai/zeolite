@@ -287,11 +287,9 @@ impl VpuDeviceQueue for VpuDeviceQueueManaged {
                 log_e!("Failed to create in order workload");
                 return false;
             }
-        } else if job.is_in_order() {
-            if !job.strip_in_order() {
-                log_e!("Failed to prepare job to submit.");
-                return false;
-            }
+        } else if job.is_in_order() && !job.strip_in_order() {
+            log_e!("Failed to prepare job to submit.");
+            return false;
         }
 
         submit_with_wait(job, |cmd_buf| self.submit_command_buffer(cmd_buf))

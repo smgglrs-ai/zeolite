@@ -448,17 +448,19 @@ impl Edge {
         for (node_index, node) in self.nodes.iter().enumerate() {
             let node_index = node_index as i32;
             for &succ in &node.succs {
-                if succ >= 0 && succ < node_count {
-                    if !has_link(&self.nodes[succ as usize].preds, node_index) {
-                        return false;
-                    }
+                if succ >= 0
+                    && succ < node_count
+                    && !has_link(&self.nodes[succ as usize].preds, node_index)
+                {
+                    return false;
                 }
             }
             for &pred in &node.preds {
-                if pred >= 0 && pred < node_count {
-                    if !has_link(&self.nodes[pred as usize].succs, node_index) {
-                        return false;
-                    }
+                if pred >= 0
+                    && pred < node_count
+                    && !has_link(&self.nodes[pred as usize].succs, node_index)
+                {
+                    return false;
                 }
             }
         }
@@ -1014,10 +1016,11 @@ fn fill_boundary_entry_nodes(edge: &Edge) -> Vec<i32> {
                 continue;
             }
             let source_index = !link;
-            if source_index >= 0 && (source_index as usize) < entry_nodes.len() {
-                if entry_nodes[source_index as usize] == -1 {
-                    entry_nodes[source_index as usize] = node_index as i32;
-                }
+            if source_index >= 0
+                && (source_index as usize) < entry_nodes.len()
+                && entry_nodes[source_index as usize] == -1
+            {
+                entry_nodes[source_index as usize] = node_index as i32;
             }
         }
     }
