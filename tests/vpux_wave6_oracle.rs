@@ -37,15 +37,22 @@ use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass
 use zeolite::vpux::passes::{Pass, PassContext, PassError};
 
 fn corpus_dir() -> PathBuf {
-    PathBuf::from(format!(
-        "{}/.cache/zeolite/compiler-goldens/corpus",
-        env!("HOME")
-    ))
+    // Repo-first (tests/corpus — the five small pinned fixtures,
+    // committed so the default-suite gates are hermetic and
+    // CI-runnable; the first CI runs failed or vacuously skipped on
+    // the corpus-absent runner — org #9 sweep, 24055fd), cache
+    // fallback (the campaign working corpus incl. the GB-class
+    // goldens). Callers append "corpus" — this returns the PARENT.
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    if repo.join("corpus/zdec2.xml").is_file() {
+        return repo;
+    }
+    PathBuf::from(format!("{}/.cache/zeolite/compiler-goldens", env!("HOME")))
 }
 
 fn import_to_substrate(name: &str) -> Option<IrContext> {
-    let xml = std::fs::read(corpus_dir().join(format!("{name}.xml"))).ok()?;
-    let bin = std::fs::read(corpus_dir().join(format!("{name}.bin"))).ok()?;
+    let xml = std::fs::read(corpus_dir().join("corpus").join(format!("{name}.xml"))).ok()?;
+    let bin = std::fs::read(corpus_dir().join("corpus").join(format!("{name}.bin"))).ok()?;
     let model = read_model(&xml, &bin).expect("read_model");
     let m = import_network(&model, None, &ImportNetworkConfig::default())
         .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));

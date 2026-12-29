@@ -46,6 +46,16 @@ use zeolite::vpux::passes::transpose_to_permute_cast::TransposeToPermuteCastPass
 use zeolite::vpux::passes::{Pass, PassContext};
 
 fn corpus_dir() -> PathBuf {
+    // Repo-first (tests/corpus — the five small pinned fixtures,
+    // committed so the default-suite gates are hermetic and
+    // CI-runnable; the first CI runs failed or vacuously skipped on
+    // the corpus-absent runner — org #9 sweep, 24055fd), cache
+    // fallback (the campaign working corpus incl. the GB-class
+    // goldens). Callers append "corpus" — this returns the PARENT.
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    if repo.join("corpus/zdec2.xml").is_file() {
+        return repo;
+    }
     PathBuf::from(format!("{}/.cache/zeolite/compiler-goldens", env!("HOME")))
 }
 

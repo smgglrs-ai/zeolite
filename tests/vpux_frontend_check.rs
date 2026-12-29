@@ -31,10 +31,11 @@ use zeolite::vpux_hpi::deserialize_network_metadata;
 
 fn corpus_dir() -> PathBuf {
     // Repo-first (tests/corpus — the five small pinned fixtures,
-    // committed so this gate is hermetic and CI-runnable; the first CI
-    // runs vacuously skipped all five entries on the corpus-absent
-    // runner), cache fallback (the campaign working corpus).
-    // NOTE: callers append "corpus" — this returns the PARENT.
+    // committed so the default-suite gates are hermetic and
+    // CI-runnable; the first CI runs failed or vacuously skipped on
+    // the corpus-absent runner — org #9 sweep, 24055fd), cache
+    // fallback (the campaign working corpus incl. the GB-class
+    // goldens). Callers append "corpus" — this returns the PARENT.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     if repo.join("corpus/zdec2.xml").is_file() {
         return repo;

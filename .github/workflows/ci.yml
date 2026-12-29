@@ -65,7 +65,11 @@ jobs:
       # gates (exec/exec-dpu/l0diff) CANNOT run on GH runners and stay
       # manual (see docs/stage8-verification.md).
       - name: Test
-        run: cargo test
+        # --no-fail-fast: run EVERY test binary and report the full
+        # census — the fail-fast default hid the campaign-probe layer
+        # behind whichever binary failed first (the first CI runs'
+        # lesson, org #9 sweep): one run, complete dependency picture.
+        run: cargo test --no-fail-fast
 
   fmt:
     needs: changes
