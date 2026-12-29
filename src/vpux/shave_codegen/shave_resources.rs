@@ -131,6 +131,20 @@ pub fn kernel_elf_section(entry: &str, arch: &str, sections: &[&str]) -> Option<
         ("softmax", "4000xx") => include_bytes!("../../softmax.4000xx.elf"),
         ("activation_swish", "4000xx") => include_bytes!("../../activation_swish.4000xx.elf"),
         ("eltwise_mul", "4000xx") => include_bytes!("../../eltwise_mul.4000xx.elf"),
+        // the gqa/mnist/m4 chain kernels (the --no-fail-fast census's
+        // kernel class — 18 of the 24 first-census failures were
+        // missing-kernel emission errors; same pinned-checkout source).
+        ("eltwise_add", "4000xx") => include_bytes!("../../eltwise_add.4000xx.elf"),
+        ("rope_pairwise", "4000xx") => include_bytes!("../../rope_pairwise.4000xx.elf"),
+        ("scatter_update", "4000xx") => include_bytes!("../../scatter_update.4000xx.elf"),
+        ("eltwise_greater", "4000xx") => include_bytes!("../../eltwise_greater.4000xx.elf"),
+        ("convert_p01", "4000xx") => include_bytes!("../../convert_p01.4000xx.elf"),
+        ("eltwise_select_p00", "4000xx") => include_bytes!("../../eltwise_select_p00.4000xx.elf"),
+        ("softmax_inner_mask_aware", "4000xx") => {
+            include_bytes!("../../softmax_inner_mask_aware.4000xx.elf")
+        }
+        ("convert_p00", "4000xx") => include_bytes!("../../convert_p00.4000xx.elf"),
+        ("convolution", "4000xx") => include_bytes!("../../convolution.4000xx.elf"),
         _ => return None,
     };
     elf32_section(fixture, sections)
