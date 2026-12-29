@@ -1404,9 +1404,7 @@ mod tests {
         // The chained reference: each conv's f16 output feeds the next.
         let input: Vec<u16> = (0..12 * 12 * 16)
             .map(|k| {
-                crate::workload_dpu::f32_to_f16_bits_generic_pub(
-                    ((k as i32 * 11 + 5) % 9) as f32 - 4.0,
-                )
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(((k * 11 + 5) % 9) as f32 - 4.0)
             })
             .collect();
         let out = model.chain_reference(&input);
@@ -1501,9 +1499,7 @@ mod tests {
         let plain = lower_bytes(CONV_CHAIN).unwrap();
         let input: Vec<u16> = (0..12 * 12 * 16)
             .map(|k| {
-                crate::workload_dpu::f32_to_f16_bits_generic_pub(
-                    ((k as i32 * 11 + 5) % 9) as f32 - 4.0,
-                )
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(((k * 11 + 5) % 9) as f32 - 4.0)
             })
             .collect();
         let relu_out = model.chain_reference(&input);
@@ -2114,7 +2110,7 @@ mod tests {
         m.convs[0].bias = Some("b".into());
         let c = lower(&m).unwrap();
         let input: Vec<u16> = (0..8 * 8 * 4)
-            .map(|k| crate::workload_dpu::f32_to_f16_bits_generic_pub(((k % 7) as i32 - 3) as f32))
+            .map(|k| crate::workload_dpu::f32_to_f16_bits_generic_pub(((k % 7) - 3) as f32))
             .collect();
         let out = c.chain_reference(&input);
         assert!(out.iter().all(|&h| h == 0), "all outputs must be +0.0");
@@ -2147,7 +2143,7 @@ mod tests {
         let plain = chain_model_ir();
         let cplain = lower(&plain).unwrap();
         let input: Vec<u16> = (0..8 * 8 * 4)
-            .map(|k| crate::workload_dpu::f32_to_f16_bits_generic_pub(((k % 5) as i32 - 2) as f32))
+            .map(|k| crate::workload_dpu::f32_to_f16_bits_generic_pub(((k % 5) - 2) as f32))
             .collect();
         let folded = c.chain_reference(&input);
         let mut mid = cplain.convs[0].conv_reference(&input);
@@ -2536,9 +2532,7 @@ mod tests {
         // chain reference verbatim.
         let input: Vec<u16> = (0..28 * 28 * 4)
             .map(|k| {
-                crate::workload_dpu::f32_to_f16_bits_generic_pub(
-                    ((k as i32 * 13 + 7) % 11) as f32 - 5.0,
-                )
+                crate::workload_dpu::f32_to_f16_bits_generic_pub(((k * 13 + 7) % 11) as f32 - 5.0)
             })
             .collect();
         let (t1, l1) = model.full_reference(&input);

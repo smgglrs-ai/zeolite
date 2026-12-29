@@ -120,7 +120,7 @@ pub(crate) fn dequantize_values(
                     .to_le_bytes(),
             ),
             ElemType::F32 => out.extend_from_slice(&(real as f32).to_le_bytes()),
-            _ => out.extend_from_slice(&(real as f64).to_le_bytes()),
+            _ => out.extend_from_slice(&real.to_le_bytes()),
         }
     }
     out

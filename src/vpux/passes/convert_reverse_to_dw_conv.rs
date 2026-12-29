@@ -178,7 +178,7 @@ impl RewritePattern for ReverseOpConverter {
         if is_two_axes_non_hw || is_one_axis_non_w {
             // (:186-195) — the swap-to-HW permutation
             let mut perm: Vec<i64> = (0..4).collect();
-            let find = |v: i64, perm: &[i64]| perm.iter().position(|&p| p == v).unwrap() as usize;
+            let find = |v: i64, perm: &[i64]| perm.iter().position(|&p| p == v).unwrap();
             if is_two_axes {
                 let it_axis2 = find(axis_reverse2, &perm);
                 perm.swap(3, it_axis2);

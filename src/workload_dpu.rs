@@ -599,7 +599,7 @@ pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
         return 0;
     }
     let e = (32 - m.leading_zeros()) as i32 - 1; // exponent
-    let mant = ((m as u32) << (10 - e)) & 0x3ff; // top 10 bits after the implicit 1
+    let mant = (m << (10 - e)) & 0x3ff; // top 10 bits after the implicit 1
     (((e + 15) as u16) << 10) | mant as u16
 }
 

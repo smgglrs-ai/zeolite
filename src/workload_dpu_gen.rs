@@ -842,7 +842,7 @@ pub fn gen_conv_invariant(
     // z_config: addr_format_sel (bit 31, dpu_invariant_rewriter.cpp:182) |
     // cm_sp_pattern << 13 (lower_to_registers.hpp:237; pattern from
     // bufferize_vpu_nce_ops_interface.cpp:488).
-    r.z_config = 0x8000_0000 | ((spec.cm_sp_pattern() as u32) << 13);
+    r.z_config = 0x8000_0000 | (spec.cm_sp_pattern() << 13);
     // kernel_pad_cfg: kernel_y<<5 | kernel_x<<9 (configureKernel +
     // lower_to_registers.hpp:175-178), pad enables bits 1..4, act_dense
     // bit 15 (lower_to_registers.hpp:222), wt_dense bit 16 (:276),
@@ -1179,7 +1179,7 @@ pub fn gen_conv_variant(
     let own_addr = cfg.own_variant_addr;
     let mut r = VpuDPUVariantRegisters::default();
     // invar_ptr = (inv addr >> 5) | var_tag << 16 (dpu.cpp:245-258).
-    r.invar_ptr = (((inv_addr >> 5) as u32) & 0xFFFF) | ((cfg.workload_id as u32 + 1) << 16);
+    r.invar_ptr = (((inv_addr >> 5) as u32) & 0xFFFF) | ((cfg.workload_id + 1) << 16);
     // workload_size = the SLAB's input window (buildIDUWorkloadSet:16-22
     // -> lower_to_registers.hpp:800-810, z aligned up to 16) plus the
     // IDU edge pad counts (IDUPaddingOp -> lowerToRegIDUPaddingOp:
@@ -2632,7 +2632,7 @@ mod tests {
         let spec = DpuConvSpec::golden();
         let plan = DpuCmxPlan::golden();
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 1 as u64,
+            own_variant_addr: plan.variant_addr + 224 * 1_u64,
             inv_idx: 1, // the conv is invariant[1] (the eltwise is [0])
             workload_id: 1,
             wait_mask_lo: 0x4,  // b2: weights + act ready
@@ -2666,7 +2666,7 @@ mod tests {
         let spec = DpuConvSpec::golden();
         let plan = DpuCmxPlan::golden();
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 1 as u64,
+            own_variant_addr: plan.variant_addr + 224 * 1_u64,
             inv_idx: 1,
             workload_id: 1,
             wait_mask_lo: 0x4,
@@ -2702,7 +2702,7 @@ mod tests {
         let mut spec = DpuConvSpec::second();
         let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 0 as u64,
+            own_variant_addr: plan.variant_addr + 224 * 0_u64,
             inv_idx: 0,
             workload_id: 0,
             wait_mask_lo: 0x2,
@@ -2988,7 +2988,7 @@ mod tests {
 
         let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
         let task = DpuTaskCfg {
-            own_variant_addr: plan.variant_addr + 224 * 0 as u64,
+            own_variant_addr: plan.variant_addr + 224 * 0_u64,
             inv_idx: 0,
             workload_id: 0,
             wait_mask_lo: 0x2,
@@ -3252,7 +3252,7 @@ mod tests {
             };
             let plan = DpuCmxPlan::for_spec(&spec, 1, 1);
             let task = DpuTaskCfg {
-                own_variant_addr: plan.variant_addr + 224 * 0 as u64,
+                own_variant_addr: plan.variant_addr + 224 * 0_u64,
                 inv_idx: 0,
                 workload_id: 0,
                 wait_mask_lo: 0x2,

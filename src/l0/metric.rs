@@ -665,11 +665,7 @@ impl MetricQueryPool {
             }
         };
         unsafe {
-            std::ptr::write_bytes(
-                p_query_pool_buffer.get_base_pointer() as *mut u8,
-                0,
-                buffer_size,
-            );
+            std::ptr::write_bytes(p_query_pool_buffer.get_base_pointer(), 0, buffer_size);
         }
         Ok(Box::new(MetricQueryPool {
             p_context,

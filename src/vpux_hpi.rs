@@ -2046,7 +2046,7 @@ impl HostParsedInference {
             } else {
                 // vpux_hpi.cpp:315-319
                 let symbol_table = arch_specific_hpi
-                    .get_symbol_table(self.metadata.m_resource_requirements.nn_slice_count as u8);
+                    .get_symbol_table(self.metadata.m_resource_requirements.nn_slice_count);
                 loaders[0]
                     .load(
                         &symbol_table,

@@ -203,10 +203,7 @@ fn handle_negative_indices(
         ElemType::I64,
         in_ty.mem_kind,
     );
-    let new_bytes: Vec<u8> = values
-        .iter()
-        .flat_map(|v| (*v as i64).to_le_bytes())
-        .collect();
+    let new_bytes: Vec<u8> = values.iter().flat_map(|v| (*v).to_le_bytes()).collect();
     let loc = ctx.op(decl).loc.clone().unwrap_or_default();
     let new = crate::vpux::ir::create_op_at(
         ctx,

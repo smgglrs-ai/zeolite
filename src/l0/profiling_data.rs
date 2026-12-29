@@ -202,11 +202,7 @@ impl GraphProfilingPool {
             return Err(ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY);
         }
         unsafe {
-            std::ptr::write_bytes(
-                profiling_memory.get_base_pointer() as *mut u8,
-                0,
-                alloc_size,
-            );
+            std::ptr::write_bytes(profiling_memory.get_base_pointer(), 0, alloc_size);
         }
         Ok(Box::new(GraphProfilingPool {
             ctx,

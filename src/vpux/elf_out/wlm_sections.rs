@@ -161,7 +161,7 @@ pub fn emit_bootstrap_section(ctx: &IrContext) -> Vec<u8> {
         if ctx.op(o).name.dialect != "VPURT" || ctx.op(o).name.op != "ConfigureBarrier" {
             continue;
         }
-        let pid = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0) as i64;
+        let pid = ctx.get_attr(o, "id").and_then(|a| a.as_int()).unwrap_or(0);
         let this_vidx = vidx;
         vidx += 1;
         if seen.contains(&pid) {

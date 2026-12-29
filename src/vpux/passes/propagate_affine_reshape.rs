@@ -526,7 +526,7 @@ impl RewritePattern for MoveThroughConcat {
                     .iter()
                     .zip(cur_before.iter())
                     .filter(|(a, b)| a != b)
-                    .count() as usize;
+                    .count();
                 if different > modified_axes.len() {
                     return Ok(false);
                 }

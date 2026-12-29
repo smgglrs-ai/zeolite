@@ -71,7 +71,7 @@ pub fn roundtrip_emit(blob: &[u8]) -> Result<Vec<u8>, String> {
                     s.set_size(sym.st_size.try_into().unwrap_or(usize::MAX));
                     s.set_type(elf64_sym_type(sym.st_info));
                     s.set_binding(elf64_sym_binding(sym.st_info));
-                    s.set_visibility((sym.st_other & 0x3) as u8);
+                    s.set_visibility(sym.st_other & 0x3);
                     if u32::from(sym.st_shndx) != SHN_UNDEF
                         && sym.st_shndx != 0
                         && (sym.st_shndx as usize) < elf.sections.len()

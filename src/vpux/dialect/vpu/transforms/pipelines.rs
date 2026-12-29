@@ -671,8 +671,7 @@ fn no_adjust_for_optimized_layers_firing_form(ctx: &IrContext) -> bool {
                     .copied()
                     .unwrap_or(perm[rank - 1]);
                 let last_dim_in_mem = perm[rank - 1];
-                let axis_zero_fires =
-                    axis != last_dim_in_mem.0 as i64 && axis == lowest_dim.0 as i64;
+                let axis_zero_fires = axis != last_dim_in_mem.0 && axis == lowest_dim.0;
                 // adjustForMultiShaveOpt (:152-183) — only NCHW/NHWC;
                 // the tile dim (order.dimAt(1)) must be after the axis
                 // dim, and the tile dim small
@@ -681,7 +680,7 @@ fn no_adjust_for_optimized_layers_firing_form(ctx: &IrContext) -> bool {
                     && rank == 4
                 {
                     let tile_dim = perm[1];
-                    let axis_pos = perm.iter().position(|&d| d.0 as i64 == axis).unwrap_or(0);
+                    let axis_pos = perm.iter().position(|&d| d.0 == axis).unwrap_or(0);
                     let tile_pos = 1;
                     if tile_pos < axis_pos {
                         // getTotalSizeBeforeDim(axisDim)

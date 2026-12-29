@@ -314,7 +314,7 @@ fn group_front_tile_list(
         (tile, list)
     } else {
         // DPU: the queue id is the tile index; all DPU tasks on list 0
-        (queue.id as i64, 0)
+        (queue.id, 0)
     }
 }
 
@@ -364,7 +364,7 @@ fn plan_fetch_dma_dpu(
             consumes: vec![],
             produces_in: vec![],
             executor: "DPU".to_string(),
-            queue_id: queue.id as i64,
+            queue_id: queue.id,
             tile_idx,
             list_idx,
             group_idx: group_idx as i64,
@@ -427,7 +427,7 @@ fn plan_fetch_dma_dpu(
             consumes: vec![],
             produces_in: vec![],
             executor: "DPU".to_string(),
-            queue_id: queue.id as i64,
+            queue_id: queue.id,
             tile_idx: 0,
             list_idx: 0,
             group_idx: group_idx as i64,
@@ -436,7 +436,7 @@ fn plan_fetch_dma_dpu(
             // reuseDmaWaitBar -> FetchDMA -> reuseDMA (:215-221)
             fetch_dma_data.insertion_point = reuse - 1;
             for &wait_bar in barrier_info.get_wait_barriers(reuse).iter() {
-                fetch_dma_data.consumes.push(Ref::Real(wait_bar as usize));
+                fetch_dma_data.consumes.push(Ref::Real(wait_bar));
             }
         } else {
             let dummy_barrier_one_producer = last_task_grand_parent_group;
@@ -551,7 +551,7 @@ fn plan_fetch_dma_shv(
             consumes: vec![],
             produces_in: vec![],
             executor: "SHAVE_ACT".to_string(),
-            queue_id: queue.id as i64,
+            queue_id: queue.id,
             tile_idx,
             list_idx,
             group_idx: group_idx as i64,
@@ -619,7 +619,7 @@ fn plan_fetch_dma_shv(
             consumes: vec![],
             produces_in: vec![],
             executor: "SHAVE_ACT".to_string(),
-            queue_id: queue.id as i64,
+            queue_id: queue.id,
             tile_idx: 0,
             list_idx: 0,
             group_idx: group_idx as i64,
@@ -630,7 +630,7 @@ fn plan_fetch_dma_shv(
             let wait_bars: Vec<usize> = barrier_info
                 .get_wait_barriers(reuse)
                 .iter()
-                .map(|&b| b as usize)
+                .map(|&b| b)
                 .collect();
             for &wait_bar in &wait_bars {
                 fetch_dma_data.consumes.push(Ref::Real(wait_bar));
@@ -675,7 +675,7 @@ fn plan_fetch_dma_shv(
                 {
                     planned
                         .barrier_add_consumer_producer_map
-                        .entry(Ref::Real(wait_bar as usize))
+                        .entry(Ref::Real(wait_bar))
                         .or_default()
                         .0
                         .push(last_task_parent_group);
@@ -1085,7 +1085,7 @@ fn verify_fetch_dma_dependencies(
                 group_front_tile_list(module, barrier_info, *queue, traveling_group[0] as usize);
             let key = (
                 executor_name.to_string(),
-                queue.id as i64,
+                queue.id,
                 tile_idx,
                 list_idx,
                 group_idx as i64,

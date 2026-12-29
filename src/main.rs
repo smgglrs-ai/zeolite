@@ -6686,7 +6686,7 @@ fn run_rope_blob(
                         // outside the pinned domain: the kernel
                         // saturates where f32 arithmetic gives NaN)
                         let r = step_state(&mut state);
-                        (r & 0x8000) | (((((r >> 10) & 0x7) + 11) as u16) << 10) | (r & 0x3ff)
+                        (r & 0x8000) | ((((r >> 10) & 0x7) + 11) << 10) | (r & 0x3ff)
                     }
                 })
                 .collect();
@@ -6712,7 +6712,7 @@ fn run_rope_blob(
                     let sign = r & 0x8000;
                     let mant = r & 0x03ff;
                     let exp = ((r >> 10) & 0x7) as i32 + 11; // [-4, 4)
-                    (sign | ((exp as u16) << 10) | mant) as u16
+                    (sign | ((exp as u16) << 10) | mant)
                 };
                 (
                     (0..n).map(|_| rand_finite(&mut state)).collect(),
@@ -11729,7 +11729,7 @@ fn run_graph_blob(
                     let mut st: u32 = 0x2026_1228;
                     for i in 0..len / 2 {
                         st = st.wrapping_mul(1664525).wrapping_add(1013904223);
-                        *(ptr as *mut u16).add(i) = (0x3800 | (st & 0x03FF) as u16) as u16;
+                        *(ptr as *mut u16).add(i) = (0x3800 | (st & 0x03FF) as u16);
                     }
                 }
                 _ => {

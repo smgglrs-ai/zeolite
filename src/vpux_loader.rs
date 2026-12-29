@@ -1992,7 +1992,7 @@ impl VpuxLoader {
 
                 for sym_tab in sym_tabs.iter().take(sym_tabs_size) {
                     let sym_type = elf64_st_type(sym_tab.st_info as u64) as u8;
-                    if sym_type == VPU_STT_ENTRY as u8 {
+                    if sym_type == VPU_STT_ENTRY {
                         let sec_indx = sym_tab.st_shndx as usize;
                         let info = self
                             .infer_buffer_container

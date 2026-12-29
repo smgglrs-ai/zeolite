@@ -68,7 +68,7 @@ impl Device {
             }
             // Single-pass name read: 63 bytes is plenty for "intel_vpu"/"intel_npu".
             let mut name = [0u8; 64];
-            version.name_len = name.len() as usize - 1;
+            version.name_len = name.len() - 1;
             version.name = name.as_mut_ptr() as *mut _;
             if ioctl_arg(file.as_raw_fd(), IOCTL_DRM_VERSION, &mut version).is_err() {
                 continue;

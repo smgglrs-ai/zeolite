@@ -115,18 +115,18 @@ fn generate_softmax_attr(
 
     // (:70-90) the dims and strides, minor-to-major (REVERSED mem
     // order), the strides in ELEMENTS
-    let mut in_dims: Vec<i64> = in_mem_shape.iter().rev().map(|&d| d as i64).collect();
+    let mut in_dims: Vec<i64> = in_mem_shape.iter().rev().map(|&d| d).collect();
     let elem_bits_in = input.elem_type.bit_width() as i64;
     let elem_bits_out = output.elem_type.bit_width() as i64;
     let mut in_strides: Vec<i64> = in_mem_strides_bits
         .iter()
         .rev()
-        .map(|&s| s as i64 / elem_bits_in)
+        .map(|&s| s / elem_bits_in)
         .collect();
     let mut out_strides: Vec<i64> = out_mem_strides_bits
         .iter()
         .rev()
-        .map(|&s| s as i64 / elem_bits_out)
+        .map(|&s| s / elem_bits_out)
         .collect();
 
     in_dims.resize(MAX_NUM_DIMS, 0);

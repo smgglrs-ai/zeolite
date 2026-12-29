@@ -437,7 +437,7 @@ impl<'m, 'a> ShapeEval<'m, 'a> {
             let mut out = Vec::new();
             for o in 0..outer {
                 for src in &srcs {
-                    let n = (src.len() as i64 / (outer * inner).max(1)) as i64;
+                    let n = (src.len() as i64 / (outer * inner).max(1));
                     for k in 0..(n * inner) {
                         out.push(src[(o * n * inner + k) as usize]);
                     }
@@ -448,7 +448,7 @@ impl<'m, 'a> ShapeEval<'m, 'a> {
             let mut out = Vec::new();
             for o in 0..outer {
                 for src in &ints {
-                    let n = (src.len() as i64 / (outer * inner).max(1)) as i64;
+                    let n = (src.len() as i64 / (outer * inner).max(1));
                     for k in 0..(n * inner) {
                         out.push(src[(o * n * inner + k) as usize]);
                     }

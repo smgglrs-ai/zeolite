@@ -258,7 +258,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 fn hash_frames(frames: &[usize; MAX_FRAMES], depth: usize) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for f in frames.iter().take(depth) {
-        let b = (*f as usize).to_le_bytes();
+        let b = (*f).to_le_bytes();
         for x in b {
             h ^= x as u64;
             h = h.wrapping_mul(0x100000001b3);
@@ -566,7 +566,7 @@ pub fn dump_full(tag: &str) {
                 .frames
                 .iter()
                 .take(s.depth)
-                .map(|f| format!("{:x}", *f as usize))
+                .map(|f| format!("{:x}", { *f }))
                 .collect();
             eprintln!("alloc-profile:   addrs {}", addrs.join(" "));
         }

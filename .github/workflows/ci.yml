@@ -182,7 +182,6 @@ jobs:
           -A clippy::ptr_eq
           -A clippy::too_many_arguments
           -A clippy::type_complexity
-          -A clippy::unnecessary_cast
           -A clippy::unnecessary_unwrap
           -A clippy::uninit_vec
           -A clippy::useless_vec

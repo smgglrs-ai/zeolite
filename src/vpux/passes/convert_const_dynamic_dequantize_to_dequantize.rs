@@ -322,8 +322,8 @@ impl RewritePattern for ConvertConstantDynamicDequantizeToDequantize {
                 let is_signed = elem.is_signed_int();
                 flags = if is_signed { QUANT_FLAG_SIGNED } else { 0 };
                 let (mn, mx) = elem.int_storage_range()?;
-                storage_min = mn as i64;
-                storage_max = mx as i64;
+                storage_min = mn;
+                storage_max = mx;
             }
         }
 

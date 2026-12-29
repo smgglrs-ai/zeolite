@@ -315,10 +315,7 @@ fn convert_depth_first_op(rw: &mut PatternRewriter, d2s_op: OpId) -> Result<bool
         vec![out_ty],
     );
     for (k, v) in [
-        (
-            "strides",
-            Attribute::IntArray(vec![stride_x as i64, stride_y as i64]),
-        ),
+        ("strides", Attribute::IntArray(vec![stride_x, stride_y])),
         ("pads_begin", Attribute::IntArray(vec![pad_top, pad_left])),
         ("pads_end", Attribute::IntArray(vec![pad_bottom, pad_right])),
         ("dilations", Attribute::IntArray(vec![dilate_x, dilate_y])),

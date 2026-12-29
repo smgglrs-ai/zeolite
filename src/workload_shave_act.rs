@@ -1598,7 +1598,7 @@ pub fn build_ffn_blob(layers: &[FfnLayer], cfg: &FfnConfig) -> Vec<u8> {
                             act_region_bytes: kch * 2,
                             // the chunk's ODU target: the partial's out
                             // region + the pane base.
-                            odu_out_addr: out_p[p] as u64 + (pane * pane_w * 2) as u64,
+                            odu_out_addr: out_p[p] + (pane * pane_w * 2) as u64,
                             // the double-buffered KG slots (the oracle's
                             // +0x20000/+0x98000 pair).
                             wt_base: data_slots[f % 2] - 0x240,
@@ -4063,10 +4063,10 @@ mod tests {
         // real-fractional weights (the u8-pc dequant class: f16 values
         // with full mantissas) + a real-fractional input
         let w: Vec<u16> = (0..32 * 64)
-            .map(|i| f32_to_f16_bits_generic_pub(((i as i32 % 37) as f32 - 18.0) / 7.0))
+            .map(|i| f32_to_f16_bits_generic_pub(((i % 37) as f32 - 18.0) / 7.0))
             .collect();
         let x: Vec<u16> = (0..64)
-            .map(|i| f32_to_f16_bits_generic_pub(((i as i32 % 11) as f32 - 5.0) / 3.0))
+            .map(|i| f32_to_f16_bits_generic_pub(((i % 11) as f32 - 5.0) / 3.0))
             .collect();
         let cfg = FfnConfig {
             real_mm_weights: Some(&[w.clone()]),

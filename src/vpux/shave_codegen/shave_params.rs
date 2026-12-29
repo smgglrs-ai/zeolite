@@ -274,9 +274,9 @@ pub fn emit_shave_params(ctx: &IrContext, task: OpId) -> ShaveParams {
             let mut normalized = vec![0i64; rank];
             for i in (0..rank).rev() {
                 if mem_shape[i] == 1 && i + 1 < rank {
-                    normalized[i] = normalized[i + 1] * mem_shape[i + 1] as i64;
+                    normalized[i] = normalized[i + 1] * mem_shape[i + 1];
                 } else {
-                    normalized[i] = mem_strides[i] as i64;
+                    normalized[i] = mem_strides[i];
                 }
             }
             for s in normalized.iter().rev() {

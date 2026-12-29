@@ -43,8 +43,7 @@ fn get_shape_cast_expanded_shape_keep_dim_c(
     origin_shape: &[i64],
 ) -> Option<Vec<i64>> {
     let input_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
-    let size_to_align =
-        crate::vpux::dialect::layout_info::nce::get_alignment(&input_ty.elem_type) as i64;
+    let size_to_align = crate::vpux::dialect::layout_info::nce::get_alignment(&input_ty.elem_type);
     let channel_size = origin_shape[1];
     // Least Common Multiple
     let new_channel_size = num_lcm(channel_size, size_to_align);

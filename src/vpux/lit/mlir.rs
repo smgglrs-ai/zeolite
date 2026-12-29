@@ -1050,7 +1050,7 @@ fn parse_stmt(
                 .strip_prefix('#')
                 .and_then(|alias| {
                     dims_order_from_alias(alias)
-                        .map(|o| o.to_permutation().iter().map(|d| d.0 as i64).collect())
+                        .map(|o| o.to_permutation().iter().map(|d| d.0).collect())
                         .or_else(|| {
                             aliases
                                 .iter()
@@ -1087,7 +1087,7 @@ fn parse_stmt(
                     .strip_prefix('#')
                     .and_then(|alias| {
                         dims_order_from_alias(alias)
-                            .map(|o| o.to_permutation().iter().map(|d| d.0 as i64).collect())
+                            .map(|o| o.to_permutation().iter().map(|d| d.0).collect())
                             .or_else(|| {
                                 aliases
                                     .iter()

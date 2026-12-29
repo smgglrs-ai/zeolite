@@ -568,7 +568,7 @@ fn build_scan(
     ctx: &IrContext,
     func_block: crate::vpux::ir::BlockId,
 ) -> LinearScan<ValueId, LinearScanHandler> {
-    let mut handler = LinearScanHandler::new(DEFAULT_CMX_ALIGNMENT as u64);
+    let mut handler = LinearScanHandler::new(DEFAULT_CMX_ALIGNMENT);
     for &op in &ctx.block(func_block).ops {
         if !is_alloc_op(ctx, op) {
             continue;

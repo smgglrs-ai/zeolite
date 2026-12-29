@@ -353,7 +353,7 @@ fn permuted_strides_type(
     let elem_bits = out_ty.elem_type.bit_width() as i64;
     let mut out_mem_strides: Vec<i64> = Vec::with_capacity(out_mem_shape.len());
     for (i, &d) in out_mem_shape.iter().enumerate() {
-        let src_stride = src_mem_strides[mem_perm[i] as usize] as i64;
+        let src_stride = src_mem_strides[mem_perm[i] as usize];
         // the size-1 dims normalize to the element stride (mlir's
         // canonical form — the reference's [16,1,1,1])
         if d == 1 {
@@ -400,12 +400,12 @@ fn reshaped_strides_type(src_ty: &NdType, out_ty: &NdType) -> Result<NdType, Pas
     let mut in_strides_mem_dims: Vec<usize> = Vec::new();
     for ind in (0..in_mem_shape.len()).rev() {
         if ind == in_mem_shape.len() - 1 {
-            if in_mem_strides[ind] as i64 != elem_bits {
+            if in_mem_strides[ind] != elem_bits {
                 in_strides_mem_dims.push(ind);
             }
         } else {
             let prev = ind + 1;
-            if in_mem_strides[ind] as i64 != in_mem_strides[prev] as i64 * in_mem_shape[prev] {
+            if in_mem_strides[ind] != in_mem_strides[prev] * in_mem_shape[prev] {
                 in_strides_mem_dims.push(ind);
             }
         }
@@ -485,7 +485,7 @@ fn reshaped_strides_type(src_ty: &NdType, out_ty: &NdType) -> Result<NdType, Pas
     }
     // :148-157 — the strided carry + the compact-left re-derivation
     if in_product == out_product {
-        out_mem_strides[boundary] = in_mem_strides[in_strides_mem_dim] as i64;
+        out_mem_strides[boundary] = in_mem_strides[in_strides_mem_dim];
         let mut ind = boundary as i64 - 1;
         while ind >= 0 {
             out_mem_strides[ind as usize] =

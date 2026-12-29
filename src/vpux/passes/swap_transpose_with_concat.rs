@@ -192,7 +192,7 @@ impl RewritePattern for ConcatConverter {
             .order
             .to_permutation()
             .iter()
-            .map(|d| d.0 as i64)
+            .map(|d| d.0)
             .collect();
         // DimsOrder::fromAffineMap(permutation).toPermutation() — the
         // transpose order's dim permutation (out position -> in dim)

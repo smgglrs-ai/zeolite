@@ -653,7 +653,7 @@ impl WeightsDequantizeStructureInfo {
             // outweigh the runtime dequant overhead.
             const K_MIN_TABLE_SIZE_FOR_I8: i64 = 32 * 1024 * 1024;
             let in_ty = ctx.value(self.input_value).ty.clone();
-            let table_bytes: i64 = in_ty.shape.raw().iter().map(|&d| d as i64).product::<i64>()
+            let table_bytes: i64 = in_ty.shape.raw().iter().map(|&d| d).product::<i64>()
                 * (in_ty.elem_type.bit_width() as i64)
                 / 8;
             if table_bytes < K_MIN_TABLE_SIZE_FOR_I8 {

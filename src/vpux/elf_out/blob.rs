@@ -501,7 +501,7 @@ fn emit_blob_inner(
                 .or_else(|| op.attrs.get("byte_offset"))
                 .and_then(|a| a.as_int())
                 .unwrap_or(0) as u64;
-            let size = ctx.value(op.results[0]).ty.total_alloc_size() as u64;
+            let size = ctx.value(op.results[0]).ty.total_alloc_size();
             extent = extent.max(off + size);
         }
         writer.section_mut(s).set_size(extent);
@@ -714,7 +714,7 @@ fn emit_blob_inner(
         let s = writer.symbol_mut(r);
         s.set_value(*value);
         s.set_size(*size as usize);
-        s.set_type(*ty as u32);
+        s.set_type(*ty);
         s.set_binding(STB_LOCAL as u32);
         let rel = related.or_else(|| {
             sec_index

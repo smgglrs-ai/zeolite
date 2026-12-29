@@ -1262,11 +1262,7 @@ pub fn create_permute_cast(
         if !name.is_empty() {
             name.to_string()
         } else {
-            let perm: Vec<i64> = mem_perm
-                .to_permutation()
-                .iter()
-                .map(|d| d.0 as i64)
-                .collect();
+            let perm: Vec<i64> = mem_perm.to_permutation().iter().map(|d| d.0).collect();
             format!(
                 "[{}]",
                 perm.iter()
@@ -1284,9 +1280,8 @@ pub fn create_permute_cast(
     );
     // the resolved-permutation shadows (the parse stamps the same pair
     // — the patterns read the IntArray form)
-    let perm_of = |o: &DimsOrder| {
-        Attribute::IntArray(o.to_permutation().iter().map(|d| d.0 as i64).collect())
-    };
+    let perm_of =
+        |o: &DimsOrder| Attribute::IntArray(o.to_permutation().iter().map(|d| d.0).collect());
     ctx.set_attr(op, "dst_order_value", perm_of(&dst_order));
     ctx.set_attr(op, "mem_perm_value", perm_of(&mem_perm));
     Ok(op)

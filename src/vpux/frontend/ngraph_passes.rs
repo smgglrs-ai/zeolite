@@ -619,7 +619,7 @@ fn f64_to_f16(v: f64) -> u16 {
     }
     if e <= 0 {
         // subnormal (with RNE rounding)
-        let m = (mant | 0x80_0000) as u32;
+        let m = (mant | 0x80_0000);
         let shift = (1 - e) as u32 + 13;
         if shift >= 32 {
             return sign;

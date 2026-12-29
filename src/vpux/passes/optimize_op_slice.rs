@@ -548,11 +548,7 @@ impl RewritePattern for SliceConcatRewriter {
         if concat_axis != ref_slice_axis {
             let in_ty = rw.ctx.value(slice_parent).ty.clone();
             let dims_order = in_ty.order;
-            let mut perm_vec: Vec<i64> = dims_order
-                .to_permutation()
-                .iter()
-                .map(|d| d.0 as i64)
-                .collect();
+            let mut perm_vec: Vec<i64> = dims_order.to_permutation().iter().map(|d| d.0).collect();
             let ca = Dim(concat_axis as i64);
             let sa = Dim(ref_slice_axis as i64);
             perm_vec.swap(

@@ -236,7 +236,7 @@ impl Context {
             };
 
             p.id = bo.get_id();
-            p.pageSize = self.get_device_context().get_driver_api().get_page_size() as usize;
+            p.pageSize = self.get_device_context().get_driver_api().get_page_size();
 
             // memory.cpp:177-188 — external-memory export fd in pNext.
             if !p.pNext.is_null()

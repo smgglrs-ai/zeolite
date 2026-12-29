@@ -320,7 +320,7 @@ impl DiskCache {
                 // Posix struct stat is used because std::filesystem only shows
                 // timestamp of last write.
                 sorted_files
-                    .entry(stat.st_atime as i64)
+                    .entry(stat.st_atime)
                     .or_default()
                     .push(name.to_string());
             };

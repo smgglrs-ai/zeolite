@@ -377,7 +377,7 @@ pub(crate) fn permute_dma_sub_input_shapes_exist(
     else {
         return false;
     };
-    if does_permute_have_sub_byte_stride(in_ty.elem_type.bit_width() as u32) {
+    if does_permute_have_sub_byte_stride(in_ty.elem_type.bit_width()) {
         return false;
     }
     let mem_shape: Vec<i64> = order_perm.iter().map(|&d| in_shape[d as usize]).collect();
@@ -403,7 +403,7 @@ pub(crate) fn is_beneficial_for_using_permute_dma(
         &in_shape,
         in_ty.order == DimsOrder::NHWC,
         out_ty.order == DimsOrder::NCHW,
-        in_ty.elem_type.bit_width() as u32,
+        in_ty.elem_type.bit_width(),
     ) {
         return false;
     }

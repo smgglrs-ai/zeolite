@@ -3339,7 +3339,7 @@ fn emit_dpu_tasks(
             // hwp_cmx_mem_addr = 0, the variant's stat_en bits clear,
             // hwp_wload_id = 0.
             {
-                let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+                let invp = &mut inv as *mut crate::workload_dpu::VpuDPUInvariant;
                 unsafe {
                     (*invp).registers.hwp_ctrl = 0;
                     (*invp).registers.hwp_cmx_mem_addr = 0;
@@ -3366,7 +3366,7 @@ fn emit_dpu_tasks(
             //   golden's superdense 3x3 MaxPool [1,16,4,4] NCHW — W=4 is
             //   not 16-aligned, nce_sparsity.cpp:443-455).
             {
-                let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+                let invp = &mut inv as *mut crate::workload_dpu::VpuDPUInvariant;
                 let out_order = out_ty.order.canonical_name().to_string();
                 let out_mem_inner = out_ty.mem_shape().last().copied().unwrap_or(0);
                 let out_elem_bits = out_ty.elem_type.bit_width() as i64;
@@ -3501,7 +3501,7 @@ fn emit_dpu_tasks(
             //   weight_size = operand A's ELEMENT count (the golden's
             //   0x400 = its [1,16,8,8] A), weight_num = z.
             if task_type == 4 {
-                let invp = &mut inv as *mut _ as *mut crate::workload_dpu::VpuDPUInvariant;
+                let invp = &mut inv as *mut crate::workload_dpu::VpuDPUInvariant;
                 let elop_op = ctx
                     .get_attr(inner, "eltwise_type")
                     .and_then(|a| a.as_int())
@@ -3538,7 +3538,7 @@ fn emit_dpu_tasks(
             // +0x4000 (rec 39). Single-workload conv tasks keep
             // out_z = 0 -> no window — byte-unchanged on the majority.
             if task_type != 4 && weight_table_v.is_some() {
-                let out_c = os[1].max(1) as i64;
+                let out_c = os[1].max(1);
                 let off = ctx
                     .get_attr(inner, "out_channel_offset")
                     .and_then(|a| a.as_int())
