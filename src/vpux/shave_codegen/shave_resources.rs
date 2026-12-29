@@ -120,6 +120,17 @@ pub fn kernel_elf_section(entry: &str, arch: &str, sections: &[&str]) -> Option<
     let fixture: &[u8] = match (entry, arch) {
         ("rope_ilv", "4000xx") => include_bytes!("../../rope_ilv.4000xx.elf"),
         ("nnActEntry", "4000xx") => include_bytes!("../../nnActEntry.4000xx.elf"),
+        // the four zdec2-chain kernels (the ds46 free-list pin's
+        // emission needs them; before this, they resolved only via the
+        // hardcoded local npu_compiler checkout — absent on CI runners
+        // and any other host — the first CI runs' census, org #9
+        // sweep): copied verbatim from the pinned reference checkout's
+        // act_shave_bin prebuild (the same source the two fixtures
+        // above came from).
+        ("convert", "4000xx") => include_bytes!("../../convert.4000xx.elf"),
+        ("softmax", "4000xx") => include_bytes!("../../softmax.4000xx.elf"),
+        ("activation_swish", "4000xx") => include_bytes!("../../activation_swish.4000xx.elf"),
+        ("eltwise_mul", "4000xx") => include_bytes!("../../eltwise_mul.4000xx.elf"),
         _ => return None,
     };
     elf32_section(fixture, sections)
