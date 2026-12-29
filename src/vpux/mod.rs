@@ -1,8 +1,8 @@
 //! The npu_compiler 1:1 translation scaffold (wave 0).
 //!
 //! Reference: ~/Code/github.com/openvinotoolkit/npu_compiler @ 0ce4ad625
-//! ("UD2026.44 RC3") — the Intel NPU compiler (vpux_compiler, ~450k l C++
-//! + ~76k l .td, plus vpux_utils / vm_runtime / npu_bytecode_utils /
+//! ("UD2026.44 RC3") — the Intel NPU compiler (vpux_compiler, ~450k l
+//! C++ + ~76k l .td, plus vpux_utils / vm_runtime / npu_bytecode_utils /
 //! vpux_driver_compiler). The full translation plan, wave decomposition and
 //! equivalence-gate definitions live in docs/vpux-translation.md.
 //!
