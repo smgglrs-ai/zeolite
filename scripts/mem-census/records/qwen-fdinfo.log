@@ -1,0 +1,106 @@
+[1798584368.771415501 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	0
+drm-shared-memory:	0
+[1798584369.320752539 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	0
+drm-shared-memory:	0
+[1798584369.877863431 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	0
+drm-shared-memory:	0
+[1798584370.433543617 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	0
+drm-shared-memory:	0
+[1798584370.995236315 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	3645980 KiB
+drm-shared-memory:	0
+drm-resident-memory:	161932 KiB
+[1798584371.646587329 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	3645980 KiB
+drm-shared-memory:	0
+drm-resident-memory:	161932 KiB
+[1798584372.225548411 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	3645980 KiB
+drm-shared-memory:	0
+drm-resident-memory:	3645980 KiB
+[1798584372.793014929 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	3645980 KiB
+drm-shared-memory:	0
+drm-resident-memory:	3645980 KiB
+[1798584373.382494284 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	3645980 KiB
+drm-shared-memory:	0
+drm-resident-memory:	3645980 KiB
+[1798584373.955323103 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	3599480 KiB
+drm-shared-memory:	0
+drm-resident-memory:	3599480 KiB
+[1798584374.506701668 fd=3] pos:	0
+flags:	02500002
+mnt_id:	41
+ino:	347
+drm-driver:	intel_vpu
+drm-client-id:	945
+drm-pdev:	0000:00:0b.0
+drm-total-memory:	60032 KiB
+drm-shared-memory:	0
+drm-resident-memory:	60032 KiB

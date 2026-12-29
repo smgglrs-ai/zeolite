@@ -1,0 +1,2 @@
+ts,npu_mem_bytes,npu_busy_us,npu_freq_mhz,rss_kb,hwm_kb,fd_total_mem,fd_shared_mem,fd_extra_keys
+1798584351.201552228,68714496,6121987878,0,400,528,,,

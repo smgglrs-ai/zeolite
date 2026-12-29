@@ -1,0 +1,5 @@
+  arg[0] IN  'Input3' dims [1, 1, 28, 28] net Fp32 dev Fp32 = 3136 B
+  arg[1] OUT 'Plus214_Output_0' dims [1, 10] net Fp32 dev Fp32 = 40 B
+  wrote 40 B to /tmp/opencode/zeolite-mem-census/mnist-out.0
+  exec: 7.736802ms end-to-end (cold), 1 in / 1 out
+exec-graph: PASS

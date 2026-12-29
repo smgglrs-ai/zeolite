@@ -1,0 +1,8 @@
+zes_device_dditable_t: 40 slots, non-null at [0, 9, 29]
+  slot  0 = 0x7f3c7e633320  pfnGetProperties
+  slot  9 = 0x7f3c7e6332d0  pfnEnumEngineGroups
+  slot 29 = 0x7f3c7e633300  pfnGet
+  slot  1 = NULL (pfnGetState)
+  slot  3 = NULL (pfnProcessesGetState)
+  slot 16 = NULL (pfnEnumMemoryModules)
+zes_memory_dditable_t: 32 slots, non-null: NONE — the whole table is nulled (zes.rs:311)
