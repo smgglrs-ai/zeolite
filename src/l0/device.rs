@@ -295,7 +295,14 @@ impl Device {
         "DDR"
     }
 
-    /// device.cpp:290-321 getMemoryProperties.
+    /// device.cpp:290-321 getMemoryProperties. Zeolite extension beyond the
+    /// C++ (which reports totalSize = 0): the domain is the UMA host pool —
+    /// NPU "device memory" is host DDR (shmem), so totalSize reports the
+    /// host pool total (/proc/meminfo MemTotal) — non-zero, shared with the
+    /// CPU. A `ze_device_memory_ext_properties_t` chained via pNext is
+    /// filled the same way (physicalSize = the pool, type = LPDDR5X);
+    /// unknown pNext nodes are skipped, not rejected — the C++ never walks
+    /// this chain.
     pub fn get_memory_properties(
         &self,
         p_count: *mut u32,
@@ -315,15 +322,39 @@ impl Device {
             if p_mem_properties.is_null() {
                 log_m!(LOGM_DEVICE, "Input memory properties pointer is NULL");
             } else {
+                let mut total_size = 0u64;
+                let mut _available = 0u64;
+                if !self
+                    .get_vpu_device()
+                    .unwrap()
+                    .get_host_memory(&mut total_size, &mut _available)
+                {
+                    log_e!("Failed to read host memory pool");
+                    return ZE_RESULT_ERROR_UNINITIALIZED;
+                }
                 let p = &mut *p_mem_properties;
                 p.flags = 0;
                 p.maxClockRate = 0;
                 p.maxBusWidth = 0;
-                p.totalSize = 0;
+                p.totalSize = total_size;
                 let name = self.get_device_memory_name().as_bytes();
                 let n = name.len().min(ZE_MAX_DEVICE_NAME - 1);
                 p.name = [0u8; ZE_MAX_DEVICE_NAME];
                 p.name[..n].copy_from_slice(&name[..n]);
+
+                // Walk the pNext chain filling the memory-ext properties.
+                let mut node = p.pNext;
+                while !node.is_null() {
+                    let ext = &mut *(node as *mut ze_device_memory_ext_properties_t);
+                    if ext.stype == ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES {
+                        ext.type_ = ZE_DEVICE_MEMORY_EXT_TYPE_LPDDR5X;
+                        ext.physicalSize = total_size;
+                        ext.readBandwidth = 0;
+                        ext.writeBandwidth = 0;
+                        ext.bandwidthUnit = ZE_BANDWIDTH_UNIT_UNKNOWN;
+                    }
+                    node = ext.pNext;
+                }
             }
         }
         ZE_RESULT_SUCCESS
@@ -788,6 +819,124 @@ impl Device {
         }
     }
 
+    /// zes_api.h zesMemoryGetProperties — the memory module IS the UMA host
+    /// pool: host DDR shared with the CPU (location SYSTEM — a discrete
+    /// part reports ZES_MEM_LOC_DEVICE), LPDDR5X on Lunar Lake; bus width
+    /// and channel count unknown (-1 per zes_api.h). Zeolite extension (no
+    /// C++ counterpart).
+    pub fn memory_get_properties(
+        &self,
+        p_properties: *mut crate::l0::zes::zes_mem_properties_t,
+    ) -> ze_result_t {
+        unsafe {
+            if p_properties.is_null() {
+                log_e!("Invalid memory properties pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+            let mut total_size = 0u64;
+            let mut _available = 0u64;
+            if !self
+                .get_vpu_device()
+                .unwrap()
+                .get_host_memory(&mut total_size, &mut _available)
+            {
+                log_e!("Failed to read host memory pool");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+            let p = &mut *p_properties;
+            p.type_ = crate::l0::zes::ZES_MEM_TYPE_LPDDR5X;
+            p.onSubdevice = false;
+            p.subdeviceId = 0;
+            p.location = crate::l0::zes::ZES_MEM_LOC_SYSTEM;
+            p.physicalSize = total_size;
+            p.busWidth = -1;
+            p.numChannels = -1;
+            ZE_RESULT_SUCCESS
+        }
+    }
+
+    /// zes_api.h zesMemoryGetState — used = the device's resident BO bytes
+    /// (sysfs `npu_memory_utilization`: every process plus the
+    /// driver-internal baseline), size = the host pool total, so
+    /// used = size - free is observable at the API.
+    pub fn memory_get_state(&self, p_state: *mut crate::l0::zes::zes_mem_state_t) -> ze_result_t {
+        unsafe {
+            if p_state.is_null() {
+                log_e!("Invalid memory state pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+            let vpu = self.get_vpu_device().unwrap();
+            let mut total_size = 0u64;
+            let mut _available = 0u64;
+            if !vpu.get_host_memory(&mut total_size, &mut _available) {
+                log_e!("Failed to read host memory pool");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+            let mut used = 0u64;
+            if !vpu.get_memory_utilization(&mut used) {
+                log_e!("Failed to read NPU memory utilization");
+                return ZE_RESULT_ERROR_UNINITIALIZED;
+            }
+            let p = &mut *p_state;
+            p.health = crate::l0::zes::ZES_MEM_HEALTH_UNKNOWN;
+            p.free = total_size.saturating_sub(used);
+            p.size = total_size;
+            ZE_RESULT_SUCCESS
+        }
+    }
+
+    /// zes_api.h zesDeviceProcessesGetState — every process holding an fd
+    /// on this device, with its NPU bytes aggregated off the DRM fdinfo
+    /// (drm-total-memory = declared GEM size, drm-shared-memory = dma-buf
+    /// share; each summed over the process's fds on the device). Zeolite
+    /// extension (no C++ counterpart).
+    pub fn processes_get_state(
+        &self,
+        p_count: *mut u32,
+        p_process_state: *mut crate::l0::zes::zes_process_state_t,
+    ) -> ze_result_t {
+        if p_count.is_null() {
+            log_e!("Invalid process state count pointer");
+            return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+        }
+        let dev_path = self.get_vpu_device().unwrap().get_dev_path().to_string();
+        let procs = scan_device_processes(&dev_path);
+        unsafe {
+            let n = procs.len() as u32;
+            if *p_count == 0 {
+                // Count query — the process set is dynamic; the caller is
+                // told to re-check pCount on the fill call.
+                *p_count = n;
+                return ZE_RESULT_SUCCESS;
+            }
+            if *p_count < n {
+                *p_count = n;
+                return ZE_RESULT_ERROR_INVALID_SIZE;
+            }
+            if p_process_state.is_null() {
+                log_e!("Invalid process state pointer");
+                return ZE_RESULT_ERROR_INVALID_NULL_POINTER;
+            }
+            for (i, (pid, mem, shared)) in procs.iter().enumerate() {
+                let ps = &mut *p_process_state.add(i);
+                ps.processId = *pid;
+                ps.memSize = *mem;
+                ps.sharedSize = *shared;
+                // The fdinfo layer attributes bytes, not engine activity
+                // (the per-BO view is root-only); a memory holder on this
+                // device uses the compute engine class — the only group
+                // zesDeviceEnumEngineGroups reports.
+                ps.engines = if *mem > 0 {
+                    crate::l0::zes::ZES_ENGINE_TYPE_FLAG_COMPUTE
+                } else {
+                    0
+                };
+            }
+            *p_count = n;
+        }
+        ZE_RESULT_SUCCESS
+    }
+
     /// device.cpp:207-242 getProperties (the zes_device_properties_t
     /// overload).
     pub fn get_zes_properties(
@@ -1082,9 +1231,157 @@ pub unsafe extern "C" fn ze_device_get_compiler_info(
     )
 }
 
+// ---------------------------------------------------------------------------
+// The zesDeviceProcessesGetState backing scan (zeolite extension): the
+// per-process NPU attribution the KMD already exports via DRM fdinfo
+// (ivpu_drv.c: .show_fdinfo = drm_show_memory_stats).
+// ---------------------------------------------------------------------------
+
+/// Scan /proc/*/fd for fds open on `dev_path`, aggregating the DRM fdinfo
+/// memory keys per pid (returns sorted (pid, declared GEM size, dma-buf
+/// share) triples in bytes — a process is listed iff it holds at least
+/// one fd on the device, zero bytes included). Processes whose /proc
+/// entries are unreadable (permission or exit races) are skipped — the
+/// fdinfo view is best-effort by design.
+fn scan_device_processes(dev_path: &str) -> Vec<(u32, u64, u64)> {
+    let mut out: Vec<(u32, u64, u64)> = Vec::new();
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let pid = match entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            Some(p) => p,
+            None => continue,
+        };
+        if let Some((mem, shared)) = scan_process_fds(pid, dev_path) {
+            out.push((pid, mem, shared));
+        }
+    }
+    out.sort_unstable_by_key(|&(pid, _, _)| pid);
+    out
+}
+
+/// Sum the DRM fdinfo memory keys over one process's fds on the device.
+/// None = the process holds no fd on it (or its /proc entries are
+/// unreadable).
+fn scan_process_fds(pid: u32, dev_path: &str) -> Option<(u64, u64)> {
+    let fd_dir = format!("/proc/{pid}/fd");
+    let entries = std::fs::read_dir(&fd_dir).ok()?;
+    let mut mem = 0u64;
+    let mut shared = 0u64;
+    let mut found = false;
+    for entry in entries.flatten() {
+        let target = match std::fs::read_link(entry.path()) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let target = target.to_string_lossy();
+        let target = target.strip_suffix(" (deleted)").unwrap_or(&target);
+        if target != dev_path {
+            continue;
+        }
+        found = true;
+        let fd_name = entry.file_name();
+        let info_path = format!("/proc/{pid}/fdinfo/{}", fd_name.to_string_lossy());
+        if let Ok(info) = std::fs::read_to_string(&info_path) {
+            let (total_kib, shared_kib) = parse_fdinfo_drm_keys(&info);
+            mem += total_kib * 1024;
+            shared += shared_kib * 1024;
+        }
+    }
+    if found {
+        Some((mem, shared))
+    } else {
+        None
+    }
+}
+
+/// Parse the DRM fdinfo memory keys out of one fdinfo blob:
+/// (drm-total-memory, drm-shared-memory) in KiB. The kernel writes
+/// "<n> KiB" and omits the unit on zero ("0"); zero-valued keys may be
+/// omitted entirely — both mean 0.
+fn parse_fdinfo_drm_keys(info: &str) -> (u64, u64) {
+    let mut total = 0u64;
+    let mut shared = 0u64;
+    for line in info.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "drm-total-memory" => total = parse_kib(value.trim()),
+            "drm-shared-memory" => shared = parse_kib(value.trim()),
+            _ => {}
+        }
+    }
+    (total, shared)
+}
+
+/// One fdinfo memory value: "3645980 KiB" or "0" -> KiB.
+fn parse_kib(value: &str) -> u64 {
+    value
+        .strip_suffix(" KiB")
+        .unwrap_or(value)
+        .parse()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fdinfo_drm_keys_parse() {
+        // The fdinfo format as recorded live on the fd of the census
+        // workload (scripts/mem-census/records/qwen-fdinfo.log): "<n> KiB"
+        // when non-zero, bare "0" at zero, zero-valued keys may be omitted.
+        let staging_zero = concat!(
+            "pos:\t0\n",
+            "flags:\t02500002\n",
+            "mnt_id:\t41\n",
+            "ino:\t347\n",
+            "drm-driver:\tintel_vpu\n",
+            "drm-client-id:\t945\n",
+            "drm-pdev:\t0000:00:0b.0\n",
+            "drm-total-memory:\t0\n",
+            "drm-shared-memory:\t0\n",
+        );
+        assert_eq!(parse_fdinfo_drm_keys(staging_zero), (0, 0));
+
+        let peak = concat!(
+            "pos:\t0\n",
+            "flags:\t02500002\n",
+            "mnt_id:\t41\n",
+            "ino:\t347\n",
+            "drm-driver:\tintel_vpu\n",
+            "drm-client-id:\t945\n",
+            "drm-pdev:\t0000:00:0b.0\n",
+            "drm-total-memory:\t3599480 KiB\n",
+            "drm-shared-memory:\t0\n",
+            "drm-resident-memory:\t3599480 KiB\n",
+        );
+        assert_eq!(parse_fdinfo_drm_keys(peak), (3599480, 0));
+
+        let teardown = concat!(
+            "pos:\t0\n",
+            "flags:\t02500002\n",
+            "ino:\t347\n",
+            "drm-driver:\tintel_vpu\n",
+            "drm-client-id:\t945\n",
+            "drm-pdev:\t0000:00:0b.0\n",
+            "drm-total-memory:\t60032 KiB\n",
+            "drm-shared-memory:\t0\n",
+            "drm-resident-memory:\t60032 KiB\n",
+        );
+        assert_eq!(parse_fdinfo_drm_keys(teardown), (60032, 0));
+
+        // No drm keys at all (not a DRM fdinfo) — both zero.
+        assert_eq!(parse_fdinfo_drm_keys("pos:\t0\nflags:\t0\n"), (0, 0));
+    }
 
     #[test]
     fn queue_group_flags() {

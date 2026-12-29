@@ -1,0 +1,105 @@
+=== probe tick 1798586135.090299585
+OK   zesInit: flags=0
+OK   zesDriverGet count: rc=0x00000000 count=1
+OK   zesDriverGet fill: rc=0x00000000 count=1 handle=set
+OK   zesDeviceGet count: rc=0x00000000 count=1
+OK   zesDeviceGet fill: rc=0x00000000 count=1 handle=set
+OK   mem_enum count: rc=0x00000000 count=1
+OK   mem_enum fill: rc=0x00000000 count=1 handle==device
+OK   mem_properties: rc=0x00000000 location=0 type=20 physicalSize=33092087808 (meminfo MemTotal=33092087808) busWidth=-1 numChannels=-1
+OK   mem_state: rc=0x00000000 health=0 size=33092087808 free=33023373312 used=68714496 (sysfs 68714496..68714496)
+OK   proc count query: rc=0x00000000 count=0
+OK   proc scan equality: rc=0x00000000 zes=[] own=[]
+OK   workload listed: pid 73056 holds no accel fd (not connected)
+OK   core ddi table: rc=0x00000000 pfnGetMemoryProperties=0x7fb82d30b5d0
+OK   core memory props: rc=0x00000000 count=1 totalSize=33092087808 name=b'DDR' ext(type=26 physicalSize=33092087808 readBw=0 writeBw=0 unit=0)
+probe: 9 checks, 0 failures
+rc=0
+=== probe tick 1798586136.169863472
+OK   zesInit: flags=0
+OK   zesDriverGet count: rc=0x00000000 count=1
+OK   zesDriverGet fill: rc=0x00000000 count=1 handle=set
+OK   zesDeviceGet count: rc=0x00000000 count=1
+OK   zesDeviceGet fill: rc=0x00000000 count=1 handle=set
+OK   mem_enum count: rc=0x00000000 count=1
+OK   mem_enum fill: rc=0x00000000 count=1 handle==device
+OK   mem_properties: rc=0x00000000 location=0 type=20 physicalSize=33092087808 (meminfo MemTotal=33092087808) busWidth=-1 numChannels=-1
+OK   mem_state: rc=0x00000000 health=0 size=33092087808 free=33023373312 used=68714496 (sysfs 68714496..68714496)
+OK   proc count query: rc=0x00000000 count=1
+OK   proc scan equality: rc=0x00000000 zes=[73056] own=[73056]
+OK   proc bytes pid=73056: zes mem=0 shared=0 vs bracketed own (0, 0)..(0, 0)
+OK   workload bytes: pid=73056 zes mem=0 shared=0 engines=0x0 vs bracketed fdinfo (0, 0)..(0, 0)
+OK   core ddi table: rc=0x00000000 pfnGetMemoryProperties=0x7fb6dfb4c5d0
+OK   core memory props: rc=0x00000000 count=1 totalSize=33092087808 name=b'DDR' ext(type=26 physicalSize=33092087808 readBw=0 writeBw=0 unit=0)
+probe: 10 checks, 0 failures
+rc=0
+=== probe tick 1798586137.231117773
+OK   zesInit: flags=0
+OK   zesDriverGet count: rc=0x00000000 count=1
+OK   zesDriverGet fill: rc=0x00000000 count=1 handle=set
+OK   zesDeviceGet count: rc=0x00000000 count=1
+OK   zesDeviceGet fill: rc=0x00000000 count=1 handle=set
+OK   mem_enum count: rc=0x00000000 count=1
+OK   mem_enum fill: rc=0x00000000 count=1 handle==device
+OK   mem_properties: rc=0x00000000 location=0 type=20 physicalSize=33092087808 (meminfo MemTotal=33092087808) busWidth=-1 numChannels=-1
+OK   mem_state: rc=0x00000000 health=0 size=33092087808 free=32909496320 used=182591488 (sysfs 181411840..183771136)
+OK   proc count query: rc=0x00000000 count=1
+OK   proc scan equality: rc=0x00000000 zes=[73056] own=[73056]
+OK   proc bytes pid=73056: zes mem=3733483520 shared=0 vs bracketed own (130392064, 0)..(3733483520, 0)
+OK   workload bytes: pid=73056 zes mem=3733483520 shared=0 engines=0x2 vs bracketed fdinfo (130392064, 0)..(3733483520, 0)
+OK   core ddi table: rc=0x00000000 pfnGetMemoryProperties=0x7f5c6334c5d0
+OK   core memory props: rc=0x00000000 count=1 totalSize=33092087808 name=b'DDR' ext(type=26 physicalSize=33092087808 readBw=0 writeBw=0 unit=0)
+probe: 10 checks, 0 failures
+rc=0
+=== probe tick 1798586138.291799152
+OK   zesInit: flags=0
+OK   zesDriverGet count: rc=0x00000000 count=1
+OK   zesDriverGet fill: rc=0x00000000 count=1 handle=set
+OK   zesDeviceGet count: rc=0x00000000 count=1
+OK   zesDeviceGet fill: rc=0x00000000 count=1 handle=set
+OK   mem_enum count: rc=0x00000000 count=1
+OK   mem_enum fill: rc=0x00000000 count=1 handle==device
+OK   mem_properties: rc=0x00000000 location=0 type=20 physicalSize=33092087808 (meminfo MemTotal=33092087808) busWidth=-1 numChannels=-1
+OK   mem_state: rc=0x00000000 health=0 size=33092087808 free=29289889792 used=3802198016 (sysfs 3802198016..3802198016)
+OK   proc count query: rc=0x00000000 count=1
+OK   proc scan equality: rc=0x00000000 zes=[73056] own=[73056]
+OK   proc bytes pid=73056: zes mem=3733483520 shared=0 vs bracketed own (3733483520, 0)..(3733483520, 0)
+OK   workload bytes: pid=73056 zes mem=3733483520 shared=0 engines=0x2 vs bracketed fdinfo (3733483520, 0)..(3733483520, 0)
+OK   core ddi table: rc=0x00000000 pfnGetMemoryProperties=0x7f605754c5d0
+OK   core memory props: rc=0x00000000 count=1 totalSize=33092087808 name=b'DDR' ext(type=26 physicalSize=33092087808 readBw=0 writeBw=0 unit=0)
+probe: 10 checks, 0 failures
+rc=0
+=== probe tick 1798586139.349622466
+OK   zesInit: flags=0
+OK   zesDriverGet count: rc=0x00000000 count=1
+OK   zesDriverGet fill: rc=0x00000000 count=1 handle=set
+OK   zesDeviceGet count: rc=0x00000000 count=1
+OK   zesDeviceGet fill: rc=0x00000000 count=1 handle=set
+OK   mem_enum count: rc=0x00000000 count=1
+OK   mem_enum fill: rc=0x00000000 count=1 handle==device
+OK   mem_properties: rc=0x00000000 location=0 type=20 physicalSize=33092087808 (meminfo MemTotal=33092087808) busWidth=-1 numChannels=-1
+OK   mem_state: rc=0x00000000 health=0 size=33092087808 free=32954716160 used=137371648 (sysfs 137371648..137371648)
+OK   proc count query: rc=0x00000000 count=1
+OK   proc scan equality: rc=0x00000000 zes=[73056] own=[73056]
+OK   proc bytes pid=73056: zes mem=68657152 shared=0 vs bracketed own (68657152, 0)..(68657152, 0)
+OK   workload bytes: pid=73056 zes mem=68657152 shared=0 engines=0x2 vs bracketed fdinfo (68657152, 0)..(68657152, 0)
+OK   core ddi table: rc=0x00000000 pfnGetMemoryProperties=0x7f2d3264c5d0
+OK   core memory props: rc=0x00000000 count=1 totalSize=33092087808 name=b'DDR' ext(type=26 physicalSize=33092087808 readBw=0 writeBw=0 unit=0)
+probe: 10 checks, 0 failures
+rc=0
+=== probe final 1798586140.396955444
+OK   zesInit: flags=0
+OK   zesDriverGet count: rc=0x00000000 count=1
+OK   zesDriverGet fill: rc=0x00000000 count=1 handle=set
+OK   zesDeviceGet count: rc=0x00000000 count=1
+OK   zesDeviceGet fill: rc=0x00000000 count=1 handle=set
+OK   mem_enum count: rc=0x00000000 count=1
+OK   mem_enum fill: rc=0x00000000 count=1 handle==device
+OK   mem_properties: rc=0x00000000 location=0 type=20 physicalSize=33092087808 (meminfo MemTotal=33092087808) busWidth=-1 numChannels=-1
+OK   mem_state: rc=0x00000000 health=0 size=33092087808 free=33023373312 used=68714496 (sysfs 68714496..68714496)
+OK   proc count query: rc=0x00000000 count=0
+OK   proc scan equality: rc=0x00000000 zes=[] own=[]
+OK   core ddi table: rc=0x00000000 pfnGetMemoryProperties=0x7f5bdaae55d0
+OK   core memory props: rc=0x00000000 count=1 totalSize=33092087808 name=b'DDR' ext(type=26 physicalSize=33092087808 readBw=0 writeBw=0 unit=0)
+probe: 8 checks, 0 failures
+rc=0

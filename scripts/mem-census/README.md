@@ -26,6 +26,15 @@ translation).
 - `sysman_null_probe.py` — dlopens the `zeolite-l0` cdylib and live-reads the
   sysman DDI tables: which `zes*` memory-accounting entry points exist vs are
   nulled.
+- `zes_mem_probe.py` — the zes-mem round's cross-check gate: live-reads the
+  implemented memory tables (memory modules, memory state, process state,
+  core memory properties) and verifies every number against the kernel
+  sources above read independently by the probe (never against the driver
+  itself). Moving counters are bracketed (one read before the call, one
+  after); any mismatch exits non-zero.
+- `replay_zes_mem.sh` — the census-replay gate: the recorded census
+  workload under the sampler AND the probe loop at once; the
+  `records/replay-*` files are its output.
 
 Reproduce: run any NPU workload (`zeolite exec-graph <blob> -`) under the
 sampler:

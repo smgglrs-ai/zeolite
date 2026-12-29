@@ -1,0 +1,175 @@
+  arg[0] IN  'input_ids' dims [1, 1] net Int64 dev Int64 = 8 B
+  arg[1] IN  'attention_mask' dims [1, 1152] net Int64 dev Int64 = 9216 B
+  arg[2] IN  'position_ids' dims [1, 1] net Int64 dev Int64 = 8 B
+  arg[3] IN  'past_key_values.0.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[4] IN  'past_key_values.0.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[5] IN  'past_key_values.1.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[6] IN  'past_key_values.1.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[7] IN  'past_key_values.2.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[8] IN  'past_key_values.2.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[9] IN  'past_key_values.3.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[10] IN  'past_key_values.3.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[11] IN  'past_key_values.4.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[12] IN  'past_key_values.4.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[13] IN  'past_key_values.5.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[14] IN  'past_key_values.5.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[15] IN  'past_key_values.6.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[16] IN  'past_key_values.6.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[17] IN  'past_key_values.7.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[18] IN  'past_key_values.7.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[19] IN  'past_key_values.8.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[20] IN  'past_key_values.8.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[21] IN  'past_key_values.9.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[22] IN  'past_key_values.9.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[23] IN  'past_key_values.10.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[24] IN  'past_key_values.10.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[25] IN  'past_key_values.11.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[26] IN  'past_key_values.11.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[27] IN  'past_key_values.12.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[28] IN  'past_key_values.12.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[29] IN  'past_key_values.13.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[30] IN  'past_key_values.13.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[31] IN  'past_key_values.14.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[32] IN  'past_key_values.14.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[33] IN  'past_key_values.15.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[34] IN  'past_key_values.15.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[35] IN  'past_key_values.16.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[36] IN  'past_key_values.16.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[37] IN  'past_key_values.17.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[38] IN  'past_key_values.17.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[39] IN  'past_key_values.18.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[40] IN  'past_key_values.18.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[41] IN  'past_key_values.19.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[42] IN  'past_key_values.19.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[43] IN  'past_key_values.20.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[44] IN  'past_key_values.20.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[45] IN  'past_key_values.21.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[46] IN  'past_key_values.21.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[47] IN  'past_key_values.22.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[48] IN  'past_key_values.22.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[49] IN  'past_key_values.23.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[50] IN  'past_key_values.23.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[51] IN  'past_key_values.24.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[52] IN  'past_key_values.24.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[53] IN  'past_key_values.25.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[54] IN  'past_key_values.25.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[55] IN  'past_key_values.26.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[56] IN  'past_key_values.26.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[57] IN  'past_key_values.27.key' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[58] IN  'past_key_values.27.value' dims [1, 2, 1151, 128] net Fp32 dev Fp32 = 1178624 B
+  arg[59] OUT '__module.lm_head/ov_ext::linear/MatMul' dims [1, 1, 151936] net Fp32 dev Fp32 = 607744 B
+  arg[60] OUT '__module.model.layers.0.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[61] OUT '__module.model.layers.0.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[62] OUT '__module.model.layers.1.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[63] OUT '__module.model.layers.1.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[64] OUT '__module.model.layers.2.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[65] OUT '__module.model.layers.2.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[66] OUT '__module.model.layers.3.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[67] OUT '__module.model.layers.3.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[68] OUT '__module.model.layers.4.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[69] OUT '__module.model.layers.4.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[70] OUT '__module.model.layers.5.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[71] OUT '__module.model.layers.5.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[72] OUT '__module.model.layers.6.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[73] OUT '__module.model.layers.6.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[74] OUT '__module.model.layers.7.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[75] OUT '__module.model.layers.7.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[76] OUT '__module.model.layers.8.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[77] OUT '__module.model.layers.8.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[78] OUT '__module.model.layers.9.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[79] OUT '__module.model.layers.9.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[80] OUT '__module.model.layers.10.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[81] OUT '__module.model.layers.10.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[82] OUT '__module.model.layers.11.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[83] OUT '__module.model.layers.11.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[84] OUT '__module.model.layers.12.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[85] OUT '__module.model.layers.12.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[86] OUT '__module.model.layers.13.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[87] OUT '__module.model.layers.13.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[88] OUT '__module.model.layers.14.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[89] OUT '__module.model.layers.14.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[90] OUT '__module.model.layers.15.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[91] OUT '__module.model.layers.15.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[92] OUT '__module.model.layers.16.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[93] OUT '__module.model.layers.16.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[94] OUT '__module.model.layers.17.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[95] OUT '__module.model.layers.17.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[96] OUT '__module.model.layers.18.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[97] OUT '__module.model.layers.18.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[98] OUT '__module.model.layers.19.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[99] OUT '__module.model.layers.19.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[100] OUT '__module.model.layers.20.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[101] OUT '__module.model.layers.20.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[102] OUT '__module.model.layers.21.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[103] OUT '__module.model.layers.21.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[104] OUT '__module.model.layers.22.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[105] OUT '__module.model.layers.22.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[106] OUT '__module.model.layers.23.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[107] OUT '__module.model.layers.23.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[108] OUT '__module.model.layers.24.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[109] OUT '__module.model.layers.24.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[110] OUT '__module.model.layers.25.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[111] OUT '__module.model.layers.25.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[112] OUT '__module.model.layers.26.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[113] OUT '__module.model.layers.26.self_attn/aten::cat/Concat_3' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[114] OUT '__module.model.layers.27.self_attn/aten::cat/Concat_2' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  arg[115] OUT '__module.model.layers.27.self_attn/aten::cat/Concat' dims [1, 2, 1152, 128] net Fp32 dev Fp32 = 1179648 B
+  wrote 607744 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.0
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.1
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.2
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.3
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.4
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.5
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.6
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.7
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.8
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.9
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.10
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.11
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.12
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.13
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.14
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.15
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.16
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.17
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.18
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.19
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.20
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.21
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.22
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.23
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.24
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.25
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.26
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.27
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.28
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.29
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.30
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.31
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.32
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.33
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.34
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.35
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.36
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.37
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.38
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.39
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.40
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.41
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.42
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.43
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.44
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.45
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.46
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.47
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.48
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.49
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.50
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.51
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.52
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.53
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.54
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.55
+  wrote 1179648 B to /tmp/opencode/zeolite-mem-census/replay/qwen-out.56
+  exec: 168.703196ms end-to-end (cold), 59 in / 57 out
+exec-graph: PASS

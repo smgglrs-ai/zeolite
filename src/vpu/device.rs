@@ -655,4 +655,90 @@ impl VpuDevice {
             }
         }
     }
+
+    /// getNpuMemoryUtilization — `npu_memory_utilization` from sysfs: the
+    /// sum of every resident BO's size across ALL processes plus the
+    /// driver's own internal BOs (ivpu_sysfs.c, pages-allocated lifetime —
+    /// `ivpu_bo_is_resident` = `!!bo->base.pages`, not MMU-bound). No C++
+    /// counterpart: this counter feeds the zes memory tables (zes_api.h
+    /// zesMemoryGetState).
+    pub fn get_memory_utilization(&self, mem_bytes: &mut u64) -> bool {
+        let drv_api =
+            match VpuDriverApi::open_driver_api(self.dev_path.clone(), self.os_infc.clone()) {
+                Some(api) => api,
+                None => {
+                    log_e!("Failed to open openDriverApi");
+                    return false;
+                }
+            };
+        let dev_sys_path = drv_api.get_sys_device_absolute_path();
+
+        let mem = self.os_infc.osi_read_file(
+            std::path::Path::new(&(dev_sys_path + "npu_memory_utilization")),
+            255,
+        );
+        if mem.is_empty() {
+            return false;
+        }
+
+        match mem.trim_end_matches('\0').trim().parse::<u64>() {
+            Ok(v) => {
+                *mem_bytes = v;
+                true
+            }
+            Err(_) => {
+                log_e!("Failed to read NPU memory utilization");
+                false
+            }
+        }
+    }
+
+    /// Host-pool sizes: MemTotal/MemAvailable from /proc/meminfo, KiB ->
+    /// bytes. NPU "device memory" is host DDR (shmem pages — the UMA
+    /// property; there is no separate device pool), so the pool the device
+    /// allocates from is the host pool. No C++ counterpart: these feed the
+    /// zes memory tables (zes_api.h zesMemoryGet{Properties,State}) and
+    /// zeDeviceGetMemoryProperties.
+    pub fn get_host_memory(&self, total_bytes: &mut u64, available_bytes: &mut u64) -> bool {
+        let meminfo = self
+            .os_infc
+            .osi_read_file(std::path::Path::new("/proc/meminfo"), 4096);
+        if meminfo.is_empty() {
+            log_e!("Failed to read /proc/meminfo");
+            return false;
+        }
+
+        let mut have_total = false;
+        let mut have_available = false;
+        for line in meminfo.lines() {
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("MemTotal:") => {
+                    if let Some(kib) = parts.next().and_then(|v| v.parse::<u64>().ok()) {
+                        *total_bytes = kib * 1024;
+                        have_total = true;
+                    }
+                }
+                Some("MemAvailable:") => {
+                    if let Some(kib) = parts.next().and_then(|v| v.parse::<u64>().ok()) {
+                        *available_bytes = kib * 1024;
+                        have_available = true;
+                    }
+                }
+                _ => {}
+            }
+            if have_total && have_available {
+                return true;
+            }
+        }
+        log_e!("MemTotal/MemAvailable missing from /proc/meminfo");
+        false
+    }
+
+    /// The `/dev/accel/accel<N>` path this device opened — the match key
+    /// for attributing /proc/<pid>/fd entries to this device (the fdinfo
+    /// per-process scan behind zesDeviceProcessesGetState).
+    pub fn get_dev_path(&self) -> &str {
+        &self.dev_path
+    }
 }

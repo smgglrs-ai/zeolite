@@ -1,0 +1,8 @@
+zes_device_dditable_t: 40 slots, non-null at [0, 3, 9, 16, 29]
+  slot  0 = 0x7f51f277c090  pfnGetProperties
+  slot  3 = 0x7f51f277c0b0  pfnProcessesGetState
+  slot  9 = 0x7f51f277c040  pfnEnumEngineGroups
+  slot 16 = 0x7f51f277c040  pfnEnumMemoryModules
+  slot 29 = 0x7f51f277c070  pfnGet
+  slot  1 = NULL (pfnGetState)
+zes_memory_dditable_t: 32 slots, non-null: [0, 1]

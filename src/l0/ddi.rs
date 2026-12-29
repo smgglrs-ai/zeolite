@@ -1456,6 +1456,33 @@ mod tests {
         assert!(t.pfnGetProperties.is_some());
         assert!(t.pfnGetGlobalTimestamps.is_none()); // 1.0 < 1.1
         assert!(t.pfnGetCompilerInfo.is_none()); // 1.0 < 1.18
+
+        // The zes memory surface: device-table slots 3/16 + the memory
+        // table GetProperties/GetState (GetBandwidth stays null — the
+        // device carries no memory-bandwidth counter).
+        let mut t: zes_device_dditable_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { crate::l0::zes::zesGetDeviceProcAddrTable(ZE_API_VERSION_1_0, &mut t) };
+        assert_eq!(r, ZE_RESULT_SUCCESS);
+        assert!(t.pfnGetProperties.is_some());
+        assert!(t.pfnEnumEngineGroups.is_some());
+        assert!(t.pfnProcessesGetState.is_some());
+        assert!(t.pfnEnumMemoryModules.is_some());
+        assert!(t.pfnGetState.is_none()); // zesDeviceGetState stays null
+
+        let mut t: zes_memory_dditable_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { crate::l0::zes::zesGetMemoryProcAddrTable(ZE_API_VERSION_1_0, &mut t) };
+        assert_eq!(r, ZE_RESULT_SUCCESS);
+        assert!(t.pfnGetProperties.is_some());
+        assert!(t.pfnGetState.is_some());
+        assert!(t.pfnGetBandwidth.is_none());
+
+        // Version mismatch → UNSUPPORTED_VERSION; null → null-pointer error.
+        let r = unsafe { crate::l0::zes::zesGetMemoryProcAddrTable(0x2_0000, &mut t) };
+        assert_eq!(r, ZE_RESULT_ERROR_UNSUPPORTED_VERSION);
+        let r = unsafe {
+            crate::l0::zes::zesGetMemoryProcAddrTable(ZE_API_VERSION_1_0, std::ptr::null_mut())
+        };
+        assert_eq!(r, ZE_RESULT_ERROR_INVALID_NULL_POINTER);
     }
 }
 
@@ -2026,7 +2053,13 @@ pub struct zes_device_dditable_t {
     >,
     pub pfnGetState: Pfn,
     pub pfnReset: Pfn,
-    pub pfnProcessesGetState: Pfn,
+    pub pfnProcessesGetState: Option<
+        unsafe extern "C" fn(
+            crate::l0::zes::zes_device_handle_t,
+            *mut u32,
+            *mut crate::l0::zes::zes_process_state_t,
+        ) -> ze_result_t,
+    >,
     pub pfnPciGetProperties: Pfn,
     pub pfnPciGetState: Pfn,
     pub pfnPciGetBars: Pfn,
@@ -2045,7 +2078,13 @@ pub struct zes_device_dditable_t {
     pub pfnEnumFirmwares: Pfn,
     pub pfnEnumFrequencyDomains: Pfn,
     pub pfnEnumLeds: Pfn,
-    pub pfnEnumMemoryModules: Pfn,
+    pub pfnEnumMemoryModules: Option<
+        unsafe extern "C" fn(
+            crate::l0::zes::zes_device_handle_t,
+            *mut u32,
+            *mut crate::l0::zes::zes_mem_handle_t,
+        ) -> ze_result_t,
+    >,
     pub pfnEnumPerformanceFactorDomains: Pfn,
     pub pfnEnumPowerDomains: Pfn,
     pub pfnGetCardPowerDomain: Pfn,
@@ -2121,7 +2160,24 @@ pub struct zes_led_dditable_t {
 }
 #[repr(C)]
 pub struct zes_memory_dditable_t {
-    pub f: [Pfn; 3],
+    pub pfnGetProperties: Option<
+        unsafe extern "C" fn(
+            crate::l0::zes::zes_mem_handle_t,
+            *mut crate::l0::zes::zes_mem_properties_t,
+        ) -> ze_result_t,
+    >,
+    pub pfnGetState: Option<
+        unsafe extern "C" fn(
+            crate::l0::zes::zes_mem_handle_t,
+            *mut crate::l0::zes::zes_mem_state_t,
+        ) -> ze_result_t,
+    >,
+    pub pfnGetBandwidth: Option<
+        unsafe extern "C" fn(
+            crate::l0::zes::zes_mem_handle_t,
+            *mut crate::l0::zes::zes_mem_bandwidth_t,
+        ) -> ze_result_t,
+    >,
 }
 #[repr(C)]
 pub struct zes_performance_factor_dditable_t {

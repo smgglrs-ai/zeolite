@@ -393,6 +393,30 @@ pub struct ze_device_memory_properties_t {
     pub name: [u8; ZE_MAX_DEVICE_NAME],
 }
 
+/// ze_api.h:344 ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES.
+pub const ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES: u32 = 0x1_000E;
+
+/// ze_api.h:12714-12746 ze_device_memory_ext_type_t — LPDDR5X (Lunar Lake
+/// host memory; the NPU allocates from the host pool).
+pub const ZE_DEVICE_MEMORY_EXT_TYPE_LPDDR5X: u32 = 26;
+
+/// ze_api.h:447-454 ze_bandwidth_unit_t — no design-bandwidth data at this
+/// layer.
+pub const ZE_BANDWIDTH_UNIT_UNKNOWN: u32 = 0;
+
+/// ze_api.h:12754-12767 ze_device_memory_ext_properties_t — returned via
+/// the `pNext` member of ze_device_memory_properties_t.
+#[repr(C)]
+pub struct ze_device_memory_ext_properties_t {
+    pub stype: ze_structure_type_t,
+    pub pNext: *mut c_void,
+    pub type_: u32,
+    pub physicalSize: u64,
+    pub readBandwidth: u32,
+    pub writeBandwidth: u32,
+    pub bandwidthUnit: u32,
+}
+
 /// ze_api.h ze_device_external_memory_properties_t
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -876,6 +900,29 @@ mod tests {
         assert_eq!(size_of::<ze_device_memory_properties_t>(), 296);
         assert_eq!(offset_of!(ze_device_memory_properties_t, totalSize), 32);
         assert_eq!(offset_of!(ze_device_memory_properties_t, name), 40);
+        // ze_device_memory_ext_properties_t: stype/pNext header + type +
+        // u64 physicalSize + 3×u32.
+        assert_eq!(size_of::<ze_device_memory_ext_properties_t>(), 48);
+        assert_eq!(offset_of!(ze_device_memory_ext_properties_t, type_), 16);
+        assert_eq!(
+            offset_of!(ze_device_memory_ext_properties_t, physicalSize),
+            24
+        );
+        assert_eq!(
+            offset_of!(ze_device_memory_ext_properties_t, readBandwidth),
+            32
+        );
+        assert_eq!(
+            offset_of!(ze_device_memory_ext_properties_t, writeBandwidth),
+            36
+        );
+        assert_eq!(
+            offset_of!(ze_device_memory_ext_properties_t, bandwidthUnit),
+            40
+        );
+        assert_eq!(ZE_STRUCTURE_TYPE_DEVICE_MEMORY_EXT_PROPERTIES, 0x1_000E);
+        assert_eq!(ZE_DEVICE_MEMORY_EXT_TYPE_LPDDR5X, 26);
+        assert_eq!(ZE_BANDWIDTH_UNIT_UNKNOWN, 0);
         assert_eq!(size_of::<ze_device_external_memory_properties_t>(), 32);
         assert_eq!(
             offset_of!(
