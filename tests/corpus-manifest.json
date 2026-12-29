@@ -1,0 +1,110 @@
+[
+ {
+  "name": "deepseek-genai",
+  "status": "OK",
+  "xml": "/home/fdupont/.cache/zeolite/deepseek-r1-1.5b-genai/openvino_model.xml",
+  "xml_sha256": "bbd3d129db8ce361ade5e9154d5720d6423c242b428c8cf02cd6f8960ebbbfc3",
+  "bin": "/home/fdupont/.cache/zeolite/deepseek-r1-1.5b-genai/openvino_model.bin",
+  "bin_sha256": "94a77c663e11b938f13cbb9b2fdea78b60cfc07af0a29cb11c3f80fa06a4a411",
+  "blob": "/home/fdupont/.cache/zeolite/compiler-goldens/deepseek-genai.blob",
+  "blob_sha256": "27e67e8cdccaa8027dceee433f15f3c1c8fe97f3afe0d57e1eb63e69549c661e",
+  "blob_size": 1530478744,
+  "compile_seconds_median": 32.037,
+  "compile_seconds_runs": [
+   61.395,
+   32.037,
+   25.051
+  ]
+ },
+ {
+  "name": "deepseek-r1-1.5b",
+  "status": "FAILED"
+ },
+ {
+  "name": "mnist-12",
+  "status": "OK",
+  "xml": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/mnist-12.xml",
+  "xml_sha256": "acd6435b1a318fa438383213ae805881066e0404b5b3b05f6e35a04aca6f6333",
+  "bin": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/mnist-12.bin",
+  "bin_sha256": "35f2cca368161e3717298665fe31d6c35748ae83050bb79fcca3b83450a260b7",
+  "blob": "/home/fdupont/.cache/zeolite/compiler-goldens/mnist-12.blob",
+  "blob_sha256": "d4b93d01d9bbc69ca79a9a87b1af0f4981f85cd5ef3aedc1869a39100ec7daef",
+  "blob_size": 86000,
+  "compile_seconds_median": 0.129,
+  "compile_seconds_runs": [
+   0.129
+  ]
+ },
+ {
+  "name": "zattn-gqa-rot",
+  "status": "OK",
+  "xml": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zattn-gqa-rot.xml",
+  "xml_sha256": "cb22cd091362bf0d9c417abe3c2e528bece2b5c36ef34c1ed51312607d883307",
+  "bin": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zattn-gqa-rot.bin",
+  "bin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "blob": "/home/fdupont/.cache/zeolite/compiler-goldens/zattn-gqa-rot.blob",
+  "blob_sha256": "c1b6e6e29cd9e67f2e3bed668902c001738d1e729071f7d58f88bcc3fc59b32a",
+  "blob_size": 311384,
+  "compile_seconds_median": 0.089,
+  "compile_seconds_runs": [
+   0.081,
+   0.082,
+   0.101,
+   0.089,
+   0.09
+  ]
+ },
+ {
+  "name": "zattn-m4",
+  "status": "OK",
+  "xml": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zattn-m4.xml",
+  "xml_sha256": "38746a5da2046dcadeaca657862bd96cc9f9b9dd84dbeff69171703a747ef477",
+  "bin": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zattn-m4.bin",
+  "bin_sha256": "17fba892805ee5b40d6357757e382cc7a3d900766d9619f60efd1d908dd18a2c",
+  "blob": "/home/fdupont/.cache/zeolite/compiler-goldens/zattn-m4.blob",
+  "blob_sha256": "846728e631789b26216628d202fa1ebb871786180a631aa2e0a394370b9d2ade",
+  "blob_size": 32528,
+  "compile_seconds_median": 0.065,
+  "compile_seconds_runs": [
+   0.065,
+   0.051,
+   0.061,
+   0.067,
+   0.072
+  ]
+ },
+ {
+  "name": "zattn-rope",
+  "status": "OK",
+  "xml": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zattn-rope.xml",
+  "xml_sha256": "c828731f6525822b15fa9884ade86d23f51aaf20a8c2f044bed8be5be616f3a3",
+  "bin": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zattn-rope.bin",
+  "bin_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "blob": "/home/fdupont/.cache/zeolite/compiler-goldens/zattn-rope.blob",
+  "blob_sha256": "337be24e4956ad9a15fc29df242e7cfc208df13e385dfcc8370c2d0d3761802c",
+  "blob_size": 66224,
+  "compile_seconds_median": 0.136,
+  "compile_seconds_runs": [
+   0.136
+  ]
+ },
+ {
+  "name": "zdec2",
+  "status": "OK",
+  "xml": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zdec2.xml",
+  "xml_sha256": "35c93c60d1bc6f565e4f7b97f1fa04fc536bc46edf04cb3457c9f3c9ff25fe47",
+  "bin": "/home/fdupont/.cache/zeolite/compiler-goldens/corpus/zdec2.bin",
+  "bin_sha256": "e2ff5154515e0a928a4ae43b24b3ae9515680c8ac432ef6ff028257dace6285b",
+  "blob": "/home/fdupont/.cache/zeolite/compiler-goldens/zdec2.blob",
+  "blob_sha256": "c205f108abf4917d4f60e35ad05b3917ce9ac1c7bbd9e83c4dc516a5d74bdcad",
+  "blob_size": 852248,
+  "compile_seconds_median": 0.103,
+  "compile_seconds_runs": [
+   0.116,
+   0.117,
+   0.096,
+   0.097,
+   0.103
+  ]
+ }
+]

@@ -30,6 +30,15 @@ use zeolite::vpux::frontend::ov_ir::read_model;
 use zeolite::vpux_hpi::deserialize_network_metadata;
 
 fn corpus_dir() -> PathBuf {
+    // Repo-first (tests/corpus — the five small pinned fixtures,
+    // committed so this gate is hermetic and CI-runnable; the first CI
+    // runs vacuously skipped all five entries on the corpus-absent
+    // runner), cache fallback (the campaign working corpus).
+    // NOTE: callers append "corpus" — this returns the PARENT.
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    if repo.join("corpus/zdec2.xml").is_file() {
+        return repo;
+    }
     PathBuf::from(format!("{}/.cache/zeolite/compiler-goldens", env!("HOME")))
 }
 
@@ -125,8 +134,12 @@ fn corpus_import_matches_reference_characterization() {
         "mnist-12",
     ] {
         let Some((xml, bin)) = corpus(name) else {
-            eprintln!("{name}: corpus absent, skipping");
-            continue;
+            // FAIL-CLOSED: the five small fixtures are COMMITTED at
+            // tests/corpus/ (repo-first corpus_dir) — absence means the
+            // repo copy is broken, not that the gate should skip (an
+            // unrun harness is a vacuous pass; the first CI runs
+            // skipped all five silently on the corpus-absent runner).
+            panic!("{name}: the committed corpus fixture is missing from tests/corpus/");
         };
         let m = import_or_panic(&xml, &bin);
 
@@ -244,8 +257,12 @@ fn corpus_import_matches_reference_characterization() {
 fn vcl_marshalled_stream_imports() {
     for name in ["zattn-m4", "zdec2", "mnist-12"] {
         let Some((xml, bin)) = corpus(name) else {
-            eprintln!("{name}: corpus absent, skipping");
-            continue;
+            // FAIL-CLOSED: the five small fixtures are COMMITTED at
+            // tests/corpus/ (repo-first corpus_dir) — absence means the
+            // repo copy is broken, not that the gate should skip (an
+            // unrun harness is a vacuous pass; the first CI runs
+            // skipped all five silently on the corpus-absent runner).
+            panic!("{name}: the committed corpus fixture is missing from tests/corpus/");
         };
         // The vcl stream (the format pinned by marshal_ov_ir /
         // xml_deserializer.cpp:76-160) round-trips through the reader.

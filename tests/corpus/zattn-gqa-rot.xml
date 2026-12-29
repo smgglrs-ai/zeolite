@@ -1,0 +1,184 @@
+<?xml version="1.0"?>
+<net name="Model0" version="11">
+	<layers>
+		<layer id="0" name="query" type="Parameter" version="opset1">
+			<data shape="1,1,4,128" element_type="f16" />
+			<output>
+				<port id="0" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="1" name="key" type="Parameter" version="opset1">
+			<data shape="1,1,4,128" element_type="f16" />
+			<output>
+				<port id="0" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="2" name="value" type="Parameter" version="opset1">
+			<data shape="1,1,4,128" element_type="f16" />
+			<output>
+				<port id="0" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="3" name="past_key" type="Parameter" version="opset1">
+			<data shape="1,1,4,128" element_type="f16" />
+			<output>
+				<port id="0" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="4" name="past_value" type="Parameter" version="opset1">
+			<data shape="1,1,4,128" element_type="f16" />
+			<output>
+				<port id="0" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="5" name="seqlens_k" type="Parameter" version="opset1">
+			<data shape="1" element_type="i32" />
+			<output>
+				<port id="0" precision="I32">
+					<dim>1</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="6" name="total_sequence_length" type="Parameter" version="opset1">
+			<data shape="1" element_type="i32" />
+			<output>
+				<port id="0" precision="I32">
+					<dim>1</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="7" name="cos_cache" type="Parameter" version="opset1">
+			<data shape="8,64" element_type="f16" />
+			<output>
+				<port id="0" precision="FP16">
+					<dim>8</dim>
+					<dim>64</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="8" name="sin_cache" type="Parameter" version="opset1">
+			<data shape="8,64" element_type="f16" />
+			<output>
+				<port id="0" precision="FP16">
+					<dim>8</dim>
+					<dim>64</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="9" name="attn" type="GroupQueryAttention" version="extension">
+			<data causal="true" do_rotary="true" k_quant_type="NONE" kv_cache_bit_width="0" kv_num_heads="1" local_window_size="-1" num_heads="1" rotary_interleaved="true" scale="0" sliding_window_cache="false" smooth_softmax="false" v_quant_type="NONE" />
+			<input>
+				<port id="0" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+				<port id="1" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+				<port id="2" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+				<port id="3" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+				<port id="4" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+				<port id="5" precision="I32">
+					<dim>1</dim>
+				</port>
+				<port id="6" precision="I32">
+					<dim>1</dim>
+				</port>
+				<port id="7" precision="FP16">
+					<dim>8</dim>
+					<dim>64</dim>
+				</port>
+				<port id="8" precision="FP16">
+					<dim>8</dim>
+					<dim>64</dim>
+				</port>
+			</input>
+			<output>
+				<port id="9" precision="FP16">
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+				<port id="10" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+				<port id="11" precision="FP16">
+					<dim>1</dim>
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+			</output>
+		</layer>
+		<layer id="10" name="output" type="Result" version="opset1">
+			<input>
+				<port id="0" precision="FP16">
+					<dim>1</dim>
+					<dim>4</dim>
+					<dim>128</dim>
+				</port>
+			</input>
+		</layer>
+	</layers>
+	<edges>
+		<edge from-layer="0" from-port="0" to-layer="9" to-port="0" />
+		<edge from-layer="1" from-port="0" to-layer="9" to-port="1" />
+		<edge from-layer="2" from-port="0" to-layer="9" to-port="2" />
+		<edge from-layer="3" from-port="0" to-layer="9" to-port="3" />
+		<edge from-layer="4" from-port="0" to-layer="9" to-port="4" />
+		<edge from-layer="5" from-port="0" to-layer="9" to-port="5" />
+		<edge from-layer="6" from-port="0" to-layer="9" to-port="6" />
+		<edge from-layer="7" from-port="0" to-layer="9" to-port="7" />
+		<edge from-layer="8" from-port="0" to-layer="9" to-port="8" />
+		<edge from-layer="9" from-port="9" to-layer="10" to-port="0" />
+	</edges>
+	<rt_info />
+</net>

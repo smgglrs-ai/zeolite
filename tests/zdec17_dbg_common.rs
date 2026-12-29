@@ -51,6 +51,16 @@ use zeolite::vpux::passes::use_user_precision::UseUserPrecisionPass;
 use zeolite::vpux::passes::{Pass, PassContext};
 
 pub fn corpus_dir() -> PathBuf {
+    // Repo-first (tests/corpus — the five small pinned fixtures,
+    // committed so the default-suite gates are hermetic and CI-runnable;
+    // the first CI runs 52541065167/52543753055/52546029926 failed or
+    // vacuously skipped on the corpus-absent runner), cache fallback
+    // (the campaign working corpus incl. the GB-class DS goldens).
+    // NOTE: callers append "corpus" themselves — this returns the PARENT.
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    if repo.join("corpus/zdec2.xml").is_file() {
+        return repo;
+    }
     PathBuf::from(format!(
         "{}/.cache/zeolite/compiler-goldens",
         std::env::var("HOME").unwrap()
