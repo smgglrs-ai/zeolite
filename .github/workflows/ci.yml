@@ -129,8 +129,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # PINNED to the census version (org#10, 2026-12-29): the frozen
+      # baseline below is only coherent against the clippy that produced
+      # it — an unpinned @stable re-lotteries the lint surface on every
+      # toolchain release and breaks the gate on classes nobody triaged
+      # (the 1.101 needless_borrows_for_generic_args escape in run
+      # 52588147828). The pin lifts as a deliberate toolchain-refresh
+      # round (the SYNTHOS-090 pattern), not by drift.
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.100.0"
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (root crate)
@@ -226,6 +234,7 @@ jobs:
           -A clippy::mut_range_bound
           -A clippy::needless_bool
           -A clippy::needless_borrow
+          -A clippy::needless_borrows_for_generic_args
           -A clippy::needless_borrowed_reference
           -A clippy::needless_lifetimes
           -A clippy::needless_question_mark
