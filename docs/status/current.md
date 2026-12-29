@@ -1,5 +1,31 @@
 # zeolite status
 
+## 2026-12-29b — zeolite #2 closed: the driver-side NPU memory-accounting
+## investigation (census + gap analysis + design + bounded probe)
+
+The question asked five times during the OOM war — *what would need to
+change in the drivers to properly account memory?* — answered on
+[#2](https://github.com/smgglrs-ai/zeolite/issues/2#issuecomment-8202465594)
+and **closed as answered**. The verdict: the kernel driver already has
+both accounting classes (device-wide `npu_memory_utilization`; per-process
+DRM fdinfo `drm-total/resident/shared-memory`, live-verified on the LNL
+NPU, kernel 7.3.8); the blindness is the Level Zero layer nulling the
+entire sysman memory surface (32/32 slots + device slots 1/3/16, verified
+live by ctypes against the zeolite-l0 cdylib) and reporting
+`totalSize = 0` with no `physicallyDiscrete` — plus the unreported UMA
+fact that NPU memory IS host DDR (double-ledgered shmem pages, pinned
+live: 3.84 GB device-wide vs 3.5 GB on the workload fd vs 7.0 GB RSS at
+peak, Qwen f16-ov blob exec-graph run). The design (zes tables backed by
+fdinfo/sysfs + the shared-pool properties) is recorded on the issue as
+GOALS with falsifiable criteria; the GB10 `NV_COHERENT_GPU_MEM_MODE_*`
+comparison class is grounded with sources. Evidence bundle:
+`scripts/mem-census/` @ `2a96f4e` (sampler + sysman-null probe + the
+recorded runs; no driver code changed). Also observed en route: four
+pre-existing "unnecessary parentheses" warnings in the lib surfaced only
+by the tool workspace's standalone build (`hw_info.rs:49`,
+`ngraph_passes.rs:622`, `shape_eval.rs:440/451`) — org#10 debt-class,
+not this round's.
+
 ## 2026-12-29 — the org #9 dependency-versions sweep round (+ the
 ## gate-integrity rider)
 
