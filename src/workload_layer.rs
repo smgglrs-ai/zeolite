@@ -4936,7 +4936,11 @@ mod tests {
     #[test]
     fn dump_layer_blob_tmp() {
         let blob = build_layer_blob(&QwenLayerSpec::scaled(), 1);
-        std::fs::write("/tmp/opencode/layer_new.blob", &blob).unwrap();
+        // temp_dir, not a hardcoded /tmp/opencode (OpenOptions/write do
+        // not create parent dirs; the first CI run 52541065167 failed
+        // this on the runner for lack of that session-local directory).
+        let path = std::env::temp_dir().join("zeolite-layer-new.blob");
+        std::fs::write(path, &blob).unwrap();
     }
 
     #[test]

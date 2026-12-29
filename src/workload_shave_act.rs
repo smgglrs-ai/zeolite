@@ -4697,6 +4697,9 @@ mod tests {
             real_mm_weights: None,
         };
         let blob = crate::workload_shave_act::build_ffn_blob(&layers, &cfg);
-        std::fs::write("/tmp/opencode/ffn_many.blob", &blob).unwrap();
+        // temp_dir, not a hardcoded /tmp/opencode — the first CI run
+        // (52541065167) failed this on the runner (no parent dir).
+        let path = std::env::temp_dir().join("zeolite-ffn-many.blob");
+        std::fs::write(path, &blob).unwrap();
     }
 }
