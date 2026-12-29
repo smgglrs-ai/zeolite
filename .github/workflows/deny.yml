@@ -1,0 +1,43 @@
+# cargo-deny supply-chain gate (org #5's rung, adopted in the org #9
+# dependency versions sweep).
+#
+# Calls the org's reusable workflow (smgglrs-ai/.github/.github/workflows/
+# cargo-deny.yml@v5) with the SHARED DEFAULT policy (no `config` input):
+# this tree — zeolite + libc, two packages — carries ZERO tracked
+# exceptions. The 2026-12-29 sweep audit (cargo-deny 0.21.0,
+# --all-features graph) found: advisories ok (zero RUSTSEC, zero
+# yanked), licenses ok (MIT + libc's MIT OR Apache-2.0 exactly covered),
+# sources ok, bans ok. The only maintenance action was the deliberate
+# libc 0.2.191 -> 0.2.192 patch bump in the same round.
+#
+# If a future round must record an exception, copy the shared default
+# to deny.toml in-tree with one tracked, commented entry per the
+# protocol — never blanket-ignore.
+#
+# FAIL-CLOSED: any advisory/ban/license/source violation fails the job.
+# An UNRUN gate is a vacuous pass — this job runs on every push to main
+# and every PR.
+name: cargo-deny Supply-Chain Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# The reusable workflow declares no concurrency group of its own, so this
+# caller owns it without deadlock risk (the kani-matrix @v2 lesson: never
+# duplicate the callee's group name).
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deny:
+    uses: smgglrs-ai/.github/.github/workflows/cargo-deny.yml@v5
+    # No `config` input: the shared default policy. No `policy-ref`
+    # override: its default (v5) IS this call's pin. No `arguments`
+    # override: the default --all-features gates the maximal graph (the
+    # tracing feature). No `submodules`: this repo has none.
