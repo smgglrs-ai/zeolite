@@ -1,0 +1,9 @@
+# Org-wide toolchain floor (owner ruling 2026-12-30, org #9): rustc
+# 1.101.0 (4fe83d837, 2026-12-22), the most recent stable. Every CI job
+# pins the same version (.github/workflows/ci.yml); Kani 0.67.0 (the
+# CI-pinned KANI_VERSION) is the evidenced-green pairing with it
+# (first CI run 52541065167: 28 harnesses, 12m34s). Bump ONLY via a
+# deliberate toolchain-refresh round, never by drift.
+[toolchain]
+channel = "1.101.0"
+components = ["clippy", "rustfmt"]

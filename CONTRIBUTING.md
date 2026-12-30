@@ -26,10 +26,12 @@ that got clobbered. Process notes go in:
 
 ## Toolchain
 
-No `rust-toolchain.toml` is pinned, deliberately (same reasoning as
-tempura): Kani ships and installs its own pinned toolchain in CI, and
-pinning the workspace would fight `cargo kani setup`. Build/test/fmt/
-clippy run on current **stable** rustc.
+`rust-toolchain.toml` pins **rustc 1.101.0** — the org-wide toolchain
+floor (owner ruling 2026-12-30, org #9); every CI job pins the same
+version (`.github/workflows/ci.yml`). Kani's CI job installs the
+pinned verifier (KANI_VERSION 0.67.0) on that floor — the
+evidenced-green pairing. A distro `cargo` ignores the pin; use the
+rustup shim (`~/.cargo/bin/cargo`).
 
 ## Before you push
 
