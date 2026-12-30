@@ -1,5 +1,52 @@
 # zeolite status
 
+## 2026-12-30b — the org #9 toolchain-alignment round: the 1.101.0
+## floor, the clippy census pin retired
+
+The owner's org-wide ruling (2026-12-30, org #9): align on the most
+recent stable — the floor is rustc 1.101.0 (4fe83d837, 2026-12-22).
+This round IS the "toolchain-refresh round" the 1.100.0 clippy pin's
+own record ([#10](https://github.com/smgglrs-ai/org/issues/10),
+`475f405`) named as its lifting condition.
+
+- **The pin set** (`e7ce0b6`): `rust-toolchain.toml` (channel 1.101.0,
+  clippy + rustfmt — the repo had none; CONTRIBUTING.md's "no pin,
+  deliberately" paragraph retired with it: the Kani-pairing worry it
+  cited is superseded by the evidenced-green pairing). Every ci.yml
+  job pins `toolchain: 1.101.0` — build-test/fmt/kani were unpinned
+  `dtolnay/rust-toolchain@stable` (re-resolving on each release);
+  clippy lifted 1.100.0 → 1.101.0, the frozen-baseline justification
+  rewritten (the pin lifted, the baseline means what the floor
+  compiler says). `rust-toolchain.toml` joined the changes/paths-filter
+  code set — a toolchain flip MUST trigger the gates (an untriggered
+  flip is a vacuous pass). KANI_VERSION stays 0.67.0 (the green-evidenced
+  pairing with 1.101.0: first CI run 52541065167, 28 harnesses in
+  12m34s); org-wide Kani realignment stays its own probe-gated round.
+- **The baselined class BURNED** (`cda73ae`): the 1.101-only escape
+  that forced the census pin (needless_borrows_for_generic_args, run
+  52588147828) surveyed under 1.101.0 to exactly ONE site —
+  convert_ie_to_vpu_nce.rs:1129, `.map_err(&fail)` → `.map_err(fail)`
+  (clippy's own suggestion; the closure is non-capturing hence Copy —
+  the & was truly needless; Rust-side error plumbing, no
+  translation-fidelity risk). The `-A` entry left the baseline (now
+  105 classes); the three deny-by-default translation findings
+  (eq_op, ifs_same_cond, modulo_one) stay untouched pending the C++
+  checks.
+- **Batteries under 1.101.0** (rustup shim — the distro cargo ignores
+  the pin): the yml-parsed clippy gate GREEN root + tools (PyYAML
+  parse-then-execute, never grep); fmt GREEN root + tools; debug
+  builds GREEN both crates; `cargo test --release --no-fail-fast`
+  **1577 passed / 0 failed / 17 ignored** across 77 binaries — the
+  byte-identity gates green on every landing, the census identical
+  across both commits. The 1.100-vs-1.101 cargo-check warning diff:
+  IDENTICAL classes and sites (zero new plain-build warnings; the only
+  1.101 lint delta on this tree was the one burned clippy site).
+- **CI**: run 52705979558 (the pin set) and run 52708920147 (the
+  burn) both fully green — changes, build-test, fmt, clippy, kani;
+  the cargo-deny gate green on both pushes (52705980746,
+  52708921393). tempura's rev pin (`2f9729e`) unaffected: the round's
+  single src change is blob-neutral by the gates.
+
 ## 2026-12-30 — zes-mem (zeolite #2 goals 1-2): the sysman memory tables,
 ## gated by the census replay
 
