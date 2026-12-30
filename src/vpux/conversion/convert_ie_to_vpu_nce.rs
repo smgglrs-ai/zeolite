@@ -1126,7 +1126,7 @@ impl Pass for ConvertIEToVPUNCEPass {
             );
             driver
                 .apply_partial_conversion(body, &target, patterns)
-                .map_err(&fail)?;
+                .map_err(fail)?;
         }
         Ok(())
     }

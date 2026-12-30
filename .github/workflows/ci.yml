@@ -136,7 +136,9 @@ jobs:
   # typography in vpux/mod.rs's module map (and kin) — rendering-correct,
   # the translator's choice. doc_lazy_continuation and
   # empty_line_after_doc_comments were BURNED (2026-12-29, org#10): every
-  # site fixed, the classes left the list.
+  # site fixed, the classes left the list. needless_borrows_for_generic_args
+  # was BURNED (2026-12-30, the toolchain-refresh round): the single
+  # 1.101-only site fixed, the class left the list.
   clippy:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -150,8 +152,8 @@ jobs:
       # named as its lifting condition — the gate now runs on the floor
       # version, same as every other job. The 1.101-only class that
       # forced the pin (needless_borrows_for_generic_args, run
-      # 52588147828) is baselined below until this round's burn commit
-      # ungates it (one site: convert_ie_to_vpu_nce.rs:1129).
+      # 52588147828) was BURNED in this round (one site:
+      # convert_ie_to_vpu_nce.rs:1129) — the class left the list below.
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.101.0"
@@ -237,7 +239,6 @@ jobs:
           -A clippy::match_single_binding
           -A clippy::mut_range_bound
           -A clippy::needless_bool
-          -A clippy::needless_borrows_for_generic_args
           -A clippy::needless_borrowed_reference
           -A clippy::needless_lifetimes
           -A clippy::needless_question_mark
