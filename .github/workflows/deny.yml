@@ -2,7 +2,7 @@
 # dependency versions sweep).
 #
 # Calls the org's reusable workflow (smgglrs-ai/.github/.github/workflows/
-# cargo-deny.yml@v5) with the SHARED DEFAULT policy (no `config` input):
+# cargo-deny.yml@v6) with the SHARED DEFAULT policy (no `config` input):
 # this tree — zeolite + libc, two packages — carries ZERO tracked
 # exceptions. The 2026-12-29 sweep audit (cargo-deny 0.21.0,
 # --all-features graph) found: advisories ok (zero RUSTSEC, zero
@@ -36,8 +36,12 @@ concurrency:
 
 jobs:
   deny:
-    uses: smgglrs-ai/.github/.github/workflows/cargo-deny.yml@v5
+    uses: smgglrs-ai/.github/.github/workflows/cargo-deny.yml@v6
     # No `config` input: the shared default policy. No `policy-ref`
-    # override: its default (v5) IS this call's pin. No `arguments`
+    # override: its default (v6) IS this call's pin. No `arguments`
     # override: the default --all-features gates the maximal graph (the
-    # tracing feature). No `submodules`: this repo has none.
+    # tracing feature). No `submodules`: this repo has none. No
+    # `rust-version` override: the v6 default (1.101.0, the org floor)
+    # matches this repo's own rust-toolchain.toml pin, which takes
+    # precedence in the container regardless (org #10 R2's recorded
+    # 1.85.0-container blocker class is what v6 floors away).
