@@ -401,19 +401,56 @@ fn apply_static_scale(ctx: &IrContext, op: OpId, builder: &mut PpeIntAttr) -> Re
     Ok(())
 }
 
+/// `retrievePermuteQuantizePPEAttribute` (NPU37XX/dialect/VPU/impl/
+/// ppe_factory.cpp:292-333) — the PermuteQuantize PPE form. The
+/// case-1 arm (input NOT quantized — ALWAYS on this substrate, whose
+/// ElemType universe carries no quant::QuantizedType): the NCEPermute
+/// only permutes and converts to an AddOp downstream, so its scale is
+/// HALVED — quantScale = fpPReluAlpha = computeQuantScale(nullptr,
+/// outputElemType) / 2.0. The clamp arm (:300-303) needs a quantized
+/// OUTPUT type and the case-2 arm (:316-332) a quantized INPUT — both
+/// unreachable here, case-2 kept loud (the EltwiseQuantizationApprox-
+/// imation is its own recorded substrate gap).
+fn retrieve_permute_quantize_ppe_attribute(
+    ctx: &IrContext,
+    op: OpId,
+    mut builder: PpeIntAttr,
+) -> Result<PpeIntAttr, String> {
+    let input_quantized = is_quantized_elem(ctx.value(ctx.op(op).operands[0]).ty.elem_type);
+    let output_quantized = is_quantized_elem(ctx.value(ctx.op(op).results[0]).ty.elem_type);
+    // :300-303 — the quantized-output clamp bounds (never fires here)
+    if output_quantized {
+        return Err(
+            "retrievePermuteQuantizePPEAttribute: the quantized-output clamp arm (:300-303) \
+             is not translated (no quantized ElemType)"
+                .into(),
+        );
+    }
+    // :307-313 — the halved-scale arm (the plugin's own prefill shape
+    // is its first carrier: the 21 IE.PermuteQuantize products of
+    // IE.convert-reorder-to-permute-quantize)
+    if !input_quantized {
+        let scale = compute_quant_scale(false, output_quantized)? / 2.0;
+        builder.quant_scale = Some(vec![scale]);
+        builder.fp_prelu_alpha = scale as f32;
+        return Ok(builder);
+    }
+    Err(
+        "retrievePermuteQuantizePPEAttribute: the quantized-input arm (:316-332, \
+         EltwiseQuantizationApproximation 1.0/1.0/2.0) is not translated (no quantized \
+         ElemType on this substrate)"
+            .into(),
+    )
+}
+
 /// `PpeFactory::retrievePPEAttribute` (:379-390) — the dispatch the
 /// ConvertIEToVPUNCE patterns call (`VPU::getPpeConfig(ctx).
-/// retrievePPEAttribute(origOp)`). PermuteQuantize keeps its own loud
-/// gap (its scale-halving branch is quant-shaped,
-/// retrievePermuteQuantizePPEAttribute :303-338).
+/// retrievePPEAttribute(origOp)`).
 pub fn retrieve_ppe_attribute(ctx: &IrContext, op: OpId) -> Result<PpeIntAttr, String> {
     let name = ctx.op(op).name.to_string();
     let mut builder = PpeIntAttr::default();
     if name == "IE.PermuteQuantize" {
-        return Err(
-            "retrievePermuteQuantizePPEAttribute not translated (quant-shaped scale halving)"
-                .into(),
-        );
+        builder = retrieve_permute_quantize_ppe_attribute(ctx, op, builder)?;
     } else if is_eltwise_op(&name) {
         builder = retrieve_eltwise_ppe_attribute(ctx, op, builder)?;
     } else {

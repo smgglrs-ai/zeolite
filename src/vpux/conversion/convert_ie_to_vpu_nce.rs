@@ -1221,6 +1221,80 @@ mod tests {
     /// features in W), so the 16-channel alignment rejects them and the
     /// op stays IE (the SW fallback). Same for every other strategy op
     /// on every entry — see docs/vpux-wave7-nce-report.md.
+    /// PermuteQuantizeToNCEPermute on the f16→f16 form (the LFM2.5
+    /// prefill carrier): → VPU.NCE.Permute with the HALVED-scale PPE
+    /// (retrievePermuteQuantizePPEAttribute :307-313 — quantScale =
+    /// fpPReluAlpha = computeQuantScale(nullptr, f16)/2.0 = 0.5).
+    #[test]
+    fn permute_quantize_converts_with_the_halved_scale_ppe() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let arg = ctx.add_block_arg(
+                body,
+                NdType::new(
+                    Shape(vec![1, 16, 1, 2048]),
+                    DimsOrder::NCHW,
+                    ElemType::F16,
+                    MemoryKind::DDR,
+                ),
+            );
+            let mut b = OpBuilder::new(&mut ctx);
+            let pq = b.create(
+                OpName::new("IE", "PermuteQuantize"),
+                vec![arg],
+                vec![NdType::new(
+                    Shape(vec![1, 16, 1, 2048]),
+                    DimsOrder::NHWC,
+                    ElemType::F16,
+                    MemoryKind::DDR,
+                )],
+                body,
+            );
+            b.ctx()
+                .set_attr(pq, "dst_order", Attribute::Opaque("NHWC".to_string()));
+            b.ctx().set_attr(
+                pq,
+                "mem_perm",
+                Attribute::Opaque("[0, 2, 3, 1]".to_string()),
+            );
+            b.ctx()
+                .set_attr(pq, "dst_elem_type", Attribute::Str("f16".to_string()));
+            b.ctx()
+                .set_attr(pq, "pads_begin", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(pq, "pads_end", Attribute::IntArray(vec![0, 0, 0, 0]));
+            let pqv = b.ctx().op(pq).results[0];
+            b.create(OpName::new("func", "return"), vec![pqv], vec![], body);
+        }
+        ConvertIEToVPUNCEPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+        let ops = ctx.walk_block(body);
+        let names: Vec<String> = ops.iter().map(|&o| ctx.op(o).name.to_string()).collect();
+        let nce_pos = names
+            .iter()
+            .position(|n| n == "VPU.NCE.Permute")
+            .expect("the permute-quantize must convert");
+        let nce = ops[nce_pos];
+        // the halved-scale PPE (ppe_factory.cpp:307-313)
+        assert_eq!(
+            ctx.get_attr(nce, "ppe_quant_scale"),
+            Some(&Attribute::FloatArray(vec![0.5])),
+            "quantScale = computeQuantScale(nullptr, f16)/2.0"
+        );
+        assert_eq!(
+            ctx.get_attr(nce, "ppe_fp_prelu_alpha"),
+            Some(&Attribute::Float(0.5)),
+            "fpPReluAlpha = the same halved scale"
+        );
+        assert_eq!(
+            ctx.get_attr(nce, "ppe_mode").and_then(|a| a.as_int()),
+            Some(3),
+            "PPEMode::NOOP (the AttrBuilder default; the HW encoding)"
+        );
+    }
+
     #[test]
     fn zdec2_shaped_add_falls_back_to_sw() {
         let mut ctx = IrContext::default();
