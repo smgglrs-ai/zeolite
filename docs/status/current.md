@@ -1,5 +1,59 @@
 # zeolite status
 
+## 2027-01-01 — the LLM Compressor campaign rung 1 (#1): the corpus
+## artifact reproduced BYTE-IDENTICALLY, compiled to the golden blob
+## BYTE-IDENTICALLY — the org is a PRODUCER of NPU-servable checkpoints
+
+The owner's GO (2026-12-29) opened the campaign; rung 1 executed the
+designed first slice. **The reproduction**: `LiquidAI/LFM2.5-1.2B-
+Instruct` (the HF source) through the published recipe's own toolchain
+class, version-aligned to the artifact's recorded floor (optimum-intel
+2.3.0 + transformers 5.2.0 + openvino 2026.5.1), `--weight-format int4
+--sym --group-size 128 --ratio 1.0` → the OpenVINO IR. **The byte-gate**
+(`scripts/lfmr1-bytegate.py`): the weight stream `openvino_model.bin`
+(668,995,080 B, sha `b9ebede6…910e`) **BYTE-IDENTICAL to the published
+`OpenVINO/LFM2.5-1.2B-Instruct-int4-gq-ov` oracle**; the graph identical
+(2,838 layers, 39 op types, 1,120 const offsets, 92 i4 + 103 f16-scale
+tensors bit-identical); the xml's 48-byte residue = five `rt_info`
+version strings, field-mapped (Intel-internal OV build 23904 vs PyPI
+23908 — not published, so full xml byte-identity is environment-bound
+by construction; nncf/optimum-intel dev-snapshots; torch vintage) —
+proven inert by the next gate. **The compile gate**: the reproduced IR
+through `scripts/lfm-export.py` (genai bin `63f14cda…3fe3` byte-identical)
+through `zeolite vpux-dsie` → **the blob sha `1cc0c07a…15fe` BYTE-IDENTICAL
+to the frozen golden `lfm-genai.blob`** (1,060,055,904 B; 3:51 wall,
+4,218 MB RSS). Artifact quality proven on the stateful form through
+OpenVINO CPU: `generate("The capital of France is")` → `'…is **Paris**.'`.
+**Arm A (llm-compressor)**: two findings — (1) the version lattice is
+DISJOINT (llm-compressor's transformers floor ≥5.9 has never overlapped
+optimum-intel's LFM2 ceiling ≤5.4 — the llm-compressor→OV-IR export is
+lattice-blocked today; the quantization itself ran: 93 modules,
+W4A16-sym-g128 + int8-asym embed, data-free); (2) the values are NOT
+NNCF's: 96.6% of 1.04 B int4 codes differ, root-caused at the scale
+level (llm-compressor UNSIGNED bf16 scales vs the artifact's SIGNED f16
+scales, 49.7% negative; the oracle's convention validated against the
+source bf16 at RTN-class error) — same nominal recipe, incompatible
+implementations; llm-compressor artifacts are their own quantization
+class, to be graded by ppl-gate (rung 2), not bytes. **The serve probe
+(#52's model-source boundary)**: the GGUF built (llama.cpp `lfm2`);
+tempura's npu path binds the reproduced blob (branch `lfm-npu-serve`:
+the LFM KV-present name class `aten::to/Convert_{1,3}` — arg-order
+K-first, the suffix inverts at layer 14, xml-pinned; the
+attention-ordinal↔model-layer remap; the 10 conv-cache states with the
+plugin's verbatim lincache semantics); the runtime convention SOLVED
+(right-anchored mask + `present[1:]` roll + verbatim conv — reproduces
+the stateful ground truth top-5 EXACTLY on the IR); the compiled blob
+FAITHFUL given a true state (logit corr 0.9992, top-5 identical) — and
+two named boundaries: the compiled blob's EMPTY-CACHE step is
+mask-invariant wrong (corr 0.20; the plugin avoids it via chunked
+prefill), and the prefill-shaped blob (`--input-size 16`) stops at the
+untranslated `MoveThroughSlice` arm of `IE.propagate-transpose`
+(propagate_transpose.cpp:114-213) — the rung-1.5 compiler round's
+bounded work item. Next: rung 1.5 (the prefill leg + the two-blob
+serve), rung 2 (the DeepSeek-class corpus expansion through
+GPTQ/SmoothQuant, ppl-gated). Full record: zeolite#1 (comment
+`8267811133` + the three milestone comments).
+
 ## 2026-12-30b — the org #9 toolchain-alignment round: the 1.101.0
 ## floor, the clippy census pin retired
 
