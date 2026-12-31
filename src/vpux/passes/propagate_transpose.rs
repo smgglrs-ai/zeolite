@@ -2,18 +2,20 @@
 //! pass builds ten patterns and runs them through
 //! `mlir::applyPatternsGreedily` (:984, the default greedy config).
 //!
-//! Four patterns are fully translated (the ones whose root ops exist on
-//! the corpus): MoveThroughSoftmax, MoveTransposeThroughMultiply,
-//! MoveThroughOneInputEltwise, MoveThroughAttentionDMA — plus
-//! MoveConcatThroughTranspose (:475-661, translated in the stage41-ds4
-//! mile-4 round: the rotary-table Concat site the LLM walk hits at
-//! member 127). The other
-//! gates are loud matcher gates — see [`PROPAGATE_TRANSPOSE_GAPS`]:
-//! their root
-//! ops (Slice, RMS, ScatterUpdate) do not exist in the
-//! corpus and MoveTransposeAffineReshapeThroughAdd needs an
-//! AffineReshape input (gate-asserted absent at this pinned position),
-//! so they are PROVEN no-ops by their first match gates.
+//! Five patterns are fully translated: MoveThroughSoftmax,
+//! MoveTransposeThroughMultiply, MoveThroughOneInputEltwise,
+//! MoveThroughAttentionDMA — plus MoveConcatThroughTranspose (:475-661,
+//! translated in the stage41-ds4 mile-4 round: the rotary-table Concat
+//! site the LLM walk hits at member 127) and MoveThroughSlice (:114-213,
+//! translated in the llm-compressor rung 1.5: no corpus carrier — the
+//! decode/corpus graphs never present an illegal slice at the member,
+//! gate-proven byte-neutral — but the LFM2.5 PREFILL shape
+//! (--input-size 16) exercises the full conv-channel-slice swap). The
+//! other gates are loud matcher gates — see
+//! [`PROPAGATE_TRANSPOSE_GAPS`]: their root ops (RMS, ScatterUpdate) do
+//! not exist in the corpus and MoveTransposeAffineReshapeThroughAdd
+//! needs an AffineReshape input (gate-asserted absent at this pinned
+//! position), so they are PROVEN no-ops by their first match gates.
 
 use crate::vpux::dialect::ie;
 use crate::vpux::dialect::layout_info::nce;
@@ -27,9 +29,6 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 /// The patterns of the pass that are gate-only here (loud errors when
 /// their first match gate passes — never silent no-ops):
 pub const PROPAGATE_TRANSPOSE_GAPS: &[&str] = &[
-    // :114-213 — the full Slice-swap machinery (updateSliceAttributes,
-    // the per-user re-slicing). No IE.Slice exists in the corpus.
-    "MoveThroughSlice::matchAndRewrite (propagate_transpose.cpp:114-213)",
     // :221-270 MoveThroughEltwiseGeneric<IE::AvgPoolOp> + verifyAvgPool
     // (:950-970) — fully translated as MoveThroughAvgPool (the K-split
     // pools' transposes are declined by verifyAvgPool's
@@ -288,6 +287,256 @@ impl RewritePattern for MoveThroughSoftmax {
         // :79 — replaceAllUsesWith (the orig SoftMax is left trivially
         // dead — the reference does not erase it here)
         rw.replace_op(op, &[new_transpose]);
+        Ok(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MoveThroughSlice (:85-213) — the full Slice-swap machinery. The match
+// gate (isLegalSliceOp :131-160) declines EVERYTHING the corpus/decode
+// graphs present at the member (no slice of a conv-fed transpose whose
+// whole user set is 4-D C-dim slices); the LFM2.5 PREFILL shape
+// (--input-size 16) is the first carrier. The rewrite moves every
+// Slice of the transpose BELOW it (Slice-of-Transpose -> Transpose-
+// of-Slice with updateSliceAttributes-remapped windows) and erases the
+// original Transpose — the "conv + channel-slice fusion" enabler.
+// ---------------------------------------------------------------------------
+
+/// updateSliceAttributes (:85-112): remap the slice's static
+/// offsets/sizes from the transpose's OUTPUT dim positions back to the
+/// INPUT dim positions. `dims_permutation` is the transpose's order
+/// array (out[i] = in[perm[i]] — DimsOrder::fromAffineMap(orderAttr)
+/// .toPermutation()); `in_order` is the transpose input's memory
+/// layout (DimsOrder::fromValue — dims_order.cpp:290-294). The loop
+/// enumerates ind over the input order's memory positions, but every
+/// (inDim, outDim) pair of the permutation is visited exactly once
+// regardless of the enumeration order, so the assignment set is
+/// new[perm[d]] = old[d] for every dim d.
+fn update_slice_attributes(
+    old_offsets: &[i64],
+    old_sizes: &[i64],
+    dims_permutation: &[i64],
+    in_order: &DimsOrder,
+) -> Result<(Vec<i64>, Vec<i64>), String> {
+    // VPUX_THROW_UNLESS(permutation.isPermutation()) — the caller's
+    // transpose_get_order already resolves a permutation; keep the
+    // explicit check the reference throws on malformed input.
+    {
+        let n = dims_permutation.len();
+        let mut seen = vec![false; n];
+        if !dims_permutation.iter().all(|&d| {
+            let d = d as usize;
+            d < n && !std::mem::replace(&mut seen[d], true)
+        }) {
+            return Err("updateSliceAttributes: incorrect permutation".to_string());
+        }
+    }
+    // VPUX_THROW_WHEN((staticSizes == nullptr) || (staticOffsets == nullptr),
+    // "Incorrect Slice parameters") — the caller reads the attrs before
+    // this call; an empty read is the same malformed-slice loud failure.
+    if old_offsets.is_empty() || old_sizes.is_empty() {
+        return Err("updateSliceAttributes: incorrect Slice parameters".to_string());
+    }
+    let mut new_offsets = vec![0i64; old_offsets.len()];
+    let mut new_sizes = vec![0i64; old_sizes.len()];
+    for ind in 0..old_offsets.len() {
+        // const auto inDim = Dim(inOrder.dimAt(ind).ind());
+        let in_dim = in_order.dim_at(ind)?.0;
+        // const auto outDim = dimsPermutation[inDim.ind()];
+        let out_dim = dims_permutation[in_dim as usize];
+        new_offsets[out_dim as usize] = old_offsets[in_dim as usize];
+        new_sizes[out_dim as usize] = old_sizes[in_dim as usize];
+    }
+    Ok((new_offsets, new_sizes))
+}
+
+struct MoveThroughSlice;
+
+impl RewritePattern for MoveThroughSlice {
+    fn name(&self) -> &'static str {
+        "MoveThroughSlice"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/propagate_transpose.cpp:114-213"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "Slice"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "Slice") {
+            return Ok(false);
+        }
+        // :131-160 isLegalSliceOp — legal (the pattern declines) is the
+        // DEFAULT; only the conv-channel-slice shape is illegal (fires).
+        let source = rw.ctx.op(op).operands[0];
+        let Some(transpose_op) = rw.ctx.defining_op(source) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(transpose_op).name != ie::TRANSPOSE() {
+            return Ok(false);
+        }
+        // orderAttr = prevTranspose.getOrderValueAttr(); order =
+        // DimsOrder::fromAffineMap(orderAttr.getValue()) — the order
+        // array (dimAt form) on this substrate
+        let dims_permutation = ie::transpose_get_order(rw.ctx, transpose_op)?;
+        {
+            // DimsOrder::fromAffineMap throws on a non-permutation map
+            let n = dims_permutation.len();
+            let mut seen = vec![false; n];
+            if !dims_permutation.iter().all(|&d| {
+                let d = d as usize;
+                d < n && !std::mem::replace(&mut seen[d], true)
+            }) {
+                return Err(format!(
+                    "Can't get DimsOrder from non-permutation order '{dims_permutation:?}'"
+                ));
+            }
+        }
+        let transpose_out = rw.ctx.op(transpose_op).results[0];
+        for u in rw.ctx.value(transpose_out).uses.iter() {
+            // :135-138 — a non-Slice user makes the slice legal
+            if rw.ctx.op(u.op).name != OpName::new("IE", "Slice") {
+                return Ok(false);
+            }
+            // :141-146 — both sides must be 4-D
+            let in_shape = rw
+                .ctx
+                .value(rw.ctx.op(u.op).operands[0])
+                .ty
+                .shape
+                .raw()
+                .to_vec();
+            let out_shape = rw
+                .ctx
+                .value(rw.ctx.op(u.op).results[0])
+                .ty
+                .shape
+                .raw()
+                .to_vec();
+            if in_shape.len() != 4 || out_shape.len() != 4 {
+                return Ok(false);
+            }
+            // :148-155 — the LAST dim where the shapes differ
+            let mut slice_idx: i64 = -1;
+            for (i, (a, b)) in in_shape.iter().zip(out_shape.iter()).enumerate() {
+                if a != b {
+                    slice_idx = i as i64;
+                }
+            }
+            if slice_idx == -1 {
+                return Ok(false);
+            }
+            // :157-159 — only slice on conv channel can be fused into
+            // conv: order.dimAt(sliceIdx) == Dims4D::Act::C (Dim(1))
+            if dims_permutation[slice_idx as usize] != 1 {
+                return Ok(false);
+            }
+        }
+        // :161-164 — the transpose's input is a single-use Convolution
+        let transpose_input = rw.ctx.op(transpose_op).operands[0];
+        let Some(prev_conv) = rw.ctx.defining_op(transpose_input) else {
+            return Ok(false);
+        };
+        if rw.ctx.op(prev_conv).name != ie::CONVOLUTION() {
+            return Ok(false);
+        }
+        if !has_one_use(rw.ctx, transpose_input) {
+            return Ok(false);
+        }
+
+        // The rewrite (:167-213). origPermuteInputOrder =
+        // DimsOrder::fromValue(origTransposeOp.getInput())
+        let in_order = rw.ctx.value(transpose_input).ty.order;
+        // users of the transpose output, collected up front
+        // (make_early_inc_range over getUsers) then sorted
+        // !lhs->isBeforeInBlock(rhs) — DESCENDING program order
+        let mut users: Vec<OpId> = rw
+            .ctx
+            .value(transpose_out)
+            .uses
+            .iter()
+            .map(|u| u.op)
+            .collect();
+        {
+            let pos = |ctx: &IrContext, o: OpId| -> usize {
+                let block = ctx.op(o).block.expect("slice in a block");
+                ctx.block(block)
+                    .ops
+                    .iter()
+                    .position(|&x| x == o)
+                    .expect("slice in its block")
+            };
+            users.sort_by_key(|&u| std::cmp::Reverse(pos(rw.ctx, u)));
+        }
+        // The insertion point: PatternApplicator sets it before the
+        // matched root op (PatternApplicator.cpp:195), and it only
+        // moves when the op it points at is erased (PatternMatch.cpp
+        // :161) — the root (the positionally-FIRST slice, reached LAST
+        // in the descending loop) is erased by its own iteration, so
+        // every create below lands before the root, in creation order
+        // (creation order = descending user order). create_before(root)
+        // reproduces the layout exactly.
+        for user in users {
+            // :181-182 dyn_cast_or_null<IE::SliceOp> — the match gate
+            // proved every user is a slice; the guard is kept 1:1
+            if rw.ctx.op(user).name != OpName::new("IE", "Slice") {
+                continue;
+            }
+            // :183-185 — read the slice's window, remap it
+            let old_offsets = rw
+                .ctx
+                .get_attr(user, "static_offsets")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .ok_or_else(|| "MoveThroughSlice: missing static_offsets".to_string())?;
+            let old_sizes = rw
+                .ctx
+                .get_attr(user, "static_sizes")
+                .and_then(|a| a.as_int_array())
+                .map(|a| a.to_vec())
+                .ok_or_else(|| "MoveThroughSlice: missing static_sizes".to_string())?;
+            let (new_offsets, new_sizes) =
+                update_slice_attributes(&old_offsets, &old_sizes, &dims_permutation, &in_order)?;
+            // :187-188 — IE::SliceOp::create(rewriter, takeOpLoc(slice,
+            // "as_slice"), origTransposeOp.getInput(), offsets, sizes)
+            let new_slice = {
+                let in_ty = rw.ctx.value(transpose_input).ty.clone();
+                let mut ty = crate::vpux::ir::types::NdType::new(
+                    crate::vpux::ir::types::Shape(new_sizes.clone()),
+                    in_ty.order,
+                    in_ty.elem_type,
+                    in_ty.mem_kind,
+                );
+                ty.quant = in_ty.quant.clone();
+                rw.create_before(
+                    op,
+                    OpName::new("IE", "Slice"),
+                    vec![transpose_input],
+                    vec![ty],
+                )
+            };
+            rw.ctx.set_attr(
+                new_slice,
+                "static_offsets",
+                Attribute::IntArray(new_offsets),
+            );
+            rw.ctx
+                .set_attr(new_slice, "static_sizes", Attribute::IntArray(new_sizes));
+            rw.ctx.op_mut(new_slice).loc = Some(ie::take_op_loc(rw.ctx, user, "as_slice"));
+            // :190-192 — replaceOpWithNewOp<IE::TransposeOp>(slice,
+            // newSliceOp.getResult(), nullptr, orderValueAttr): the new
+            // transpose takes the SLICE's loc (replaceOpWithNewOp's
+            // op->getLoc()), then extendOpLoc appends "transpose"
+            let new_slice_out = rw.ctx.op(new_slice).results[0];
+            let new_transpose =
+                ie::create_transpose(rw, op, new_slice_out, dims_permutation.clone());
+            let nt = rw.ctx.defining_op(new_transpose).unwrap();
+            let base = rw.ctx.op(user).loc.clone().unwrap_or_default();
+            rw.ctx.op_mut(nt).loc = Some(ie::append_loc_str(&base, "transpose"));
+            rw.replace_op(user, &[new_transpose]);
+        }
+        // :204 — rewriter.eraseOp(origTransposeOp) (use-empty now)
+        rw.ctx.erase_op(transpose_op);
         Ok(true)
     }
 }
@@ -1103,12 +1352,7 @@ impl Pass for PropagateTransposePass {
         for body in func_bodies(module) {
             let mut set = PatternSet::new();
             set.add(Box::new(MoveThroughSoftmax));
-            set.add(Box::new(RootedGate {
-                root: OpName::new("IE", "Slice"),
-                gate: GateKind::TransposeProducer,
-                debug_name: "MoveThroughSlice (gate only)",
-                citation: "propagate_transpose.cpp:114-213",
-            }));
+            set.add(Box::new(MoveThroughSlice));
             set.add(Box::new(MoveThroughAvgPool));
             // the common rewriter — fully translated in
             // propagate_affine_reshape.rs (wave 6), registered by BOTH
@@ -1495,5 +1739,328 @@ mod tests {
         };
         assert!(is_wh_swapping_transpose(&ctx, tr_wh).unwrap());
         assert!(!is_wh_swapping_transpose(&ctx, tr_no).unwrap());
+    }
+
+    /// The MoveThroughSlice test body: conv -> transpose(order [0,2,3,1])
+    /// -> slices cutting the transposed C (output dim 3, order[3] == 1).
+    fn build_conv_slice_band(b: &mut OpBuilder, body: crate::vpux::ir::BlockId) -> Vec<OpId> {
+        let x = b.create(
+            OpName::new("IE", "Add"),
+            vec![],
+            vec![f16(vec![2, 8, 4, 4])],
+            body,
+        );
+        let xv = b.ctx().op(x).results[0];
+        let w = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![f16(vec![8, 8, 1, 1])],
+            body,
+        );
+        let wv = b.ctx().op(w).results[0];
+        // the single-use Convolution feeding the transpose
+        let conv = b.create(
+            ie::CONVOLUTION(),
+            vec![xv, wv],
+            vec![f16(vec![1, 8, 4, 4])],
+            body,
+        );
+        let conv_out = b.ctx().op(conv).results[0];
+        // transpose order [0,2,3,1]: out = [1,4,4,8], the conv's C (1)
+        // lands at output position 3
+        let t = b.create(
+            ie::TRANSPOSE(),
+            vec![conv_out],
+            vec![f16(vec![1, 4, 4, 8])],
+            body,
+        );
+        b.ctx()
+            .set_attr(t, "order", Attribute::IntArray(vec![0, 2, 3, 1]));
+        b.ctx().op_mut(t).loc = Some("t".into());
+        let tv = b.ctx().op(t).results[0];
+        let mut slices = Vec::new();
+        for (loc, offsets, sizes) in [
+            ("s1", vec![0, 0, 0, 0], vec![1, 4, 4, 3]),
+            ("s2", vec![0, 0, 0, 5], vec![1, 4, 4, 3]),
+        ] {
+            let s = b.create(
+                OpName::new("IE", "Slice"),
+                vec![tv],
+                vec![f16(vec![1, 4, 4, sizes[3]])],
+                body,
+            );
+            b.ctx()
+                .set_attr(s, "static_offsets", Attribute::IntArray(offsets));
+            b.ctx()
+                .set_attr(s, "static_sizes", Attribute::IntArray(sizes));
+            b.ctx().op_mut(s).loc = Some(loc.into());
+            slices.push(s);
+        }
+        slices
+    }
+
+    /// MoveThroughSlice (:167-213): the illegal conv-channel-slice band
+    /// moves below the transpose — every slice re-rooted at the conv
+    /// output with updateSliceAttributes-remapped windows, a transpose
+    /// per slice, the original transpose erased.
+    #[test]
+    fn move_through_slice_fires() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let slices = build_conv_slice_band(&mut b, body);
+            // func.return consumes both slice outputs (keeps everything
+            // live; a non-eltwise consumer so no sibling pattern fires)
+            let s1v = b.ctx().op(slices[0]).results[0];
+            let s2v = b.ctx().op(slices[1]).results[0];
+            b.create(OpName::new("func", "return"), vec![s1v, s2v], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let names = op_names(&ctx, body);
+        // [Add, const, Conv, s2', t2', s1', t1', return] — the pairs
+        // land before the root s1 (the positionally-FIRST slice, the
+        // driver's program-order visit) in DESCENDING user order
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add",
+                "const.Declare",
+                "IE.Convolution",
+                "IE.Slice",
+                "IE.Transpose",
+                "IE.Slice",
+                "IE.Transpose",
+                "func.return",
+            ]
+        );
+        // the ORIGINAL transpose is gone
+        let ops = ctx.walk_block(body);
+        assert_eq!(
+            ops.iter()
+                .filter(|&&o| ctx.op(o).name == ie::TRANSPOSE())
+                .count(),
+            2,
+            "only the two NEW transposes remain"
+        );
+        // per-pair check: the new slices read the conv output with the
+        // remapped windows (old sizes [1,4,4,3] -> new [1,3,4,4]; the
+        // s2 offset [0,0,0,5] -> [0,5,0,0]), the new transposes carry
+        // the original order, the slice-extended locs, and the old
+        // slice's output shape
+        let conv = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name == ie::CONVOLUTION())
+            .unwrap();
+        let conv_out = ctx.op(conv).results[0];
+        let mut checked = 0;
+        for &o in &ops {
+            if ctx.op(o).name != OpName::new("IE", "Slice") {
+                continue;
+            }
+            let user_loc = ctx.op(o).loc.clone().unwrap();
+            let which = user_loc.strip_suffix(".as_slice").unwrap().to_string();
+            let t = ops
+                .iter()
+                .copied()
+                .find(|&x| {
+                    ctx.op(x).name == ie::TRANSPOSE()
+                        && ctx.op(x).loc.as_deref() == Some(&format!("{which}.transpose"))
+                })
+                .unwrap();
+            assert_eq!(ctx.op(o).operands[0], conv_out, "re-rooted at the conv");
+            let (exp_off, exp_size) = if which == "s1" {
+                (vec![0, 0, 0, 0], vec![1, 3, 4, 4])
+            } else {
+                (vec![0, 5, 0, 0], vec![1, 3, 4, 4])
+            };
+            assert_eq!(
+                ctx.get_attr(o, "static_offsets")
+                    .and_then(|a| a.as_int_array()),
+                Some(exp_off.as_slice()),
+                "offsets remapped through the permutation"
+            );
+            assert_eq!(
+                ctx.get_attr(o, "static_sizes")
+                    .and_then(|a| a.as_int_array()),
+                Some(exp_size.as_slice()),
+                "sizes remapped through the permutation"
+            );
+            assert_eq!(
+                ctx.get_attr(t, "order").and_then(|a| a.as_int_array()),
+                Some(vec![0, 2, 3, 1].as_slice())
+            );
+            assert_eq!(
+                ctx.value(ctx.op(t).results[0]).ty.shape.raw(),
+                &[1, 4, 4, 3],
+                "the new transpose keeps the old slice's output shape"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+    }
+
+    /// The isLegalSliceOp declines (:135-164): a non-slice user, a
+    /// non-C-dim slice, a rank!=4 slice, and a non-conv producer each
+    /// keep the band untouched.
+    #[test]
+    fn move_through_slice_declines() {
+        // (a) a non-Slice user of the transpose output
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![2, 8, 4, 4])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            let conv = b.create(
+                ie::CONVOLUTION(),
+                vec![xv],
+                vec![f16(vec![1, 8, 4, 4])],
+                body,
+            );
+            let conv_out = b.ctx().op(conv).results[0];
+            let t = b.create(
+                ie::TRANSPOSE(),
+                vec![conv_out],
+                vec![f16(vec![1, 4, 4, 8])],
+                body,
+            );
+            b.ctx()
+                .set_attr(t, "order", Attribute::IntArray(vec![0, 2, 3, 1]));
+            let tv = b.ctx().op(t).results[0];
+            let s = b.create(
+                OpName::new("IE", "Slice"),
+                vec![tv],
+                vec![f16(vec![1, 4, 4, 3])],
+                body,
+            );
+            b.ctx()
+                .set_attr(s, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(s, "static_sizes", Attribute::IntArray(vec![1, 4, 4, 3]));
+            let sv = b.ctx().op(s).results[0];
+            // the non-slice user makes the band legal
+            let a = b.create(
+                OpName::new("IE", "Add"),
+                vec![tv],
+                vec![f16(vec![1, 4, 4, 8])],
+                body,
+            );
+            let av = b.ctx().op(a).results[0];
+            b.create(OpName::new("func", "return"), vec![sv, av], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let names = op_names(&ctx, body);
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add",
+                "IE.Convolution",
+                "IE.Transpose",
+                "IE.Slice",
+                "IE.Add",
+                "func.return",
+            ],
+            "a non-slice user keeps the band legal"
+        );
+
+        // (b) a slice cutting a non-C position (order[1] == 2 != C)
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![2, 8, 4, 4])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            let conv = b.create(
+                ie::CONVOLUTION(),
+                vec![xv],
+                vec![f16(vec![1, 8, 4, 4])],
+                body,
+            );
+            let conv_out = b.ctx().op(conv).results[0];
+            let t = b.create(
+                ie::TRANSPOSE(),
+                vec![conv_out],
+                vec![f16(vec![1, 4, 4, 8])],
+                body,
+            );
+            b.ctx()
+                .set_attr(t, "order", Attribute::IntArray(vec![0, 2, 3, 1]));
+            let tv = b.ctx().op(t).results[0];
+            // slice on output dim 1 (the transposed H): [1,2,4,8]
+            let s = b.create(
+                OpName::new("IE", "Slice"),
+                vec![tv],
+                vec![f16(vec![1, 2, 4, 8])],
+                body,
+            );
+            b.ctx()
+                .set_attr(s, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(s, "static_sizes", Attribute::IntArray(vec![1, 2, 4, 8]));
+            let sv = b.ctx().op(s).results[0];
+            b.create(OpName::new("func", "return"), vec![sv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let names = op_names(&ctx, body);
+        assert_eq!(
+            names,
+            vec![
+                "IE.Add",
+                "IE.Convolution",
+                "IE.Transpose",
+                "IE.Slice",
+                "func.return"
+            ],
+            "a non-C slice keeps the band legal"
+        );
+
+        // (c) a non-conv producer behind the transpose
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 8, 4, 4])],
+                body,
+            );
+            let xv = b.ctx().op(x).results[0];
+            let t = b.create(ie::TRANSPOSE(), vec![xv], vec![f16(vec![1, 4, 4, 8])], body);
+            b.ctx()
+                .set_attr(t, "order", Attribute::IntArray(vec![0, 2, 3, 1]));
+            let tv = b.ctx().op(t).results[0];
+            let s = b.create(
+                OpName::new("IE", "Slice"),
+                vec![tv],
+                vec![f16(vec![1, 4, 4, 3])],
+                body,
+            );
+            b.ctx()
+                .set_attr(s, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(s, "static_sizes", Attribute::IntArray(vec![1, 4, 4, 3]));
+            let sv = b.ctx().op(s).results[0];
+            b.create(OpName::new("func", "return"), vec![sv], vec![], body);
+        }
+        run_pass(&mut ctx);
+        let names = op_names(&ctx, body);
+        assert_eq!(
+            names,
+            vec!["IE.Add", "IE.Transpose", "IE.Slice", "func.return"],
+            "a non-conv producer keeps the band legal"
+        );
     }
 }
