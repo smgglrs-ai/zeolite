@@ -49,6 +49,20 @@ duplicates nothing -- one read should orient a fresh session.
 - The blob gates are byte gates: any change that alters `zeolite blob`
   output by one byte FAILS, even if tests pass.
 
+## The commit gate
+
+Every commit passes `.githooks/pre-commit` — the fmt (always, both CI
+scopes) + clippy (on Rust/manifest staging, both CI arms with the
+frozen allowlist) + actionlint (on workflow staging) + zola (on docs
+staging) mirror of `.github/workflows/ci.yml`. Per-clone setup, once:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Fail closed; `--no-verify` is forbidden for agent commits. Kani stays
+CI-only (Hard rule 0); `cargo test` and cargo-deny stay round/CI-class.
+
 ## What "green" means before finishing
 
 ```sh

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# zeolite pre-commit gate — org practice 22 (the owner's 2027-01-01
+# tool-gating ruling; org AGENTS.md practice 22, codified at org@e8b7581).
+#
+# The gate set MIRRORS .github/workflows/ci.yml exactly — never invented,
+# never weakened:
+#   - fmt, ALWAYS (sub-second): the fmt job's two scopes verbatim
+#     (root crate + tools/zeolite-l0).
+#   - clippy, when the staged set touches *.rs / *Cargo.toml / *Cargo.lock
+#     / *rust-toolchain.toml: the clippy job's two arms verbatim, including
+#     the root arm's full frozen-BASELINE allowlist — copied byte-for-byte
+#     from ci.yml; if ci.yml's list changes, this mirror changes in the
+#     same commit.
+#   - actionlint, when .github/workflows/*.ya?ml is staged.
+#   - zola build in docs/ (Zola 0.19.2, pages.yml's Build site step), when
+#     docs/** is staged.
+# Stays CI-class, NEVER mirrored locally: the Kani job (Hard rule 0 — NO
+# local Kani/CBMC; scripts/run-kani.sh is the CI protocol), cargo test
+# (the round-level battery), and cargo-deny (deny.yml — the supply-chain
+# network class, network-bound by construction).
+#
+# Fail closed: a missing tool blocks the commit with its install
+# one-liner. `git commit --no-verify` is FORBIDDEN for agent commits.
+#
+# Per-clone setup (once): git config core.hooksPath .githooks
+
+set -uo pipefail
+
+repo_root=$(git rev-parse --show-toplevel) || exit 1
+cd "$repo_root" || exit 1
+
+# The rustup shims must precede any distro cargo: rust-toolchain.toml
+# pins rustc 1.101.0 (the org floor) and the shims honor the pin; a
+# plain-PATH cargo is an ambient build that ignores it (the org #9
+# lesson).
+if [ -d "$HOME/.cargo/bin" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+fail() {
+    echo "pre-commit gate FAILED: $1" >&2
+    exit 1
+}
+
+# Staged files (ACMR — deletions pass through untouched).
+staged=$(git diff --cached --name-only --diff-filter=ACMR) || fail "staged listing"
+
+fires_rust=0
+fires_workflows=0
+fires_docs=0
+n_staged=0
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    n_staged=$((n_staged + 1))
+    case "$f" in
+        *.rs|*Cargo.toml|*Cargo.lock|*rust-toolchain.toml) fires_rust=1 ;;
+        .github/workflows/*.yml|.github/workflows/*.yaml) fires_workflows=1 ;;
+        docs/*) fires_docs=1 ;;
+    esac
+done <<< "$staged"
+
+arms="fmt"
+
+# --- fmt (always; ci.yml's fmt job, both scopes) --------------------------
+command -v cargo >/dev/null 2>&1 \
+    || fail "cargo not on PATH — install rustup (https://rustup.rs); the pin is rust-toolchain.toml's 1.101.0"
+fmt_out=$(cargo fmt --all --check 2>&1) \
+    || { printf '%s\n' "$fmt_out" >&2; fail "rustfmt (root crate)"; }
+fmt_out=$( (cd tools/zeolite-l0 && cargo fmt --all --check) 2>&1 ) \
+    || { printf '%s\n' "$fmt_out" >&2; fail "rustfmt (tools/zeolite-l0)"; }
+
+# --- clippy (ci.yml's clippy job, both arms; on Rust/manifest staging) ---
+if [ "$fires_rust" -eq 1 ]; then
+    arms="$arms clippy"
+    command -v cargo >/dev/null 2>&1 \
+        || fail "cargo not on PATH — install rustup (https://rustup.rs)"
+    clippy_out=$( cargo clippy --all-targets --all-features -- -D warnings -A nonstandard_style -A unexpected_cfgs -A unused -A clippy::arc_with_non_send_sync -A clippy::bool_assert_comparison -A clippy::bool_comparison -A clippy::chunks_exact_to_as_chunks -A clippy::clone_on_copy -A clippy::derivable_impls -A clippy::explicit_auto_deref -A clippy::extra_unused_type_parameters -A clippy::field_reassign_with_default -A clippy::inherent_to_string -A clippy::items_after_test_module -A clippy::manual_c_str_literals -A clippy::manual_is_multiple_of -A clippy::manual_memcpy -A clippy::manual_range_contains -A clippy::manual_unwrap_or_default -A clippy::map_entry -A clippy::missing_safety_doc -A clippy::module_inception -A clippy::needless_arbitrary_self_type -A clippy::needless_late_init -A clippy::needless_option_as_deref -A clippy::needless_range_loop -A clippy::not_unsafe_ptr_arg_deref -A clippy::possible_missing_else -A clippy::print_literal -A clippy::ptr_eq -A clippy::too_many_arguments -A clippy::type_complexity -A clippy::unnecessary_unwrap -A clippy::uninit_vec -A clippy::useless_vec -A clippy::vec_box -A clippy::vec_init_then_push -A clippy::absurd_extreme_comparisons -A clippy::erasing_op -A clippy::eq_op -A clippy::ifs_same_cond -A clippy::modulo_one -A clippy::approx_constant -A clippy::assertions_on_constants -A clippy::assign_op_pattern -A clippy::bind_instead_of_map -A clippy::byte_char_slices -A clippy::cloned_ref_to_slice_refs -A clippy::collapsible_match -A clippy::doc_overindented_list_items -A clippy::double_ended_iterator_last -A clippy::drop_non_drop -A clippy::excessive_precision -A clippy::explicit_counter_loop -A clippy::for_kv_map -A clippy::format_in_format_args -A clippy::if_same_then_else -A clippy::implicit_saturating_sub -A clippy::int_plus_one -A clippy::iter_cloned_collect -A clippy::iter_kv_map -A clippy::iter_next_slice -A clippy::manual_checked_ops -A clippy::manual_clamp -A clippy::manual_find -A clippy::manual_flatten -A clippy::manual_pattern_char_comparison -A clippy::manual_repeat_n -A clippy::manual_slice_size_calculation -A clippy::manual_strip -A clippy::map_clone -A clippy::map_flatten -A clippy::map_identity -A clippy::match_single_binding -A clippy::mut_range_bound -A clippy::needless_bool -A clippy::needless_borrowed_reference -A clippy::needless_lifetimes -A clippy::needless_question_mark -A clippy::needless_return -A clippy::neg_multiply -A clippy::op_ref -A clippy::precedence -A clippy::ptr_arg -A clippy::question_mark -A clippy::redundant_closure -A clippy::redundant_guards -A clippy::redundant_locals -A clippy::redundant_pattern_matching -A clippy::redundant_slicing -A clippy::same_item_push -A clippy::should_implement_trait -A clippy::slow_vector_initialization -A clippy::some_filter -A clippy::to_string_in_format_args -A clippy::unnecessary_get_then_check -A clippy::unnecessary_map_or -A clippy::unnecessary_min_or_max -A clippy::unnecessary_sort_by -A clippy::unnecessary_to_owned -A clippy::unused_enumerate_index -A clippy::unusual_byte_groupings -A clippy::useless_borrows_in_formatting -A clippy::useless_conversion -A clippy::zero_repeat_side_effects 2>&1 ) \
+        || { printf '%s\n' "$clippy_out" | tail -80 >&2; fail "clippy (root crate) — the allowlist mirror is ci.yml's frozen baseline"; }
+    clippy_out=$( (cd tools/zeolite-l0 && cargo clippy --all-targets -- -D warnings -A nonstandard_style -A unexpected_cfgs -A unused -A clippy::missing_safety_doc) 2>&1 ) \
+        || { printf '%s\n' "$clippy_out" | tail -80 >&2; fail "clippy (tools/zeolite-l0)"; }
+fi
+
+# --- actionlint (on workflow staging) --------------------------------------
+if [ "$fires_workflows" -eq 1 ]; then
+    arms="$arms actionlint"
+    command -v actionlint >/dev/null 2>&1 \
+        || fail "actionlint not on PATH — install 1.7.7: https://github.com/rhysd/actionlint"
+    al_files=$(printf '%s\n' "$staged" | grep -E '^\.github/workflows/.*\.ya?ml$') || true
+    [ -n "$al_files" ] || fail "actionlint arm fired with an empty workflow set (pattern drift)"
+    al_out=$(actionlint $al_files 2>&1) \
+        || { printf '%s\n' "$al_out" >&2; fail "actionlint"; }
+fi
+
+# --- zola (pages.yml's Build site step; on docs staging) ------------------
+if [ "$fires_docs" -eq 1 ]; then
+    arms="$arms zola"
+    command -v zola >/dev/null 2>&1 \
+        || fail "zola not on PATH — install 0.19.2: https://github.com/getzola/zola/releases"
+    zola_out=$( (cd docs && zola build) 2>&1 ) \
+        || { printf '%s\n' "$zola_out" | tail -40 >&2; fail "zola build (docs site)"; }
+fi
+
+echo "pre-commit gate PASSED: $arms ($n_staged staged file(s))"
+exit 0
