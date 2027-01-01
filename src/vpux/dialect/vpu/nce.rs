@@ -49,6 +49,12 @@ pub enum EltwiseType {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PpeMode {
     Noop = 3,
+    /// attributes.td:261 — `I64EnumAttrCase<"ADD", 5>`: the mode the
+    /// NCE.Permute bufferizer forces onto the PPE attr
+    /// (bufferize_vpu_nce_ops_interface.cpp:1094-1096 — the IPpeAdapterMode
+    /// update; no builder ever SETS it — retrievePPEAttribute's builders
+    /// are the activation modes only).
+    Add = 5,
     Lrelu = 13,
     Lrelux = 14,
     Lprelu = 15,

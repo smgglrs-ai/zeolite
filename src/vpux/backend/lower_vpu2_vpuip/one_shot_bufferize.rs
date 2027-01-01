@@ -873,6 +873,13 @@ fn bufferize_one(ctx: &mut IrContext, op: OpId) -> Result<(), PassError> {
         ("VPU", "NCE.MatMul") => {
             nce_cluster_task::bufferize_nce_mat_mul(ctx, op, &PassContext::default())
         }
+        // LLM-COMPRESSOR RUNG 1.6 (the prefill compile arc's second
+        // mapped boundary): NCEPermute :979-1163 — the Single Tile
+        // path :1078-1160 (the prefill graph's 21 PermuteQuantize
+        // products); the distributed form is a loud boundary
+        ("VPU", "NCE.Permute") => {
+            nce_cluster_task::bufferize_nce_permute(ctx, op, &PassContext::default())
+        }
         // every other bufferizable VPU op: loud, by name, with its
         // pattern file (no stand-ins)
         ("VPU", other) => Err(PassError {

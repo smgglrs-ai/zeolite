@@ -4,9 +4,11 @@
 //! corpus chain reaches (the oracle's m4 entry blocks on
 //! VPU.NCE.Convolution at '.as_fc.as_convolution'; mnist-12 carries
 //! VPU.NCE.MaxPool; zdec2's Adds convert to VPU.NCE.Eltwise under the
-//! aligned form). The remaining overloads (NCEAverageOp, NCEDepthConv,
-//! NCE.Interpolate, NCE.Reduce, NCE.CompressConvolution, NCE.Permute) are
-//! loud below — no corpus path reaches them.
+//! aligned form) — plus MILE-27's AveragePool (:579-635),
+//! DepthConvolution (:637-706), MatMul (:1165-1224) and RUNG-1.6's
+//! NCEPermute (:979-1163, the Single Tile path). The remaining
+//! overloads (NCE.Interpolate, NCE.Reduce, NCE.CompressConvolution)
+//! are loud below — no corpus path reaches them.
 //!
 //! ## The shared machinery (translated with the corpus judgments)
 //!
@@ -56,7 +58,7 @@
 //! named (a scale/bias/zp operand would mean the new weight-table
 //! format — not the golden config).
 
-use crate::vpux::ir::types::NdType;
+use crate::vpux::ir::types::{DimsOrder, NdType, Shape};
 use crate::vpux::ir::{Attribute, InsertPos, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::{PassContext, PassError};
 
@@ -433,6 +435,21 @@ fn cm_sp_pattern_of(ctx: &IrContext, input: ValueId) -> Option<i64> {
     } else {
         None
     }
+}
+
+/// calculateWCHShape (:353-358) — the NxWxCxH re-stack: N kept, then
+/// {W, C, H} = the LOGICAL dims at Dims4D::Act indices {3, 1, 2}
+/// (N=0, C=1, H=2, W=3 — dims.hpp Dims4D::Act). The NCE.Permute
+/// DPU form's activation re-stack (the bufferizeOp input view and the
+/// task output type, :1086/:1099; the distributed path's numTiles
+/// re-stack :375 rides the untranslated createCustomDistributedTensor
+/// Type).
+fn calculate_wch_shape(shape: &[i64]) -> Vec<i64> {
+    // const int64_t tensorSizeZ = shape[Dims4D::Act::W.ind()];
+    // const int64_t tensorSizeY = shape[Dims4D::Act::C.ind()];
+    // const int64_t tensorSizeX = shape[Dims4D::Act::H.ind()];
+    // return {shape[Dims4D::Act::N.ind()], tensorSizeZ, tensorSizeY, tensorSizeX};
+    vec![shape[0], shape[3], shape[1], shape[2]]
 }
 
 /// allocateNceOutputBuffers (:145-188), the corpus form: ONE buffer
@@ -1055,6 +1072,256 @@ pub fn bufferize_nce_mat_mul(
     Ok(())
 }
 
+/// bufferizeOp(VPU::NCEPermuteOp) (:979-1163) — the Single Tile path
+/// (:1078-1160). LLM-COMPRESSOR RUNG 1.6 — the prefill graph's 21
+/// VPU.NCE.Permute products (the PermuteQuantizeToNCEPermute targets of
+/// IE.convert-reorder-to-permute-quantize), the bufferization
+/// boundary's named stop on the prefill walk.
+pub fn bufferize_nce_permute(
+    ctx: &mut IrContext,
+    op: OpId,
+    _pc: &PassContext,
+) -> Result<(), PassError> {
+    // the operand contract (dpu.td:1004-1014): [input] — the single
+    // operand; the weights/table tensors are not part of the op
+    let operands = ctx.op(op).operands.clone();
+    if operands.len() != 1 {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.Permute at '{:?}' carries {} operands — the form is \
+                 [input] (dpu.td:1004-1014; bufferize_vpu_nce_ops_interface.cpp:979)",
+                ctx.op(op).loc,
+                operands.len()
+            ),
+        });
+    }
+
+    // :985-986 — copyDistTensorType != nullptr: the Multi Tile
+    // (distributed) path (:983-1076). NOT reached by this graph — the
+    // single-tile corpus never builds a DistributedTensorType, and the
+    // substrate-spelled marker of the clustered form is the
+    // multiClusterStrategy attr (MultiClusterStrategyAssignment is a
+    // 1-tile no-op, so no op carries one). LOUD, never a silent skip:
+    // the path's createCustomDistributedTensorType (:360-443) is
+    // untranslated.
+    if ctx.get_attr(op, "multiClusterStrategy").is_some() {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.Permute at '{:?}' is the Multi Tile (distributed) form \
+                 — the distributed path (bufferize_vpu_nce_ops_interface.cpp:983-1076, \
+                 createCustomDistributedTensorType :360-443) is not translated; \
+                 this graph is Single Tile",
+                ctx.op(op).loc
+            ),
+        });
+    }
+
+    // :1078 — the output type; :1080 — "Got '{0}' Single Tile"
+    let out_ty_orig = ctx.value(ctx.op(op).results[0]).ty.clone();
+
+    // ViewOp Input (:1082-1092)
+    // Reshape to NxWxCxH
+    // Layout change to NHWC
+    let input_shape = ctx.value(operands[0]).ty.shape.raw().to_vec();
+    let target_shape = calculate_wch_shape(&input_shape); // :1086
+    let target_in_out_order = DimsOrder::NHWC; // :1089
+                                               // inType.changeShape + changeDimsOrder — the fresh compact type
+                                               // (getTensorType; the explicit-strides/bounds forms do not carry)
+    let in_ty = NdType {
+        shape: Shape(target_shape),
+        order: target_in_out_order,
+        strides: None,
+        bounds: None,
+        order_explicit: false,
+        ..ctx.value(operands[0]).ty.clone()
+    };
+    let view_in = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "ViewOp"),
+        vec![operands[0]],
+        vec![in_ty],
+        ctx.op(op).loc.clone(),
+        InsertPos::Before(op),
+    );
+    let view_in_result = ctx.op(view_in).results[0];
+
+    // :1094-1096 — the PPE attr's mode forced to ADD
+    // (modeAdapter.updateMode(ppeAttr, PPEMode::ADD): PPEIntAttr
+    // rebuilt with the new PPEModeAttr, every other field verbatim —
+    // NPU37XX/dialect/VPU/impl/ppe_factory.cpp:590-597)
+    let mut ppe_attrs = ppe_attrs_of(ctx, op);
+    let mode_attr = ppe_attrs
+        .iter_mut()
+        .find(|(k, _)| k == "ppe_mode")
+        .ok_or_else(|| PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.Permute at '{:?}' has no ppe_mode attr — the PPE attr \
+                 is required (dpu.td:1010); updateMode cannot force ADD",
+                ctx.op(op).loc
+            ),
+        })?;
+    mode_attr.1 = Attribute::Int {
+        value: crate::vpux::dialect::vpu::nce::PpeMode::Add as i64,
+        width: 64,
+    };
+
+    // Manual update output type (:1098-1101) — the WCH shape, NWCH order
+    let out_wch_shape = calculate_wch_shape(out_ty_orig.shape.raw()); // :1099
+    let out_ty = NdType {
+        shape: Shape(out_wch_shape),
+        order: DimsOrder::NWCH, // :1101
+        strides: None,
+        bounds: None,
+        order_explicit: false,
+        ..out_ty_orig.clone()
+    };
+
+    //
+    // Prepare output buffer for DPU (:1103-1115)
+    //
+    // :1109-1110 — allocateBuffersOfType(bufferType,
+    // individualBuffers=true): one memref.alloc of the WCH/NWCH type
+    // (allocate_buffers.cpp:60-61 — the plain MemRefType arm). The
+    // VPUX_THROW_UNLESS(outputBuffers.size() == 1) guards the sparse
+    // expansion (a SparseTensorType main output allocates data+map);
+    // no SparseTensorType exists on this substrate and the result is
+    // the op's own fresh tensor, so the single buffer is structural.
+    let alloc = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("memref", "alloc"),
+        vec![],
+        vec![out_ty.clone()],
+        ctx.op(op).loc.clone(),
+        InsertPos::Before(op),
+    );
+    let output_buff = ctx.op(alloc).results[0];
+
+    // :1117-1122 — isSuperdenseOp; the sparse+superdense
+    // VPUX_THROW_WHEN is vacuous here (no SparseTensorType — the
+    // result is never sparse on this substrate)
+    let is_superdense = is_superdense_op(ctx, op)?;
+
+    // :1124 — dpuCostAttr (DPUCost = "minimumHardwareExecutionCost",
+    // cost_model_utils.hpp:34)
+    let dpu_cost_attr = ctx.get_attr(op, "minimumHardwareExecutionCost").cloned();
+
+    // :1125 — isPermuteQuantize = true (rides the task below);
+    // :1127 — mpeEngineAttr (create_nce_cluster_task copies the
+    // anchor's mpe_engine);
+    // :1128 — loopAttributes via getLoopAttributes
+    // (manual_strategy_utils.cpp:430-436)
+
+    // NCEClusterTaskParams (:1132-1147) — task type ELTWISE, Weights =
+    // the input view itself, Kernel all null
+    let task = create_nce_cluster_task(
+        ctx,
+        op,
+        TaskOperands {
+            input: view_in_result,
+            // :1134 — Weights{viewOpIn.getResult(), nullptr, ...}
+            weights: Some(view_in_result),
+            weights_sparsity_map: None,
+            weight_table: None,
+            weight_table_scale: None,
+            weight_table_bias: None,
+            weight_zero_points: None,
+            output_buff,
+        },
+        TASK_ELTWISE,
+        // :1135 — Kernel{nullptr, nullptr, nullptr}
+        KernelFrame {
+            kernel_size: None,
+            kernel_strides: vec![],
+            kernel_padding: vec![],
+        },
+        ppe_attrs,
+        is_superdense,
+        None,
+        None,
+        None,
+        // the task's output type: the WCH/NWCH form (the reference's
+        // task result comes from outputs.data's type — the allocated
+        // buffer)
+        out_ty,
+    );
+    // :1140 — params.isPermuteQuantize (the create call's
+    // UnitProp:$is_permute_quantize, ops.td:840)
+    ctx.set_attr(task, "is_permute_quantize", Attribute::Bool(true));
+    // :1143-1146 + createNCEClusterTask :308-319 — the loop attrs
+    // (getLoopAttributes' four, set on the task when present)
+    for key in [
+        "tiling_loop_index",
+        "loop_tile_coord",
+        "vf_loop_index",
+        "vf_loop_tile_index",
+    ] {
+        if let Some(a) = ctx.get_attr(op, key) {
+            ctx.set_attr(task, key, a.clone());
+        }
+    }
+    // createNCEClusterTask :293-295 — params.dpuCostAttr
+    if let Some(a) = dpu_cost_attr {
+        ctx.set_attr(task, "minimumHardwareExecutionCost", a);
+    }
+
+    // addDPUTasks(params.workloads, isNCEPermute=true) (:290): the
+    // permuter's DPU-task out-start/end coords are the CHW→HCW re-map
+    // (:60-63 — {offsets[H], offsets[C], offsets[W]}), NOT the W/H/C
+    // form the shared helper stamps (:99-117). No carrier exists
+    // today: the workloads family runs past the DHW tiling stop on
+    // the prefill walk, and the corpus graphs carry no NCE.Permute.
+    // LOUD — never a silently wrong coordinate map.
+    if !ctx.op(op).regions.is_empty() || ctx.get_attr(op, "workload_out_end").is_some() {
+        return Err(PassError {
+            pass: PASS,
+            message: format!(
+                "VPU.NCE.Permute at '{:?}' carries workloads — the isNCEPermute \
+                 DPU-task mapping (bufferize_vpu_nce_ops_interface.cpp:60-63, the \
+                 CHW→HCW out-start/end re-map) is not translated; the shared \
+                 W/H/C mapping (:99-117) would be wrong here",
+                ctx.op(op).loc
+            ),
+        });
+    }
+
+    // ViewOp Output (:1149-1154)
+    // Reshape to NxCxHxW
+    // Layout change to NHWC
+    let task_result = ctx.op(task).results[0];
+    let view_out_ty = NdType {
+        shape: out_ty_orig.shape.clone(), // :1153 — getShape(origOp.getOutput())
+        order: target_in_out_order,       // :1152 — changeDimsOrder(NHWC)
+        strides: None,
+        bounds: None,
+        order_explicit: false,
+        ..ctx.value(task_result).ty.clone()
+    };
+    let view_out = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("VPUIP", "ViewOp"),
+        vec![task_result],
+        vec![view_out_ty],
+        ctx.op(op).loc.clone(),
+        InsertPos::Before(op),
+    );
+
+    // :1155-1160 — replaceOpWithBufferizedValues([viewOut] +
+    // nceOp[1..]): the tail carries createNCEClusterTask's
+    // sparse-group wrap and reduce outputs (maxPerXy/minPerXy/
+    // minMaxPerTensor, :297-330) — the substrate task has exactly ONE
+    // result (no sparsity map, no reduce outputs on this form), so
+    // the tail is structurally empty and the single replacement is
+    // the output view's result.
+    let old = ctx.op(op).results[0];
+    let new = ctx.op(view_out).results[0];
+    ctx.replace_all_uses_with(old, new);
+    ctx.erase_op(op);
+    Ok(())
+}
+
 /// The superdense predication: on the corpus the isSuperdenseRequired
 /// predicate is not translated (see `is_superdense_op`), and every
 /// corpus output is non-sparse non-superdense by the wave-7 alignment
@@ -1100,7 +1367,8 @@ fn replace_with_task(ctx: &mut IrContext, op: OpId, task: OpId) {
 mod tests {
     use super::*;
     use crate::vpux::dialect::vpu::nce::{
-        create_nce_convolution, create_nce_eltwise, create_nce_max_pool, EltwiseType, PpeIntAttr,
+        create_nce_convolution, create_nce_eltwise, create_nce_max_pool, create_nce_permute,
+        EltwiseType, PpeIntAttr,
     };
     use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, Shape};
     use crate::vpux::ir::{OpBuilder, OpName as N};
@@ -1377,5 +1645,256 @@ mod tests {
         }
         let err = bufferize_nce_convolution(&mut ctx, conv, &PassContext::default()).unwrap_err();
         assert!(err.message.contains("golden-config"));
+    }
+
+    /// calculateWCHShape (:353-358) — the NxWxCxH re-stack: N kept,
+    /// {W, C, H} = the logical Dims4D::Act dims {3, 1, 2}.
+    #[test]
+    fn calculate_wch_shape_restacks_nchw_to_nxwxcxh() {
+        // the prefill walk's own form (the layers.0.conv PermuteQuantize
+        // product): [N=1, C=16, H=128, W=16] -> [1, W=16, C=16, H=128]
+        assert_eq!(calculate_wch_shape(&[1, 16, 128, 16]), vec![1, 16, 16, 128]);
+        // a distinct-dims pin of every dim's destination
+        assert_eq!(calculate_wch_shape(&[2, 3, 5, 7]), vec![2, 7, 3, 5]);
+    }
+
+    /// The NCE.Permute Single Tile form (:1078-1160): the input ViewOp
+    /// (the WCH shape, NHWC order), the single output buffer (the WCH
+    /// shape, NWCH order), the ELTWISE task with Weights = the input
+    /// view itself + the null kernel + the ADD-forced PPE + the
+    /// is_permute_quantize flag, the output ViewOp (the ORIGINAL
+    /// shape, NHWC order), the permuter erased.
+    #[test]
+    fn nce_permute_bufferizes_to_the_view_task_view_form() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        // the walk STOP FORM verbatim: input [1,16,128,16] NCHW ->
+        // output [1,16,128,16] NHWC, the halved-scale PPE
+        let arg = ctx.add_block_arg(body, f16(vec![1, 16, 128, 16], DimsOrder::NCHW));
+        let perm = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let ppe = PpeIntAttr {
+                quant_scale: Some(vec![0.5]),
+                fp_prelu_alpha: 0.5,
+                ..PpeIntAttr::default()
+            };
+            let p = create_nce_permute(
+                b.ctx(),
+                InsertPos::BlockEnd(body),
+                "perm",
+                arg,
+                16,
+                ElemType::F16,
+                DimsOrder::NHWC,
+                &ppe,
+                f16(vec![1, 16, 128, 16], DimsOrder::NHWC),
+            );
+            let pv = b.ctx().op(p).results[0];
+            // the return OVER the permuter's result — the use is
+            // registered (the operand rides the creator), so the
+            // RAUW below is exercised through a real use
+            let _ret = b.create(N::new("func", "return"), vec![pv], vec![], body);
+            p
+        };
+        bufferize_nce_permute(&mut ctx, perm, &PassContext::default()).unwrap();
+        let ops = ctx.walk_block(body);
+        let t = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "NCEClusterTask")
+            .expect("the NCEClusterTask");
+        // :1136 — task type ELTWISE; :1135 — the null kernel
+        assert_eq!(
+            ctx.get_attr(t, "nce_task_type").and_then(|a| a.as_int()),
+            Some(TASK_ELTWISE)
+        );
+        assert!(ctx.get_attr(t, "kernel_size").is_none());
+        // :1140 — isPermuteQuantize
+        assert!(matches!(
+            ctx.get_attr(t, "is_permute_quantize"),
+            Some(Attribute::Bool(true))
+        ));
+        // :1117-1122 — isSuperdenseOp over the NHWC output: C=16 is
+        // aligned -> declines
+        assert!(ctx.get_attr(t, "is_superdense").is_none());
+        // :1094-1096 — the PPE mode forced to ADD (5); the halved
+        // quant scale carried verbatim
+        assert_eq!(
+            ctx.get_attr(t, "ppe_mode").and_then(|a| a.as_int()),
+            Some(crate::vpux::dialect::vpu::nce::PpeMode::Add as i64)
+        );
+        assert_eq!(
+            ctx.get_attr(t, "ppe_quant_scale"),
+            Some(&Attribute::FloatArray(vec![0.5]))
+        );
+        // :1127 — mpeEngineAttr
+        assert!(ctx.get_attr(t, "mpe_engine").is_some());
+        // the operand frame: input + weights(= the input view) +
+        // parent_in + parent_out + output_buff — 5 present operands
+        assert_eq!(ctx.op(t).operands.len(), 5);
+        let views: Vec<_> = ops
+            .iter()
+            .copied()
+            .filter(|&o| ctx.op(o).name.op == "ViewOp")
+            .collect();
+        assert_eq!(views.len(), 2, "the input view + the output view");
+        // the input ViewOp (:1082-1092): the WCH shape, NHWC order
+        let task_result = ctx.op(t).results[0];
+        let view_in = views
+            .iter()
+            .copied()
+            .find(|&v| ctx.op(v).operands[0] == arg)
+            .expect("the input view over the bufferized input");
+        {
+            let ty = ctx.value(ctx.op(view_in).results[0]).ty.clone();
+            assert_eq!(ty.shape.raw(), &[1, 16, 16, 128][..]);
+            assert_eq!(ty.order, DimsOrder::NHWC);
+        }
+        let view_in_result = ctx.op(view_in).results[0];
+        // :1133-1134 — params.input = params.weights = the input view
+        assert_eq!(ctx.op(t).operands[0], view_in_result);
+        assert_eq!(ctx.op(t).operands[1], view_in_result);
+        // the output buffer (:1109-1110): the WCH shape, NWCH order
+        let alloc = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "alloc")
+            .expect("the output buffer");
+        {
+            let ty = ctx.value(ctx.op(alloc).results[0]).ty.clone();
+            assert_eq!(ty.shape.raw(), &[1, 16, 16, 128][..]);
+            assert_eq!(ty.order, DimsOrder::NWCH);
+            assert_eq!(ctx.op(t).operands[4], ctx.op(alloc).results[0]);
+        }
+        // the output ViewOp (:1149-1154): the ORIGINAL output shape,
+        // NHWC order, over the task's result
+        let view_out = views
+            .iter()
+            .copied()
+            .find(|&v| ctx.op(v).operands[0] == task_result)
+            .expect("the output view over the task result");
+        {
+            let ty = ctx.value(ctx.op(view_out).results[0]).ty.clone();
+            assert_eq!(ty.shape.raw(), &[1, 16, 128, 16][..]);
+            assert_eq!(ty.order, DimsOrder::NHWC);
+        }
+        // the permuter is erased; the return reads the output view
+        assert!(!ops.iter().any(|&o| ctx.op(o).name.op == "NCE.Permute"));
+        let ret = ops
+            .iter()
+            .copied()
+            .find(|&o| ctx.op(o).name.op == "return")
+            .expect("the return");
+        assert_eq!(ctx.op(ret).operands[0], ctx.op(view_out).results[0]);
+    }
+
+    /// The :1117-1122 superdense arm: an unaligned innermost MEMORY dim
+    /// (the NHWC output's C) sets is_superdense.
+    #[test]
+    fn nce_permute_unaligned_output_sets_is_superdense() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 8, 4, 4], DimsOrder::NCHW));
+        let perm = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let ret = b.create(N::new("func", "return"), vec![], vec![], body);
+            let p = create_nce_permute(
+                b.ctx(),
+                InsertPos::Before(ret),
+                "perm",
+                arg,
+                8,
+                ElemType::F16,
+                DimsOrder::NHWC,
+                &PpeIntAttr::default(),
+                f16(vec![1, 8, 4, 4], DimsOrder::NHWC),
+            );
+            let pv = b.ctx().op(p).results[0];
+            b.ctx().op_mut(ret).operands.push(pv);
+            p
+        };
+        bufferize_nce_permute(&mut ctx, perm, &PassContext::default()).unwrap();
+        let t = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| ctx.op(o).name.op == "NCEClusterTask")
+            .expect("the NCEClusterTask");
+        assert!(matches!(
+            ctx.get_attr(t, "is_superdense"),
+            Some(Attribute::Bool(true))
+        ));
+    }
+
+    /// The Multi-Tile boundary (:983-1076): the clustered form fails
+    /// LOUDLY (the distributed path is untranslated, never a silent
+    /// skip).
+    #[test]
+    fn nce_permute_distributed_form_fails_loudly() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 16, 128, 16], DimsOrder::NCHW));
+        let perm = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let ret = b.create(N::new("func", "return"), vec![], vec![], body);
+            let p = create_nce_permute(
+                b.ctx(),
+                InsertPos::Before(ret),
+                "perm",
+                arg,
+                16,
+                ElemType::F16,
+                DimsOrder::NHWC,
+                &PpeIntAttr::default(),
+                f16(vec![1, 16, 128, 16], DimsOrder::NHWC),
+            );
+            b.ctx().set_attr(
+                p,
+                "multiClusterStrategy",
+                Attribute::Opaque("DUPLICATED".to_string()),
+            );
+            let pv = b.ctx().op(p).results[0];
+            b.ctx().op_mut(ret).operands.push(pv);
+            p
+        };
+        let err = bufferize_nce_permute(&mut ctx, perm, &PassContext::default()).unwrap_err();
+        assert!(err.message.contains("Multi Tile"));
+        assert!(err.message.contains(":983-1076"));
+    }
+
+    /// The addDPUTasks(isNCEPermute=true) boundary (:60-63): a
+    /// workload-carrying permuter fails LOUDLY — the shared DPU-task
+    /// mapping (:99-117) would silently mis-map the permuter's
+    /// CHW→HCW coordinates.
+    #[test]
+    fn nce_permute_workload_carrying_form_fails_loudly() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let arg = ctx.add_block_arg(body, f16(vec![1, 16, 128, 16], DimsOrder::NCHW));
+        let perm = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let ret = b.create(N::new("func", "return"), vec![], vec![], body);
+            let p = create_nce_permute(
+                b.ctx(),
+                InsertPos::Before(ret),
+                "perm",
+                arg,
+                16,
+                ElemType::F16,
+                DimsOrder::NHWC,
+                &PpeIntAttr::default(),
+                f16(vec![1, 16, 128, 16], DimsOrder::NHWC),
+            );
+            b.ctx().set_attr(
+                p,
+                "workload_out_end",
+                Attribute::IntArray(vec![15, 127, 15]),
+            );
+            let pv = b.ctx().op(p).results[0];
+            b.ctx().op_mut(ret).operands.push(pv);
+            p
+        };
+        let err = bufferize_nce_permute(&mut ctx, perm, &PassContext::default()).unwrap_err();
+        assert!(err.message.contains("isNCEPermute"));
+        assert!(err.message.contains(":60-63"));
     }
 }
