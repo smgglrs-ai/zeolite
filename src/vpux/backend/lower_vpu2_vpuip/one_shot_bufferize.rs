@@ -74,7 +74,8 @@
 //! attach list :341-547 + the NCE set in
 //! bufferize_vpu_nce_ops_interface.cpp) fails LOUDLY by name with its
 //! pattern file — no stand-ins. The NCE set (VPU.NCE.Convolution /
-//! NCE.MaxPool / NCE.Eltwise → VPUIP.NCEClusterTask) is translated in
+//! NCE.MaxPool / NCE.Eltwise / NCE.AveragePool / NCE.DepthConvolution /
+//! NCE.MatMul / NCE.Permute → VPUIP.NCEClusterTask) is translated in
 //! `nce_cluster_task.rs`.
 //!
 //! ## MILE-27 — the LLM graph's own classes (the tenth boundary)
