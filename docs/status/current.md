@@ -1,5 +1,71 @@
 # zeolite status
 
+## 2027-01-01g — the LLM Compressor campaign rung 1.6, round 5 (#1):
+## the marshalling convergence LANDED — TWO roots (the convert-shape-to-4d
+## extendOnH override + the lm_head [262]+ cascade), the r19 bufferize
+## boundary CROSSED (BUFFERIZE CROSSED 37629 → 75981), VPU.NCE.Permute 11 =
+## the reference's own count, and the walk's next stop is BT-3
+## WrapWithPermuteAsNNDMA (the PermuteDMA transaction machinery)
+
+The r20 round (the issue-#1 comment carries the record; the evidence
+map `~/.cache/zeolite/refdump/lfm/r20-pf-evidence.md`). The r19
+boundary — 11 ours-only VPU.PermuteQuantize where the reference's band
+is PermuteCast chains + the 11th NCE.Permute over the [1,2048,1,16]
+ShapeCast sandwich — resolved into TWO roots. **Root 1 (the 10
+conv-band PQs, `b55c6c0`)**: our convert-shape-to-4d translation
+carried a stray `MULTIPLY → extend_on_h=false` override the reference
+does NOT have (convert_shape_to_4d.cpp:832-834 special-cases AddOp
+only) — the wave-4 era's own comment contradicted its code. The
+override fired exactly on the prefill's 2-non-trivial-dim rank<4
+gating multiplies: [106] materialized the SW-only [1,1,2048,16] form
+where the reference's `extendOnH` + `tryAndConvert2NCEShape` produce
+the NCE-friendly [1,2048,1,16] — the SW multiply, the REAL-transpose
+out_proj chain (the reorder → the [227] PQ), and the whole 10-PQ class
+followed from that one inversion. Deleted; the 10 PQs VANISH (DHW-exit
+37,693 → 37,629). **Root 2 (the lm_head 11th, `d9dbbad`)**: FOUR 1:1
+gaps — the wave-1 `ConvertMemPermuteToPermuteQuantize`
+(convert_mem_permute_to_op.cpp:433-540, the recorded scoped gap "PQ 0
+enters member 292 on the corpus" — the prefill's ReduceSum MemPermute
+sibling IS its form) translated with the array mem_perm spelling the
+CSE keys on; the missing MemPermuteProcessing tail (:342 mlir.cse +
+:343 uniquify-similar-ops — the duplicated-PQ merge) WIRED;
+`AlignDimensionsForDPU` TRANSLATED (the isLegalPermuteQuantize
+legality + the W-padding Expand+Slice — the [1,2048,4,4] PQ is illegal
+and pads to [1,2048,4,16]; the LogSoftmax half the recorded gap); the
+`ExpandPermuteQuantizeRewriter` (adjust_input_shape.cpp:1209-1330)
+translated on the existing ExpandEltwisePattern machinery — the
+[274] product moves to the width-aligned ShapeCast domain
+[N,C,IH*IW/16,16] = [1,2048,1,16], and the wired 3rd
+OptimizeSliceExpand site cancels the expand_out+Slice round-trip. The
+DimensionAlignment sub-pipeline is wired (:36-41 — the second
+adjust-input-shape site, the 3rd propagate-affine-reshape site). The
+exit band matches the reference's IE-exit op-for-op; the DHW leg
+converts the [1,2048,1,16] PQ over the r18 fourth-gate check and the
+r19 isNCEPermute bufferize arm consumes it. **The walk (pf-r20f,
+42.6 s)**: `BUFFERIZE CROSSED (37629 → 75981 ops)`, VPU.NCE.Permute
+11 (the r18 "10 vs 11" residue CLOSED), VPU.PermuteQuantize 0 — ~20
+members into the backend tail, stopping at **[BT 3]
+VPUIP.WrapWithPermuteAsNNDMA** (the Copy→MemPermute→Copy→Copy chain
+at the conv-band scaleshift reorder — wrap_with_permute_as_nndma.cpp:
+867-921 + getDMATransactionFromPermutation, the NNDMA transaction
+machinery: the next round's owner). **BT-23 OptimizeConvertDMAOp
+stays behind it — unreachable; the r17/r18 partial recorded again
+with the boundary renamed.** The blob does not emit. **The battery**:
+vpux_wave4_ie_check 5 passed (the pin 164 → 172 updated + annotated
+in the same commit — the wave4-pin lesson applied); vpux_gate_check
+7/3 (corpus sha EXACT — the corpus multiplies carry ≤1 non-trivial
+rank<4 dim and "PQ 0 enters member 292": both roots corpus-neutral);
+the qwen full-blob wall IDENTICAL (1158 s); the ds IE-exit census
+wall exact (40.21 s, re-run post-fmt 37.50 s); **the LFM decode-chain
+recompile BYTE-IDENTICAL to `1cc0c07a…` (182.7 s, run on the final
+tree — the new members are decode-no-ops)**; the lib suite 1382/0 (4
+new tests); fmt + clippy clean in the CI form (pinned 1.101.0). The
+honest residue: the DHW-exit census ours 37,629 vs ref 30,801 (the
+AffineReshape +4388 / Concat +672 view-op divergence — the r17-era
+class), the bufferize-exit gate OPEN (12 type diffs, ours 75,981 vs
+ref 67,684) — the census-gate comparison is the next round's owner
+alongside BT-3.
+
 ## 2027-01-01f — the LLM Compressor campaign rung 1.6, round 4 (#1):
 ## the bufferize leg's coupled pair — the isNCEPermute DPU-task mapping
 ## LANDED (the 198d97f guard replaced by the arm), the boundary CROSSED,
