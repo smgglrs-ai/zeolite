@@ -70,6 +70,44 @@ The serving probe stays the orchestrator's.
 
 # zeolite status
 
+## 2027-01-01m — the LLM Compressor campaign rung 1.6, ARC-CLOSE (#1): the
+## prefill compile arc's opening — ten rounds, THE ORG'S OWN PREFILL BLOB
+## (1,059,918,408 B, fe2bc700e8ad…), the byte-identity decomposed, and the
+## conv-defect escape verdict RED (the defect is in the SHARED lowering)
+
+The arc's opening executed to its product bar. **The blob**: the walk crossed
+from the two rung-1.5-mapped boundaries through the complete 81-member
+DefaultHW, the full OneShotBufferize, and the 102-member backend tail to the
+emission — `repro-b/pf-r25b.blob`, the first complete prefill blob the org's
+own compiler has produced. The vpux-diff decomposition answers the
+byte-identity question honestly: the static scaffold byte-identical to the
+frozen `711d117f…` oracle (MetadataSection, all 49 io sections, the CMX
+workspace, shave.text); the delta is the marshalling residue in the task graph
+(const slots ours 312,320 B smaller; the task/relocation/workItem/barrier
+sections) — the decode campaign's rounds-14-28 class at the prefill's scale.
+**The defect-escape verdict: RED, recorded fail-closed** — the two-blob probe
+(scripts/lfmr25-escape-verify.py, committed) shows the org blob CARRIES the
+reference blob's left-edge defect (rows 10-11 = 0.20/0.49 vs the reference's
+0.20/0.60, the same kernel-3 fingerprint) plus a broader degradation the
+reference does not show (rows 12-15 at 0.57-0.79; the logits corr -0.0778 vs
+0.3604). THE DEEP FINDING: the arc's framing is refuted — the defect is NOT a
+reference-compiler quirk; the org's 1:1 translation of the same NPU lowering
+reproduces it. The defect lives in the SHARED conv-path semantics (the NCE
+conv kernel's zero-to-real transition at the chunk edge), so the escape
+requires a semantic fix to that lowering class — the hunt now has TWO carriers
+and the org compiler's own intermediate states as its evidence base. The
+gates: every landing battery-green — vpux_gate_check 7/3 on all ten rounds,
+the qwen wall IDENTICAL ×8, both ds walls, the full default suite 1,613/0,
+and **the LFM decode-chain recompile BYTE-IDENTICAL to 1cc0c07a… TEN TIMES**
+(run, never inferred — every landing decode-neutral). The wave4-pin lesson
+codified in the test's own comment (IE-pipeline rounds must run it). The
+rounds' full records: the per-round comments on #1; the arc record:
+issuecomment-8289075433. **Next-decision**: (1) the shared conv-path defect
+hunt (the convention round's chain + the org blob's confirmation), (2) the
+org blob's additional degradation decomposed (the seeded-state fidelity
+check), (3) the marshalling convergence (the byte-identity arc), (4) the
+prefill-form perf/compiler-hash pins.
+
 ## 2027-01-01k — the LLM Compressor campaign rung 1.6, round 9 (#1):
 ## THE DHW-67 CROSSING + THE BACKEND-TAIL OPENING — CMXConcat's VF arm
 ## translated 1:1 (the r23 named boundary), three real roots fixed on
