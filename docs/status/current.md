@@ -1,3 +1,73 @@
+## 2027-01-01l — the LLM Compressor campaign rung 1.6, round 10 (#1):
+## THE BT-54 CROSSING + THE EMISSION — the weights-marshalling
+## divergence's const-rooted face crossed with ONE 1:1 fold (the
+## PermuteCast-on-const const arm, the reference's own #const.MemPermute
+## fold that the substrate's splat-only judgment declined), the walk
+## crosses BT-54 + the whole remaining tail (55..101) and THE BLOB EMITS
+## (1,059,918,408 B — the first LFM-prefill blob; NOT byte-identical to
+## the reference, the vpux-diff table the honest decomposition).
+
+The r25 round (the issue-#1 comment carries the record; the evidence map
+`~/.cache/zeolite/refdump/lfm/r25-pf-evidence.md`; commit not pushed —
+the orchestrator integrates). THE DIFF-FIRST ROOT: our BT-54-entry graph
+carries 31,910 view ops, ALL DeclareBuffer-rooted except exactly 10 (5
+anonymous PermuteCast + 5 SubView, all on the lm_head `scales_f16` const)
+— ONE band. The reference's own ApplyTiling-BEFORE probe (this round,
+blob sha-identical to the frozen 711d117f oracle) carries the SAME band
+with the const FOLDED (`#const.MemPermute<(0,2,3,1),(0,2,3,1)>` — the
+multiply reads the re-typed const directly; same tilingStrategy, same
+slices). THE NAMED ROOT: `PermuteCastOp::fold`'s const arm
+(permute_cast.cpp:105-118 IE / :344-358 VPU / :468-477 VPUIP) — the
+memPermute ContentAttr transform, byte-neutral because the PermuteCast
+verifier guarantees the trivial permutation (`isTrivialPermute`,
+permute_utils.cpp:12-38: only unit dims move). Our substrate declined
+non-splat consts (the MNIST2 m4 judgment on the DATA-MOVING arms) and had
+no VPU arm at all. THE LANDING: `fold_const_declare_mem_permute` — the
+trivial-perm gate + the re-typed content_bytes product — wired into
+FoldKind::PermuteCast (VPUIP, after the splat arm) and the new
+FoldKind::VpuPermuteCast; the chain dissolves at the DHW-49/51
+canonicalizers (BEFORE ApplyTiling — the reference's own position) and
+the per-tile marshalling then reads the folded const directly (the
+surviving SubView-on-const folds via the existing subview.cpp:451-458
+arm into window consts — the reference's own #const.SubView products).
+3 unit tests (the [1,65536,1,1] NCHW→NHWC band verbatim, the non-trivial
+decline, the full chain collapse). DECODE-INERT: the recompile is
+1cc0c07a…15fe IDENTICAL (185.2 s / 4.12 GB RSS).
+
+The walk (pf-r25b, 7:37.8 / 4.23 GB): **[BT 54] PASS** (+31905
+DeclareBuffer, -14303 SubView, -6657 GenericReshape — the view-world
+dissolution), **BT 55..101 ALL PASS** (the never-reached
+HardwareAdaptation family, BatchMatMulToMatMul, the barrier/WLM
+machinery; 17 LOUD gaps recorded), **BACKEND tail COMPLETE**, **BLOB
+EMITTED 1,059,918,408 B → repro-b/pf-r25b.blob (PRESERVED)**.
+sha256 fe2bc700e8ad255c97e90116141d033cee21d9ce3966d783f208aad3e082008b
+vs the reference's frozen 711d117f…: DIFFER, first divergence at
+offset 353 — MetadataSection, ALL 49 io sections, the CMX workspace
+(0x17FC00), the SHAVE kernels (172,864 B), and the whole static scaffold
+byte-IDENTICAL; the delta concentrates in the workload task graph
+(task.dpu/dma, workItem, managedBarrier, the rela.* relocations) + the
+const-slot layout (ours 312,320 B smaller) + perf.metrics (+16 — the LFM
+pin branch stamps the DECODE golden's ticks; the prefill golden's own
+ticks unpinned, recorded) + info.compiler.hash (ours the pinned 72-B
+decode form, the reference's prefill a 40-B form — unpinned). The delta's
+class is the RECORDED marshalling residue (the bufferize-exit gate stays
+OPEN: ours 78,331 vs ref 67,684 — the AR→PC→AR per-tile chains vs the
+reference's Copy→Concat, the +34 CMXConcat products; the DHW-exit gate
+38,561 vs 30,801).
+
+THE GATES: vpux_wave4_ie_check 5; vpux_gate_check 7/3; ffn 2; backend 4;
+nce 7; vpu_default_hw 4; the LFM decode recompile BYTE-IDENTICAL
+(1cc0c07a…); the qwen full-blob wall IDENTICAL; the ds IE-exit wall
+exact, the ds shave-exit wall IDENTICAL; the lib suite green; fmt +
+clippy clean (the CI form).
+
+THE RESIDUE: the marshalling convergence (the Copy→Concat class) owns
+the next round(s) — the diff table is the per-section map of exactly
+that class; the perf/compiler-hash prefill pins are recorded harness
+gaps; the IE PermuteCast const arm stays untranslated (no sites, the
+m4 boundary); the 17 LOUD backend gaps remain the tail-coverage debt.
+The serving probe stays the orchestrator's.
+
 # zeolite status
 
 ## 2027-01-01k — the LLM Compressor campaign rung 1.6, round 9 (#1):
