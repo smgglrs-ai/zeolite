@@ -52,7 +52,7 @@ use crate::vpux::core::linear_scan::{LinearScan, LinearScanHandler, ScanHandler}
 use crate::vpux::core::mem_live_range_info::MemLiveRangeInfo;
 // GQA/ZDEC2 RECONCILE (zdec13): env-gated probe-only trace (sched_trace) —
 // zero behavior change when ZDEC13_SCHED_TRACE is unset.
-use crate::vpux::core::partitioner::Direction;
+use crate::vpux::core::partitioner::{AddressType, Direction};
 use crate::vpux::core::sched_trace::strace;
 use crate::vpux::ir::{OpId, ValueId};
 
@@ -194,6 +194,34 @@ pub struct IntervalInfo {
     pub end: usize,
     /// buffer_ — the alias-root buffer the range belongs to.
     pub buffer: ValueId,
+}
+
+/// One compute-queue front at the scheduling stop (the
+/// "Next operations to schedule" rows, cpp:2213-2216).
+#[derive(Clone, Debug)]
+pub struct FrontState {
+    pub op: usize,
+    pub queue: TaskQueueType,
+    /// getOpCmxDemand (cpp:864-867) — the front op's buffers-to-allocate
+    /// total size, computed only when the front is READY (the walk
+    /// assumes every unscheduled dep is a ready data op).
+    pub demand: Option<AddressType>,
+    /// whether the front op's dependencies are all complete.
+    pub ready: bool,
+}
+
+/// The no-alive-buffer scheduling stop — the reference's own
+/// compilation failure (forceScheduleActiveOpEviction cpp:2210-2240:
+/// the free-CMX + queue-fronts + ready-ops report, then VPUX_THROW).
+/// The graph presents an op whose CMX demand exceeds the whole memory,
+/// so no eviction can unblock it.
+#[derive(Clone, Debug)]
+pub struct SchedulingDeadlock {
+    pub free_cmx: AddressType,
+    pub queue_fronts: Vec<FrontState>,
+    pub ready_compute: usize,
+    pub ready_dma: usize,
+    pub ready_data: usize,
 }
 
 /// ScheduledOpInfo (the OUTPUT struct) — reuse of
@@ -1016,28 +1044,55 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     }
 
     /// forceScheduleActiveOpEviction (cpp:2204-2244) — the scheduling
-    /// loop's step-3 fallback when nothing can be scheduled.
-    fn force_schedule_active_op_eviction(&mut self) {
+    /// loop's step-3 fallback when nothing can be scheduled. The
+    /// no-alive-buffer stop is the reference's own compilation failure
+    /// (the _log.error report at cpp:2210-2240 + VPUX_THROW) — this
+    /// translation returns it as [`SchedulingDeadlock`] so the pass
+    /// reports a loud boundary instead of aborting the process.
+    fn force_schedule_active_op_eviction(&mut self) -> Result<(), SchedulingDeadlock> {
         strace("Unable to schedule an operation, forcing dynamic spill");
 
         // retrieve the alive buffers
         let alive_buffers = self.scan.handler().alive_values();
         if alive_buffers.is_empty() {
-            // cpp:2210-2240 — the reference's own failure report: the
-            // next ops, the ready ops with their demands. The honest
-            // stop (no buffer to spill at all).
-            let free_cmx = self.scan.total_free_size();
-            eprintln!(
-                "Scheduler cannot schedule anything and there is no buffer to \
-                 spill (free CMX {free_cmx}); ready compute ops: {:?}; ready DMA \
-                 ops: {:?}",
-                self.ready_compute_ops, self.ready_dma_ops
-            );
-            panic!("Scheduler failure, cannot schedule anything and there is no buffer to spill");
+            // cpp:2210-2216 — the next ops (the compute-queue fronts).
+            // The demand is only defined for READY fronts — a blocked
+            // front has unscheduled compute deps and the C++ report
+            // prints those without a demand row (the getOpCmxDemand
+            // walk assumes the ready invariant).
+            let mut queue_fronts = vec![];
+            for (q, order) in &self.compute_op_order {
+                if let Some(&front) = order.front() {
+                    let ready = self.ready_compute_ops.contains(&front);
+                    queue_fronts.push(FrontState {
+                        op: front,
+                        queue: *q,
+                        demand: ready.then(|| self.get_op_cmx_demand(front)),
+                        ready,
+                    });
+                }
+            }
+            return Err(SchedulingDeadlock {
+                free_cmx: self.scan.total_free_size(),
+                queue_fronts,
+                ready_compute: self.ready_compute_ops.len(),
+                ready_dma: self.ready_dma_ops.len(),
+                ready_data: self.ready_data_ops.len(),
+            });
         }
 
         let eviction_candidate = self.choose_candidate_for_eviction(alive_buffers);
         self.perform_eviction_and_scheduling(&eviction_candidate, true);
+        Ok(())
+    }
+
+    /// getOpCmxDemand (cpp:864-867) — the op's buffers-to-allocate
+    /// total size (calculateTotalBuffersSize :830-838).
+    fn get_op_cmx_demand(&self, op: usize) -> AddressType {
+        self.get_buffers_to_allocate_for_op(op)
+            .iter()
+            .map(|&b| self.scan.handler().get_size(b))
+            .sum()
     }
 
     /// getCurrentCycleAndExecutorInstanceMask (cpp:358-374).
@@ -1924,10 +1979,11 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
     }
 
     /// schedulingLoop (cpp:2405-2450). The spilling fallback at step 3
-    /// (forceScheduleActiveOpEviction) is the recorded hook — when the
-    /// loop stalls with both heaps empty, this translation PANICS with
-    /// the C++ call-site citation rather than faking progress.
-    pub fn scheduling_loop(&mut self) {
+    /// (forceScheduleActiveOpEviction) returns the reference's own
+    /// compilation failure (the VPUX_THROW at cpp:2240) when the stall
+    /// has no alive buffer to evict — an op whose CMX demand exceeds
+    /// the whole memory can never be scheduled.
+    pub fn scheduling_loop(&mut self) -> Result<(), SchedulingDeadlock> {
         let mut stall_guard = 0usize;
         while !self.output_ops.is_empty() {
             stall_guard += 1;
@@ -1946,19 +2002,20 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 //  perform dynamic spill (cpp:2444-2447)
                 if self.cycle_begin_heap.is_empty() && self.cycle_end_heap.is_empty() {
                     strace("3. DYNAMIC SPILL REQUIRED: FORCE DYNAMIC SPILL");
-                    self.force_schedule_active_op_eviction();
+                    self.force_schedule_active_op_eviction()?;
                 }
             }
         }
+        Ok(())
     }
 
     /// generateSchedule (cpp:2556-2585) — the entry point: run the loop
     /// and return the IR-order-sorted ScheduledOpInfo vector
     /// (the sort at :2562-2580: cycleBegin, then cycleEnd, then op).
-    pub fn generate_schedule(&mut self) -> Vec<ScheduledOp> {
+    pub fn generate_schedule(&mut self) -> Result<Vec<ScheduledOp>, SchedulingDeadlock> {
         // all buffers start dead (:2558-2559)
         self.scan.handler_mut().mark_all_buffers_as_dead();
-        self.scheduling_loop();
+        self.scheduling_loop()?;
         let mut ops = std::mem::take(&mut self.scheduled_ops);
         ops.sort_by(|a, b| {
             a.cycle_begin
@@ -1967,7 +2024,7 @@ impl<'m, M: SchedulerOpModel> FeasibleMemoryScheduler<'m, M> {
                 .then_with(|| a.op.cmp(&b.op))
         });
         self.scheduled_ops = ops;
-        self.scheduled_ops.clone()
+        Ok(self.scheduled_ops.clone())
     }
 
     /// The pass moves the final scan out (feasible_allocation.cpp:739
@@ -2260,7 +2317,7 @@ mod tests {
         let deps = DepsGraph::from_edge_list(3, &[(0, 1), (1, 2)]);
         let (live, scan) = model.live_and_scan(&[64, 64]);
         let mut sched = FeasibleMemoryScheduler::new(&model, deps, live, scan, vec![1; 3], 1);
-        let out = sched.generate_schedule();
+        let out = sched.generate_schedule().unwrap();
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].op, 0);
         assert_eq!(out[0].cycle_begin, 1);
@@ -2298,7 +2355,7 @@ mod tests {
         let deps = DepsGraph::from_edge_list(3, &[(0, 1), (1, 2)]);
         let (live, scan) = model.live_and_scan(&[64, 64]);
         let mut sched = FeasibleMemoryScheduler::new(&model, deps, live, scan, vec![1; 3], 1);
-        let _ = sched.generate_schedule();
+        let _ = sched.generate_schedule().unwrap();
         assert!(sched.is_data_op[0]);
         assert!(!sched.is_data_op[2]);
     }
@@ -2333,7 +2390,7 @@ mod tests {
         let deps = DepsGraph::from_edge_list(4, &[(0, 1), (1, 2), (2, 3)]);
         let (live, scan) = model.live_and_scan(&[64, 128, 64, 32]);
         let mut sched = FeasibleMemoryScheduler::new(&model, deps, live, scan, vec![1, 1, 1, 0], 1);
-        let out = sched.generate_schedule();
+        let out = sched.generate_schedule().unwrap();
         assert_eq!(out.len(), 4);
         // round 1 (size-desc sort): b1 @0 [0,128), b0 @128. b0 dies
         // when op1 completes, b1 when op2 completes. round 3 (op3): the
@@ -2419,7 +2476,7 @@ mod tests {
         let out_degree = vec![1, 1, 1, 1, 0];
         let mut scheduler =
             FeasibleMemoryScheduler::new(&model, deps, live, scan.clone(), out_degree, 1);
-        let scheduled = scheduler.generate_schedule();
+        let scheduled = scheduler.generate_schedule().unwrap();
         scan = scheduler.into_scan();
 
         // the schedule COMPLETES (no panic — the pre-mile-29 form
@@ -2478,6 +2535,47 @@ mod tests {
         // the final consumer still ran last
         let last = scheduled.last().unwrap();
         assert_eq!(last.op, 4);
+    }
+
+    /// The no-alive-buffer stop (forceScheduleActiveOpEviction
+    /// cpp:2210-2240): an op whose CMX demand exceeds the WHOLE memory
+    /// can never fit — no eviction can unblock the queue — so the
+    /// scheduler returns the reference's own failure report instead of
+    /// aborting (the C++ VPUX_THROW surface).
+    #[test]
+    fn over_cmxdemand_reports_the_deadlock() {
+        // DMA-in(0) -> DPU(1) -> DMA-out(2) over a 100 B budget where
+        // op1 needs b0 + b1 = 128 B — unfit even with everything free.
+        let model = ChainModel::build(
+            vec![
+                ExecutorKind::DMA_NN,
+                ExecutorKind::DPU,
+                ExecutorKind::DMA_NN,
+            ],
+            vec![10, 100, 20],
+            vec![true, false, false],
+            vec![false, false, true],
+            vec![vec![0], vec![0, 1], vec![1]],
+            vec![(vec![], vec![0]), (vec![0], vec![1]), (vec![1], vec![])],
+            &[(0, 1), (1, 2)],
+        );
+        let deps = DepsGraph::from_edge_list(3, &[(0, 1), (1, 2)]);
+        let (live, scan) = model.live_and_scan_budget(&[64, 64], 100);
+        let mut sched = FeasibleMemoryScheduler::new(&model, deps, live, scan, vec![1; 3], 1);
+        let err = sched.generate_schedule().unwrap_err();
+        // the whole budget is free (nothing could ever be allocated)
+        assert_eq!(err.free_cmx, 100);
+        // the DPU queue front is op1, ready, demanding 128 B
+        assert_eq!(err.queue_fronts.len(), 1);
+        let f = &err.queue_fronts[0];
+        assert_eq!(f.op, 1);
+        assert_eq!(f.queue, TaskQueueType::new(ExecutorKind::DPU, 0));
+        assert_eq!(f.demand, Some(128));
+        assert!(f.ready);
+        // op0 reached the data list; op2 is still behind op1
+        assert_eq!(err.ready_compute, 1);
+        assert_eq!(err.ready_dma, 0);
+        assert_eq!(err.ready_data, 1);
     }
 
     /// The eviction-priority comparator (hpp:319-352): priority class

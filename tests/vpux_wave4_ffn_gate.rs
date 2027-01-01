@@ -563,7 +563,7 @@ fn ffn_region_scheduler_geometry() {
     let num_ops = model.ops.len();
     let out_deg: Vec<usize> = (0..num_ops).map(|i| deps_copy.consumers[i].len()).collect();
     let mut sched = FeasibleMemoryScheduler::new(&model, deps_copy, live, scan, out_deg, 1);
-    let out = sched.generate_schedule();
+    let out = sched.generate_schedule().unwrap();
     assert_eq!(out.len(), num_ops);
 
     let total_cycles = sched.total_cycles();

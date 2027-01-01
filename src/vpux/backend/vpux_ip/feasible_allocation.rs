@@ -592,6 +592,53 @@ fn deps_graph_from(deps: &AsyncDepsInfo) -> DepsGraph {
     }
 }
 
+/// The FeasibleMemoryScheduler no-alive-buffer stop — the reference's
+/// own compilation failure (cpp:2210-2240's free-CMX + queue-fronts +
+/// ready-ops report over the VPUX_THROW) — rendered as the pass's loud
+/// boundary. An op whose CMX demand exceeds the whole memory can never
+/// be scheduled and no eviction can unblock it: the graph form is the
+/// root, and on the LFM prefill the owning divergence is the
+/// untranslated vertical-fusion family (the reference's prefill
+/// WrapVerticalFusionRegion + VfTiling window-tile the SDPA band;
+/// without them the decomposed attention_full tiles keep whole-tile
+/// working sets).
+fn scheduling_deadlock_message(
+    run: &str,
+    model: &IrSchedulerModel,
+    ctx: &IrContext,
+    dl: crate::vpux::core::feasible_memory_scheduler::SchedulingDeadlock,
+) -> String {
+    let mut fronts = String::new();
+    for f in &dl.queue_fronts {
+        let loc = ctx.op(model.exec_ops[f.op]).loc.clone().unwrap_or_default();
+        let state = match (f.ready, f.demand) {
+            (true, Some(d)) if d > dl.free_cmx => {
+                format!("  UNFIT (demand {d} > free)")
+            }
+            (true, Some(d)) => format!("  ready (demand {d})"),
+            (true, None) => "  ready".into(),
+            (false, _) => "  blocked".into(),
+        };
+        let kind = crate::vpux::core::sched_trace::pipeline_name(&f.queue);
+        fronts.push_str(&format!(
+            "\n  front op {} on {kind}, free {} B,{state} at '{loc}'",
+            f.op, dl.free_cmx
+        ));
+    }
+    format!(
+        "the feasible-memory scheduler cannot schedule anything and there is \
+         no buffer to spill ({run}; free CMX {} B; ready ops: {} compute, {} \
+         DMA, {} data): every compute-queue front is blocked or its CMX \
+         demand exceeds the entire memory.{fronts}\nAn over-CMX op is a graph \
+         form the reference's scheduler also refuses — on the LFM prefill the \
+         reference never presents it (its VPU.WrapVerticalFusionRegion + \
+         VPU.VfTiling window-tile the SDPA band; \
+         wrap_vpu_ops_in_vertical_fusion.cpp + vertical_fusion_tiling.cpp are \
+         the untranslated family on this substrate)",
+        dl.free_cmx, dl.ready_compute, dl.ready_dma, dl.ready_data
+    )
+}
+
 /// LFM r25 (the FeasibleAllocation transcription, the mission's item 2):
 /// the env-gated scheduler-INPUT dump — the exact model surface the C++
 /// FeasibleMemoryScheduler consumes, in a parseable line form (the r23
@@ -1228,7 +1275,10 @@ impl Pass for FeasibleAllocationPass {
         let (live1, scan1) = (live_range_info.clone(), build_scan(module, func_block));
         let mut scheduler1 =
             FeasibleMemoryScheduler::new(&model, graph, live1, scan1, out_degree.clone(), 1);
-        let mut scheduled_ops = scheduler1.generate_schedule();
+        let mut scheduled_ops = scheduler1.generate_schedule().map_err(|dl| PassError {
+            pass: PASS,
+            message: scheduling_deadlock_message("run 1", &model, module, dl),
+        })?;
         q15_band_trace_schedule(module, &deps_info, &scheduled_ops, "run1");
 
         // 3. linearize the compute ops (analysis-side, feeding
@@ -1267,7 +1317,10 @@ impl Pass for FeasibleAllocationPass {
         let scan2 = build_scan(module, func_block);
         let mut scheduler2 =
             FeasibleMemoryScheduler::new(&model2, graph2, live2, scan2, out_degree2, 1);
-        scheduled_ops = scheduler2.generate_schedule();
+        scheduled_ops = scheduler2.generate_schedule().map_err(|dl| PassError {
+            pass: PASS,
+            message: scheduling_deadlock_message("run 2", &model2, module, dl),
+        })?;
         q15_band_trace_schedule(module, &deps_info, &scheduled_ops, "run2");
         let mut final_scan = scheduler2.into_scan();
         drop(model2);
