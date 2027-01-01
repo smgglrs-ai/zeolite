@@ -1,3 +1,87 @@
+## 2027-01-01n — the commit-gate round (org practice 22, the owner's
+## 2027-01-01 tool-gating ruling at `org@e8b7581`): the tracked
+## `.githooks/pre-commit` mirroring ci.yml's lint set, the debt pass
+## measured (fmt 0 / clippy 0 — the lint surface was already paid), and
+## the arc's ONE un-paid standing debt cleared — the wave-6 oracle
+## re-pin that had left build-test red on main's last two pushes.
+
+**The gate set — a pure MIRROR of ci.yml** (zeolite is the wave's 12th
+and last surface; its CI already carried the fmt+clippy arms the other
+repos had to derive, so nothing was invented):
+
+- **fmt, ALWAYS** (sub-second): the fmt job's two scopes verbatim —
+  `cargo fmt --all --check` at the root and in `tools/zeolite-l0`.
+- **clippy, on Rust/manifest staging**: the clippy job's two arms
+  byte-copied — the root arm (`--all-targets --all-features` + `-D
+  warnings` + the frozen-baseline allowlist: 3 rustc groups + 102
+  clippy classes) and the tools arm (`--all-targets` + its 4 allows).
+  The allowlist was extracted from ci.yml programmatically and
+  verified byte-exact post-embedding; the hook header carries the
+  same-commit drift rule (ci.yml list changes must update the mirror).
+- **actionlint** (1.7.7) on staged `.github/workflows/*.ya?ml` — the
+  `.yaml` extension class the model-hub audit sealed.
+- **zola build** in `docs/` (0.19.2, pages.yml's Build site step) on
+  docs staging.
+- Stays CI-class, never mirrored: the Kani job (Hard rule 0 — the
+  local OOM ban; `scripts/run-kani.sh` stays the runner protocol),
+  `cargo test` (round-level battery), cargo-deny (the supply-chain
+  network class).
+- Fail closed: missing tools block with install one-liners; the hook
+  prepends `~/.cargo/bin` so the rustup shims resolve the
+  `rust-toolchain.toml` 1.101.0 pin (the plain-PATH distro cargo
+  ignores toolchain files — the org #9 ambient-build class). Per-clone
+  setup: `git config core.hooksPath .githooks` (set on the laptop
+  clone; the AGENTS.md "The commit gate" section carries the line).
+  `--no-verify` forbidden for agent commits.
+
+**The debt pass, measured first under the pin:** fmt 0 sites on both
+scopes; clippy GREEN on both arms (root 12 s warm, tools 7 s warm —
+the tools arm's 6 path-dep lib warnings are the CI comment's own
+non-fatal class). The compile arc (~45 commits, closed 20:28) kept the
+lint surface clean — its residue was ONE thing: **the wave-6 oracle
+pin was stale**. Rung-1.6 round 9 (`d1d1146`) added the named-offender
+stop form to BT-51's RemoveWait (the loud-boundary convention) and
+never re-pinned `tests/data/vpux-wave6-oracle.txt`, so build-test went
+red on the arc's last two pushes (`53178307620`, `53187926017`) and
+main closed the arc RED. The drift: exactly 2 lines of 625 (both the
+ConvertAsyncOpsToTasks BLOCKED stop form gaining the `await at … ->
+leaf … consumed by …` suffix). Cleared via the repo's own
+`REGENERATE_ORACLE` protocol, diff verified line-exact before
+committing. **Battery through the change:** `cargo test
+--no-fail-fast` (the CI form) — 77 binaries, **1,623 passed / 0
+failed / 17 ignored**; `cargo test --release` (the AGENTS.md green
+bar, byte-identity gates included) — **77 binaries, 1,623 passed / 0
+failed / 17 ignored**, the identical census (release build 3m12s,
+exit 0). Zero-semantics
+by construction: a test fixture; no source file touched.
+
+**The negative controls — one honest finding of the round.** fmt
+unformatted throwaway BLOCKED at the root scope (diff shown); the
+tools/zeolite-l0 scope BLOCKED separately (a real-file edit, restored
+byte-exact by sha); broken workflow yml BLOCKED at actionlint; broken
+docs front-matter BLOCKED at zola; the PATH-shadow spot-check BLOCKED
+at the actionlint install one-liner (rc=1) and the green path PASSED
+(fmt + actionlint). The clippy control's FIRST ATTEMPT WAS VACUOUS and
+landed (`15e4615`): `clippy::single_char_pattern` is **allow-by-default**
+in clippy 1.101 (pedantic group), so `-D warnings` never denies it —
+the control file was genuinely clean under the CI gate set and the
+hook correctly passed it. The gate was right; the control was
+mis-built. Reverted (`2dcc6d3`; the owner approved a local reset of
+the unpushed commit, the sandbox's permission layer blocks `git
+reset`, so the forward-only revert is the landed form). The corrected
+control — `clippy::new_without_default` (style, warn-by-default,
+outside the allowlist) — was **verified against the exact CI command
+before any commit attempt** (rc=101, the denial message) and then
+BLOCKED the real commit at the clippy arm. Lesson codified: a clippy
+control must be a warn-by-default lint outside the frozen baseline;
+verify the denial fires before the commit attempt.
+
+**Commits** (all `-s`, all after the wiring through the live hook):
+`a133ac8` (the wiring: `.githooks/pre-commit` + the AGENTS.md section)
+→ `15e4615` + `2dcc6d3` (the vacuous control + its revert, the record
+above) → `8320b6e` (the oracle re-pin) → DOCS_COMMIT (this entry).
+Ruling: org AGENTS.md practice 22, `org@e8b7581`. The wave's record:
+org #10 (12/12 surfaces).
 ## 2027-01-01l — the LLM Compressor campaign rung 1.6, round 10 (#1):
 ## THE BT-54 CROSSING + THE EMISSION — the weights-marshalling
 ## divergence's const-rooted face crossed with ONE 1:1 fold (the
