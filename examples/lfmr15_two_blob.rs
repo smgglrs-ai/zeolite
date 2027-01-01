@@ -369,6 +369,14 @@ fn corr(a: &[f32], b: &[f32]) -> f64 {
 struct TwoBlob {
     pf: BlobRuntime,
     dec: BlobRuntime,
+    /// the prefill mask override (rung-1.5's convention hunt): when
+    /// set, the FIRST prefill chunk stages this 1152-slot mask
+    /// verbatim instead of the right-anchored form — the blob-side
+    /// staging experiment instrument. Taken once (the first
+    /// prefill_chunk call), then None.
+    pf_mask_override: Option<Vec<i64>>,
+    /// the state-dump directory (the convention hunt instrument)
+    dump_state: Option<String>,
     /// the decode graph's roles
     dec_ids: usize,
     dec_mask: usize,
@@ -487,6 +495,8 @@ impl TwoBlob {
             pf_logits,
             pf_chunk,
             pf_past_slots,
+            pf_mask_override: None,
+            dump_state: None,
         })
     }
 
@@ -607,9 +617,36 @@ impl TwoBlob {
         }
         self.pf.write_i64(self.pf_ids, &ids);
         self.pf.write_i64(self.pf_pos, &positions);
-        let mask = self.mask_for(base + n_real);
+        let mask = match self.pf_mask_override.take() {
+            Some(m) => {
+                assert_eq!(m.len(), self.dec_window, "--pf-mask must be window-sized");
+                m
+            }
+            None => self.mask_for(base + n_real),
+        };
         self.pf.write_i64(self.pf_mask, &mask);
+        // the convention hunt: dump the prefill's present K/V + conv
+        // states (the per-row corruption map instrument)
+        if let Some(dir) = &self.dump_state {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         self.pf.exec()?;
+        // the state dump (before the roll): present K/V per layer + conv
+        if let Some(dir) = &self.dump_state {
+            let present = self.pf.resolve_present().unwrap();
+            for (n, (pk, pv)) in present.iter().enumerate() {
+                let kb = self.pf.copy_out(*pk);
+                std::fs::write(format!("{dir}/present_k{n}.f32"), &kb).unwrap();
+                let vb = self.pf.copy_out(*pv);
+                std::fs::write(format!("{dir}/present_v{n}.f32"), &vb).unwrap();
+            }
+            let conv_present = self.pf.resolve_conv_present().unwrap();
+            for (n, c) in conv_present.iter().enumerate() {
+                let cb = self.pf.copy_out(*c);
+                std::fs::write(format!("{dir}/conv{n}.f32"), &cb).unwrap();
+            }
+            println!("# state dumped to {dir}");
+        }
         // read the logits' LAST row (the next-token prediction: the
         // last real row is always the chunk's last row)
         let logits = self.pf.read_f32(self.pf_logits);
@@ -809,6 +846,8 @@ fn main() {
     let parity = args.iter().any(|a| a == "--parity");
     let context_limit = args.iter().any(|a| a == "--context-limit");
     let dump_dir = opt(&mut args, "--dump");
+    let pf_mask_path = opt(&mut args, "--pf-mask");
+    let dump_state = opt(&mut args, "--dump-state");
     let flags = (parity, context_limit);
 
     // open the device + both graphs (the tempura npu.rs pattern)
@@ -823,6 +862,16 @@ fn main() {
         .expect("open driver api failed");
     let ctx: Arc<VpuDeviceContext> = Arc::new(VpuDeviceContext::new(drv_api, hw_info));
     let mut tb = TwoBlob::open(&ctx, &prefill, &decode).expect("load the two blobs");
+    if let Some(p) = &pf_mask_path {
+        let vals: Vec<i64> = std::fs::read_to_string(p)
+            .expect("read --pf-mask")
+            .split_whitespace()
+            .map(|t| t.parse().expect("--pf-mask token"))
+            .collect();
+        println!("# pf-mask override: {} slots from {p}", vals.len());
+        tb.pf_mask_override = Some(vals);
+    }
+    tb.dump_state = dump_state;
     println!(
         "# two-blob: prefill chunk {}, window {} (past {}), decode past {}, {} kv heads x dim {}",
         tb.pf_chunk, tb.dec_window, tb.pf_past_slots, tb.dec_past_slots, tb.kv_heads, tb.head_dim
