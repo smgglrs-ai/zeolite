@@ -5834,6 +5834,11 @@ impl RewritePattern for FuseMemPermuteAndPermuteQuantize {
         Some(OpName::new("IE", "MemPermute"))
     }
     fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        // the union-root driver re-check: the pattern's own root (the
+        // mlir OpRewritePattern match — see fuse_permutations' twin)
+        if rw.ctx.op(op).name != OpName::new("IE", "MemPermute") {
+            return Ok(false);
+        }
         let input = rw.ctx.op(op).operands[0];
         let Some(prev) = rw.ctx.defining_op(input) else {
             return Ok(false);

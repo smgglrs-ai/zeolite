@@ -51,6 +51,29 @@ fn result_of(ctx: &IrContext, op: OpId) -> ValueId {
     ctx.op(op).results[0]
 }
 
+/// IE::broadcastEltwiseShape — the NUMPY elementwise broadcast the
+/// AddOp::create return-type inference carries (identical shapes are
+/// the band form, the 1-or-equal dims the general NUMPY arm).
+fn broadcast_eltwise_shape(a: &[i64], b: &[i64]) -> Option<Vec<i64>> {
+    if a.len() != b.len() {
+        return None;
+    }
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            if x == y {
+                Some(x)
+            } else if x == 1 {
+                Some(y)
+            } else if y == 1 {
+                Some(x)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// :87-103 `checkOp` — the op defining `val` (if any) must match
 /// `want` and pass `op_checker`. Three typed arms (the C++ template).
 fn check_op_of(
@@ -755,13 +778,26 @@ impl RewritePattern for FixMatmulZeroPointRewriter {
         }
         let new_conv_out = result_of(rw.ctx, new_conv);
 
-        // Add(conv, rescale) — the conv's post_op MOVES here
-        let add = rw.create_before(
-            op,
-            ADD(),
-            vec![new_conv_out, rescale],
-            vec![rw.ctx.value(result_of(rw.ctx, op)).ty.clone()],
-        );
+        // Add(conv, rescale) — the conv's post_op MOVES here. The
+        // builder INFERS the result type (the NUMPY broadcast of the
+        // two [1, OC, H, W] operands, :547-556 — AddOp::create carries
+        // no explicit type) — NOT the replaced conv's output type
+        // (whose pre-band form [16, OC, 1, 1] would degenerate the
+        // rollback reshape's W/4 to zero).
+        let conv_out_ty = rw.ctx.value(new_conv_out).ty.clone();
+        let rescale_ty = rw.ctx.value(rescale).ty.clone();
+        let bc = broadcast_eltwise_shape(conv_out_ty.shape.raw(), rescale_ty.shape.raw())
+            .ok_or_else(|| {
+                format!(
+                    "ProcessAsymmetric: incompatible Add shapes {:?} vs {:?} at {:?}",
+                    conv_out_ty.shape.raw(),
+                    rescale_ty.shape.raw(),
+                    rw.ctx.op(op).loc
+                )
+            })?;
+        let mut add_ty = conv_out_ty;
+        add_ty.shape = Shape(bc);
+        let add = rw.create_before(op, ADD(), vec![new_conv_out, rescale], vec![add_ty]);
         rw.ctx.op_mut(add).loc = Some(format!("{loc}.subtract_reduction"));
         rw.ctx
             .set_attr(add, "auto_broadcast", Attribute::Str("NUMPY".into()));
@@ -938,6 +974,33 @@ mod tests {
         (ctx, body, conv, fq)
     }
 
+    /// The prefill (1x16-token) lm_head form: the conv's input is the
+    /// 16-batch [16,K,1,1] and its result the pre-band [16,OC,1,1] —
+    /// the form the HCNW transpose + the H%4==0 forward reshape
+    /// decompose (the r18 Add-type regression's fixture).
+    fn fixture_batch16(zps: &[i64]) -> (IrContext, crate::vpux::ir::BlockId, OpId, OpId) {
+        let (mut ctx, body, conv, fq) = fixture(zps);
+        // retype the conv's input/result to the 16-batch form
+        let input = ctx.op(conv).operands[0];
+        let in_ty = ctx.value(input).ty.clone();
+        ctx.values[input.0 as usize].ty = NdType::new(
+            Shape(vec![16, in_ty.shape.raw()[1], 1, 1]),
+            in_ty.order,
+            in_ty.elem_type,
+            in_ty.mem_kind,
+        );
+        let conv_res = ctx.op(conv).results[0];
+        let res_ty = ctx.value(conv_res).ty.clone();
+        ctx.values[conv_res.0 as usize].ty = NdType::new(
+            Shape(vec![16, res_ty.shape.raw()[1], 1, 1]),
+            res_ty.order,
+            res_ty.elem_type,
+            res_ty.mem_kind,
+        );
+        ctx.op_mut(conv).loc = Some("loc".into());
+        (ctx, body, conv, fq)
+    }
+
     #[test]
     fn fires_on_asymmetric_lm_head_form() {
         let (mut ctx, body, conv, fq) = fixture(&[126, 129, 121]);
@@ -993,5 +1056,66 @@ mod tests {
         // the FQ matches the chain but checkFQ declines (all zps 128)
         assert!(!check_fq(&ctx, fq));
         assert_eq!(get_matching_fq(&ctx, conv), None);
+    }
+
+    /// The prefill lm_head form: a 16-batch conv whose input takes the
+    /// H%4==0 forward reshape ([16,K,1,1] -> HCNW [1,K,16,1] ->
+    /// [1,K,4,4]) — the Add's result is the builder-INFERRED broadcast
+    /// [1,OC,4,4] (AddOp::create, :547-556), NOT the replaced conv's
+    /// pre-band [16,OC,1,1] (whose W/4 would degenerate the rollback
+    /// reshape to a zero dim — the r18 walk's pinned divergence).
+    #[test]
+    fn infers_the_add_type_on_the_1n_form() {
+        let (mut ctx, body, conv, _fq) = fixture_batch16(&[126, 129, 121]);
+        let mut rw = crate::vpux::ir::rewriter::PatternRewriter::new(&mut ctx);
+        assert!(FixMatmulZeroPointRewriter {
+            decomposition_enablement_ratio: 0.0,
+        }
+        .match_and_rewrite(conv, &mut rw)
+        .unwrap());
+        // the Add: [1,3,4,4] + [1,3,4,4] -> [1,3,4,4] (inferred)
+        let add = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| {
+                ctx.op(o).name == ADD()
+                    && ctx.op(o).loc.as_deref() == Some("loc.subtract_reduction")
+            })
+            .expect("the subtract_reduction Add");
+        let add_ty = ctx.value(ctx.op(add).results[0]).ty.clone();
+        assert_eq!(add_ty.shape.raw(), &[1, 3, 4, 4]);
+        // no degenerate zero dims anywhere in the product
+        for op in ctx.walk_block(body) {
+            for &r in &ctx.op(op).results {
+                assert!(
+                    !ctx.value(r).ty.shape.raw().contains(&0),
+                    "no degenerate zero dims at {:?}",
+                    ctx.op(op).loc
+                );
+            }
+        }
+        // the rollback reshape: [1,3,4,4] -> [1,3,16,1] (H*4, W/4)
+        let rollback = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| {
+                ctx.op(o).name == AFFINE_RESHAPE()
+                    && ctx
+                        .get_attr(o, "shape_value")
+                        .and_then(|a| a.as_int_array().map(<[i64]>::to_vec))
+                        .is_some_and(|sv| sv == vec![1, 3, 16, 1])
+            })
+            .expect("the [1,3,16,1] rollback");
+        // the out transpose: [1,3,16,1] -> [16,3,1,1] (HCNW)
+        let out_t = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| {
+                ctx.op(o).name == TRANSPOSE()
+                    && ctx.value(ctx.op(o).results[0]).ty.shape.raw() == [16, 3, 1, 1]
+            })
+            .expect("the [16,3,1,1] out_to_NCHW");
+        // the rollback feeds the out transpose (the reference chain)
+        assert_eq!(ctx.op(out_t).operands[0], ctx.op(rollback).results[0]);
     }
 }
