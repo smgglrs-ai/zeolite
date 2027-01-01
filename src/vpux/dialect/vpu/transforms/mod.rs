@@ -30,3 +30,4 @@ pub mod recompute_sparsity_ptrs;
 pub mod sparsify_weights;
 pub mod split_nce_ops_onto_workloads;
 pub mod tiling_strategy_assignment;
+pub mod vf_tiling;

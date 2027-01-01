@@ -632,9 +632,10 @@ fn scheduling_deadlock_message(
          demand exceeds the entire memory.{fronts}\nAn over-CMX op is a graph \
          form the reference's scheduler also refuses — on the LFM prefill the \
          reference never presents it (its VPU.WrapVerticalFusionRegion + \
-         VPU.VfTiling window-tile the SDPA band; \
-         wrap_vpu_ops_in_vertical_fusion.cpp + vertical_fusion_tiling.cpp are \
-         the untranslated family on this substrate)",
+         VPU.VfTiling window-tile the SDPA band; the family is translated in \
+         its net form — dialect/vpu/transforms/vf_tiling.rs — and the \
+         remaining VF-dependent members, e.g. CMXConcat's vfParentsFitInCMX \
+         arm, are the open boundaries)",
         dl.free_cmx, dl.ready_compute, dl.ready_dma, dl.ready_data
     )
 }

@@ -1190,10 +1190,21 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     )));
     v.push(noop(
         "VPU.WrapVerticalFusionRegion",
-        "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/v1/wrap_vf_rewriter.cpp:13-42 — the wrap+merge+unroll family NETS to identity (no VFPatternMatcher merge survives: corpus — no Dequantize/SoftMax/SDPA root; LLM — the SDPA chains decline, dump-proven at the boundary censuses 17966 == 17966); the wrap/merge bodies stay the loud debt",
+        "dialect/VPU/transforms/passes/vertical_fusion/wrap_vpu_ops_in_vertical_fusion.cpp + utils/vertical_fusion/wrap_vf_base_rewriter.cpp:15-40 + v1/wrap_vf_rewriter.cpp:11-41 — \
+         the wrap+merge+unroll family nets to identity on every graph \
+         where the merge declines (corpus: no Dequantize/SoftMax/SDPA \
+         root matches; gqa: dump-proven 369→371 header-only), and on \
+         the graphs where it approves (the LFM prefill's 64 sites) the \
+         regions stay SHELLS until VfTiling — the wrap product (2,675 \
+         single-op regions, every VerticalFusionOpInterface op) and the \
+         merged products land as the vf_tiling net-form pass's pin-table. \
+         The v1 cost-based merge (NOT the VFPatternMatcher — its host \
+         pass PatternBasedVF is dropped at PWLM_V0_1_PAGES, \
+         buildVFPipeline pipelines.cpp:298-300) is the recorded \
+         untranslated surface",
         NoOpCondition::Predicate(
             "no VPU.VerticalFusion region exists in the IR (the family's \
-             surviving-merge form would need the wrap/merge translation)",
+             surviving-merge form lands as the vf_tiling net-form pass)",
             no_vertical_fusion_region,
         ),
     ));
@@ -1215,7 +1226,7 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
     // (workloadManagementMode = PWLM_V0_1_PAGES ⇒ PatternBasedVF dropped)
     v.push(noop(
         "VPU.MergeVfSubgraphs",
-        "dialect/VPU/transforms/passes/vertical_fusion/merge_vertical_fusion_subgraphs.cpp — VPU.VerticalFusion regions",
+        "dialect/VPU/transforms/passes/vertical_fusion/merge_vertical_fusion_subgraphs.cpp + utils/vertical_fusion/v1/merge_vf_region_rewriter.cpp — the v1 cost-based greedy merge (checkVFCostFunction: the prebuilt libvpu_cost_model boundary). On the LFM prefill it approves exactly 64 two-op regions (6 SDPA mask_add+softmax pairs [1,1,5,1] FULL_PREFETCHING + 10 in_proj + 48 FFN pool pairs) — pinned in the vf_tiling net-form pass; on every other corpus graph it declines everything (dump-proven). The merge's own IR product is a region shell — no outer SSA change until VfTiling",
         NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
     ));
     // :308 — EfficientIROrder, the IN-VF-pipeline invocation
@@ -1245,11 +1256,15 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
     ));
     v.push(canon()); // :312
-    v.push(noop(
-        "VPU.VfTiling",
-        "dialect/VPU/transforms/passes/vertical_fusion/vertical_fusion_tiling.cpp — VPU.VerticalFusion regions",
-        NoOpCondition::AbsentOp("VPU", "VerticalFusion"),
-    ));
+                     // :319 — VfTiling, THE FAMILY'S NET-FORM MEMBER (the r23 round):
+                     // between the wrap (#41) and the tiling the regions are shells
+                     // (wrap/merge/unroll net to the same outer SSA), so the whole
+                     // family translates as THIS member — see the vf_tiling module
+                     // doc. The 41/44/46 stubs below stay no-ops on the IR and carry
+                     // the family's pinned census.
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::vf_tiling::VfTilingPass,
+    )));
     v.push(canon()); // :319
                      // :206-216 — !scf && enableOutputPipelining = true &&
                      // !enableTilingFullSearchSpace

@@ -180,10 +180,10 @@ fn divide_tile_size_and_interval(
 /// One output tile (core/tiling.cpp TileInfo): shape, offsets, and
 /// the per-dim tile count.
 #[derive(Clone, Debug)]
-struct TileInfo {
-    shape: Vec<i64>,
-    offsets: Vec<i64>,
-    axis: Vec<i64>,
+pub(crate) struct TileInfo {
+    pub(crate) shape: Vec<i64>,
+    pub(crate) offsets: Vec<i64>,
+    pub(crate) axis: Vec<i64>,
 }
 
 /// `divideTiles` (core/tiling.cpp:164-246) — the per-dim recursion.
@@ -228,7 +228,11 @@ fn divide_tiles(
 }
 
 /// `fillDividedTiles` (core/tiling.cpp:269-310).
-fn fill_divided_tiles(divisors: &[i64], shape: &[i64], alignment: &[i64]) -> Option<Vec<TileInfo>> {
+pub(crate) fn fill_divided_tiles(
+    divisors: &[i64],
+    shape: &[i64],
+    alignment: &[i64],
+) -> Option<Vec<TileInfo>> {
     let mut tiles = Vec::new();
     let mut ongoing = TileInfo {
         shape: vec![0; shape.len()],
@@ -253,7 +257,7 @@ fn nce_alignment(elem_bits: u32) -> i64 {
 /// static offsets/sizes. The const half of VPU::SliceOp::fold
 /// (slice.cpp:153-158, the `#const.SubView` transform) lands at the
 /// next canonicalizer — the tiling itself creates plain Slices.
-fn make_tile(
+pub(crate) fn make_tile(
     ctx: &mut IrContext,
     op: OpId,
     orig: ValueId,
