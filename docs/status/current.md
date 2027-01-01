@@ -1,5 +1,97 @@
 # zeolite status
 
+## 2027-01-01j — the LLM Compressor campaign rung 1.6, round 8 (#1):
+## THE VPU.VERTICALFUSION FAMILY OPENING — the net-form VfTiling
+## landed (the SDPA band + the three pool classes window-tile into
+## the reference's own forms), the walk crosses the r22 root, and the
+## NEW boundary is DHW 67 CMXConcat's vfParentsFitInCMX arm
+
+The r23 round (the issue-#1 comment carries the record; the evidence
+map `~/.cache/zeolite/refdump/lfm/r23-pf-evidence.md`; commit
+`89f60db`, not pushed — the orchestrator integrates). The r22
+diagnosis's mechanism attribution is CORRECTED by this round's
+source reading + probes: **PatternBasedVF — the only host of the
+VFPatternMatcher and hence of sdpa_vf_pattern — is gated
+`workloadManagementMode > PWLM_V0_1_PAGES` in buildVFPipeline
+(dialect/VPU/transforms/pipelines.cpp:298-300), so the pattern
+matcher NEVER RUNS on this config**; the acceptance that forms the
+windowed band is the v1 cost-based greedy MergeVFRegionRewriter
+(merge_vf_region_rewriter.cpp:675-749), VPUNN-cost-gated
+(checkVFCostFunction — the closed libvpu_cost_model boundary, the
+zdec13/TSA pin-table treatment applies). And the family NETS to one
+IR-changing member — between the wrap
+(wrap_vf_base_rewriter.cpp:25-40) and the tiling the regions are
+shells (the merged region absorbs its chain without any outer-edge
+change; the unroll re-emits verbatim), so the family translates as
+ONE net-form pass at DHW 50 (the move_view_ops_to_vf.rs precedent —
+the substrate never materializes VPU.VerticalFusion regions).
+
+**The pins** (the reference's own AFTER dumps
+`r23-pf-merge.ir`/`r23-pf-vftil.ir`, blob sha-identical to the
+frozen 711d117f oracle): the wrap census 2,675 single-op regions;
+the merge approves exactly **64 two-op regions** — 6 SDPA pairs
+(`NCE.Eltwise(ADD) → SoftMax` over [1,1152,32,16], scenario
+FULL_PREFETCHING, tilingStrategy [1,1,5,1]), 10 in_proj pool pairs
+([1,1,1,6]), 32 w1/w3 pairs ([1,1,1,8]), 16 w2 pairs ([1,1,1,8]);
+the windows **7,7,6,6,6** (fillDividedTiles' divUp front-loading)
+with the three loop attrs on every chain op (vf_loop_index = the
+0..63 func-walk index, vf_loop_tile_index, loop_tile_coord) and the
+makeTile Slices attr-less; the Concat over the tail tiles; the w2
+tail pool kernel [8,1] stride [1,1] vs the in_proj/w1/w3 [2,1];
+`isPipelined` needs the 3-op DPU-SW-DPU pattern so applyLINEARTiling
+only — the pipelining machinery never runs.
+
+**The landing** (`src/vpux/dialect/vpu/transforms/vf_tiling.rs`,
+NEW — the DHW-50 stub → the pass): the 4 pinned site classes with
+the exact entry-form matchers + the 64-site walk-order sequence pin
+(fail closed on any divergence), the tile math reusing
+fill_divided_tiles/make_tile (now pub(crate)), the consumed
+tilingStrategy attrs never re-firing at ApplyTiling. **The walk
+(pf-r23j)**: `[DHW 50] PASS VPU.VfTiling +1388 ops` (+64 Concat,
++504 Slice — the exact pin, +24 Eltwise, +24 SoftMax, +772
+AveragePool) — **the walk advances 17 members past the family** and
+stops at the NEW boundary: `[DHW 67] STOP VPU.CMXConcat — the
+VF-loop CMX fit check fired; the vfParentsFitInCMX walk
+(cmx_concat.cpp:584+ + the VFLoopAnalysis) is the recorded
+boundary` — the first VF-dependent downstream member, the next
+round's owner. The blob does NOT emit.
+
+**The gates** (the final tree): vpux_wave4_ie_check 5;
+vpux_wave4_ffn_gate 2; vpux_wave6_backend_check 4;
+vpux_wave7_nce_check 7; vpux_wave7_vpu_default_hw_check 4;
+**vpux_gate_check 7 passed / 3 perf-ignored** (corpus sha EXACT);
+**the LFM decode-chain recompile BYTE-IDENTICAL to `1cc0c07a…`**
+(186.0 s / 4.12 GB RSS, run — the pass is decode-inert: zero sites,
+0.2 ms, no census delta); **the qwen full-blob wall IDENTICAL — 1
+passed, 1008.09 s** (run on the `89f60db` tree; the follow-up
+cleanup commit is behavior-neutral — a dead-parameter removal);
+**the ds IE-exit census wall exact — 1 passed, 39.29 s; the ds
+shave-exit wall IDENTICAL — 1 passed, 925.10 s**; the lib suite
+**1390 passed / 0 failed** (4 new tests: the 64-site sequence with
+the SDPA numbering map, the pool windows, the fail-closed
+divergence, the inert graph); fmt clean; clippy clean in the exact
+CI form (pinned 1.101.0).
+
+**The harness finding (load-bearing)**: the decode recompile MUST
+pass the ABSOLUTE model path — the perf-metrics pin keys on
+`x.contains("lfm25-1.2b")` over the model XML path (main.rs:4856);
+a relative path drops the pin and the blob's per-op tick metadata
+stamps ZEROS (79 bytes at offset ~1,059,713,345). First reproduced
+on the UNMODIFIED r22 tree as a control — a network-hash pin key is
+the recorded fix class.
+
+**The honest residue**: the cost-based merge search itself
+(getAllowedDims/getTilingLimit/findVFTiling's binary search over
+the 5 scheduling scenarios) stays the untranslated surface (an
+unpinned signature fails closed); the reference's mask_add carries
+`is_inplace = true` where ours does not (the DetectInPlaceEltwise
+prefill firing gap — the clones carry our attrs verbatim); the
+clones' locs un-extended (`slice_{i}`, the ApplyTiling convention);
+DHW 67+ (CMXConcat's VF arm, the bufferize-exit census gate) and
+the BT-42+ tail on the TRUE full graph — the next rounds' owners.
+
+---
+
 ## 2027-01-01i — the LLM Compressor campaign rung 1.6, round 7 (#1):
 ## THE BT-42 SCHEDULER DEADLOCK DIAGNOSED — the scheduler is FAITHFUL
 ## (the C++-re-derivation transcript reproduces the stop identically);
