@@ -419,7 +419,7 @@ fn tile_site(
             Some(a_loc),
             InsertPos::Before(head),
         );
-        finish_clone(ctx, a_clone, class, head, tile_index, vf_index, &a_tile)?;
+        finish_clone(ctx, a_clone, class, head, tile_index, vf_index)?;
         let a_value = ctx.op(a_clone).results[0];
         // opB — the chain-internal value (no slice: the back-inferred
         // input tile IS opA's tile result; a mismatch would be a form
@@ -447,7 +447,7 @@ fn tile_site(
             Some(tail_loc.clone()),
             InsertPos::Before(head),
         );
-        finish_clone(ctx, b_clone, class, tail, tile_index, vf_index, tile)?;
+        finish_clone(ctx, b_clone, class, tail, tile_index, vf_index)?;
         tail_tile_results.push(ctx.op(b_clone).results[0]);
         tail_tile_offsets.push(tile.offsets.clone());
     }
@@ -556,7 +556,6 @@ fn finish_clone(
     orig: OpId,
     tile_index: usize,
     vf_index: i64,
-    tile: &TileInfo,
 ) -> Result<(), PassError> {
     ctx.op_mut(clone).attrs = ctx.op(orig).attrs.clone();
     ctx.op_mut(clone).attrs.remove("tilingStrategy");
@@ -585,7 +584,6 @@ fn finish_clone(
             Attribute::IntArray(vec![tile_index as i64]),
         ]),
     );
-    let _ = tile;
     Ok(())
 }
 
