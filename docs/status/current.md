@@ -1,5 +1,74 @@
 # zeolite status
 
+## 2027-01-01i — the LLM Compressor campaign rung 1.6, round 7 (#1):
+## THE BT-42 SCHEDULER DEADLOCK DIAGNOSED — the scheduler is FAITHFUL
+## (the C++-re-derivation transcript reproduces the stop identically);
+## the root is the GRAPH FORM: the untranslated VPU.VerticalFusion
+## family leaves the decomposed attention_full band's whole-tile ops
+## in the prefill graph, whose 3-buffer CMX demand (1,769,472 B)
+## exceeds the entire memory — the boundary converts from the panic to
+## the walk's loud STOP (the reference's own cpp:2210-2240 report)
+
+The r22 round (the issue-#1 comment carries the record; the evidence
+map `~/.cache/zeolite/refdump/lfm/r22-pf-evidence.md`). The r21 stop —
+the raw panic `Scheduler cannot schedule anything and there is no
+buffer to spill (free CMX 1473536); ready compute ops: {200+}; ready
+DMA ops: {}` — is RESOLVED as a diagnosis, not a fix: the free CMX
+1,473,536 is EXACTLY the whole budget (0x17FC00 − 0x18000 — no ledger
+corruption; nothing fits to allocate), and the Python transcript
+(`scripts/r25-sched-transcript.py`, the r15-proven C++ re-derivation)
+reproduces the stop IDENTICALLY over the FA-entry dump
+(`ZEOLITE_SCHED_INPUT`, run 1, n=14,122): after 9 force-evictions the
+DPU front op 1874 (`layers.2.self_attn SDPA
+attention_full.mask_add.as_add`, the [1,1,2,1] TSA tile) is READY but
+UNFIT — its 3 × [1,1152,16,16] f16 staging buffers demand
+1,769,472 B > 1,473,536 B — and the SHAVE front (the softmax tile)
+is blocked behind it; both heaps empty, nothing alive, 284/0/2910
+ready. **The reference's scheduler REFUSES this form too**
+(feasible_memory_scheduler.cpp:2210-2240 — the failure report +
+VPUX_THROW); it compiles the SAME prefill entry successfully (the
+r22 reference probe: 69 s, blob written; its allocator trace shows
+zero forced spills) because **its graph never presents the unfit
+op**: the reference's BT-3-after state carries ZERO attention_full
+locs — the SDPA band is the VPU.VfTiling windowed form (vf_loop
+attrs, [1,1152,7x16] staging windows ≈258 KB, SoftMax SW.Kernels over
+[1,1152,4x16]/[1,1152,3x16] window views, the [1,1,16,1152]
+where/Select mask + a SW broadcast kernel). Our
+WrapVerticalFusionRegion ([DHW 41], 0.1 ms) and VfTiling ([DHW 50],
+0.6 ms) are recorded no-ops — "the wrap/merge bodies stay the loud
+debt"; the "SDPA chains decline" judgment was the DECODE verdict (at
+1-token sizes the reference also keeps the decomposed band — and its
+buffers are 16× smaller, which is why the decode chain is
+byte-identical through the FA).
+
+THE LANDING: the panic → the structured `SchedulingDeadlock` (the
+cpp:2210-2240 report — free CMX, the compute-queue fronts with the
+`getOpCmxDemand` :864-867 walk [READY fronts only — the walk assumes
+the ready invariant], the three ready-list counts) through
+`scheduling_loop`/`generate_schedule` returning `Result`; the pass's
+loud stop names the unfit front (op, demand vs free, loc), the
+blocked front, and the owning divergence (the untranslated VF
+family). 1 new unit test (the over-budget front → the Err report).
+The blob does NOT emit — the next round's ladder is the
+VPU.VerticalFusion family (wrap_vpu_ops_in_vertical_fusion.cpp +
+wrap_vf_rewriter.cpp + the sdpa_vf_pattern matcher +
+vertical_fusion_tiling.cpp), a multi-round arc; the reference's FA
+trace + BT-3 dumps are its oracles.
+
+GATES: vpux_wave4_ie_check 5 passed (the IE pin unchanged);
+vpux_wave4_ffn_gate 2 passed (the test's generate_schedule call site
+follows the Result); vpux_wave6_backend_check 4 passed; vpux_gate_check
+7 passed / 3 perf-ignored (corpus sha EXACT); the ds IE-exit census
+wall exact (1 passed, 41.31 s); **the LFM decode-chain recompile
+BYTE-IDENTICAL**, sha256 `1cc0c07ad824f40c65881718d944a76c
+7e0a8554512f10c0ebd41019819d15fe` = the frozen decode oracle (the
+full 102-member tail COMPLETE, the blob 1,060,055,904 B, 208.6 s /
+4.10 GB RSS — run, not inferred); the qwen full-blob wall IDENTICAL
+(1 passed, 932.79 s); the ds shave-exit wall (the FA-crossing DS
+gate — 1 passed, 971.80 s); the lib suite 1386 passed / 0 failed; fmt
+clean; clippy clean in the exact CI form (pinned 1.101.0, the full
+ci.yml allow-list).
+
 ## 2027-01-01h — the LLM Compressor campaign rung 1.6, round 6 (#1):
 ## BOTH named tail boundaries LANDED — BT-3 WrapWithPermuteAsNNDMA's
 ## PermuteDMA rewrite + BT-23 OptimizeConvertDMAOp's back-inference —
