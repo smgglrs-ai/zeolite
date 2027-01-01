@@ -155,9 +155,17 @@ fn kernel_geometry(ctx: &IrContext, op: OpId) -> Result<KernelGeometry, PassErro
                     ctx.op(op).loc
                 ),
             })?
-    } else if name == "NCE.Eltwise" || name == "NCE.Reduce" {
+    } else if name == "NCE.Eltwise" || name == "NCE.Reduce" || name == "NCE.Permute" {
         // NCEEltwiseOpModel / NCEReduceOpModel (:71-88 / :301-318) — the
-        // interface constants; the ops carry no kernel attrs
+        // interface constants; the ops carry no kernel attrs. The
+        // NCE.Permute rides NCEEltwiseOpModel: the arch-attached
+        // PermuteOpModel (NPU37XX/dialect/VPU/impl/
+        // nce_op_interfaces.cpp:95,116 — the r18 prefill's
+        // scaleshift-reorder NCE.Permutes are this corpus's first
+        // interface-op forms). The channel rules: the reference's own
+        // NCEPermute case (:84-88 start=outputStartCh, the size clamped
+        // at the full input) equals the aligned-channels arm below on
+        // this form (out_c == full_ic, the offsets 0) — kept there.
         vec![1, 1]
     } else {
         // the pools carry kernel_size (NCEPoolOpBaseModel :208-213)

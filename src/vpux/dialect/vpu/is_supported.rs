@@ -607,7 +607,7 @@ pub fn nce_permute_is_supported_ie(
     ctx: &IrContext,
     op: OpId,
     check_layout: bool,
-    _check_alignment: bool,
+    check_alignment: bool,
 ) -> Result<bool, String> {
     let od = ctx.op(op);
     let out_ty = ctx.value(od.results[0]).ty.clone();
@@ -632,12 +632,31 @@ pub fn nce_permute_is_supported_ie(
     if !pads_only_channels("pads_begin")? || !pads_only_channels("pads_end")? {
         return Ok(false);
     }
+    let input_ty = ctx.value(od.operands[0]).ty.clone();
     if check_layout {
-        let input_ty = ctx.value(od.operands[0]).ty.clone();
         if input_ty.order != crate::vpux::ir::types::DimsOrder::NCHW {
             return Ok(false);
         }
         if out_ty.order != crate::vpux::ir::types::DimsOrder::NHWC {
+            return Ok(false);
+        }
+    }
+    // :126-131 — checkAlignment: IE::checkNCEPermuteShapeCompatibility
+    // (permute_quantize_utils.cpp:233-237) = isShapeCompatibleWithODUPermute
+    // over BOTH shapes (:182-190 — N == 1 and the LOGICAL W aligned:
+    // W % NCEInvariant::getAlignment(elem) == 0). THE R18 prefill gate:
+    // the conv-band scaleshift reorders [1, C, 4, 4] (the 16-token
+    // 4x4 grid, W = 4) FAIL this — the reference keeps them on the SW
+    // permute path (its bufferize carries the builtin_MemPermute
+    // reorder.cpp kernels, zero NCE.Permute); the missing gate had our
+    // walk convert them to NCE.Permutes (the ours-only DHW-73 /
+    // bufferize NCE.Permute stops).
+    if check_alignment {
+        let alignment = crate::vpux::dialect::layout_info::nce::get_alignment(&out_ty.elem_type);
+        let odu_ok = |shape: &[i64]| -> bool {
+            shape.len() == 4 && shape[0] == 1 && shape[3] % alignment == 0
+        };
+        if !odu_ok(input_ty.shape.raw()) || !odu_ok(out_ty.shape.raw()) {
             return Ok(false);
         }
     }
