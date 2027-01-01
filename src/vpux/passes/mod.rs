@@ -39,6 +39,7 @@ pub mod adjust_convolution_weights;
 pub mod adjust_groupconv_shape;
 pub mod adjust_input_shape;
 pub mod adjust_layouts;
+pub mod adjust_mem_permute_around_op;
 pub mod batch_op_processing;
 pub mod broadcast_input_for_add;
 pub mod canonicalizer;

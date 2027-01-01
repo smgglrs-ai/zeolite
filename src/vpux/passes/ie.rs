@@ -2384,11 +2384,16 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
     v.push(pass(
         crate::vpux::passes::uniquify_similar_ops::UniquifySimilarOpsPass,
     )); // MemPermutePositioning:14
-    v.push(gap(
-        "IE.adjust-mem-permute-around-op",
-        "dialect/IE/transforms/passes/adjust_mem_permute_around_op.cpp (MemPermutePositioning:16; option default TRUE)",
-    ));
-    // ExpandAndOptimizeActivationChannels (:94-118; enableAdjustConvShapePass default TRUE)
+        // LFM r17 (zeolite #1): IE.adjust-mem-permute-around-op — TRANSLATED
+        // (the AdjustForSoftmax arm, adjust_mem_permute_around_op.cpp:639-735 —
+        // THE SDPA BAND'S MARSHALLING OWNER: the probe-bisected member that
+        // converts the move-permute-post-eltwise ShapeCast sandwich into the
+        // [1,1152,32,16] eltwise+softmax form the DHW tiling pins; the other
+        // registered families stay the module doc's loud scoped gaps)
+    v.push(pass(
+        crate::vpux::passes::adjust_mem_permute_around_op::AdjustMemPermuteAroundOpPass,
+    )); // MemPermutePositioning:16 (option default TRUE)
+        // ExpandAndOptimizeActivationChannels (:94-118; enableAdjustConvShapePass default TRUE)
     v.push(gap(
         "IE.optimize-avg-pool-with-unaligned-channels",
         "dialect/IE/transforms/passes/optimize_avg_pool_with_unaligned_channels.cpp (:99)",
