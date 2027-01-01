@@ -322,6 +322,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         Reorder,
         Transpose,
         IePermuteCast,
+        VpuPermuteCast,
         MemPermute,
         AffineReshape,
         Multiply,
@@ -348,6 +349,7 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
             ("IE", "Reorder") => FoldKind::Reorder,
             ("IE", "Transpose") => FoldKind::Transpose,
             ("IE", "PermuteCast") => FoldKind::IePermuteCast,
+            ("VPU", "PermuteCast") => FoldKind::VpuPermuteCast,
             ("IE", "MemPermute") => FoldKind::MemPermute,
             ("IE", "AffineReshape") => FoldKind::AffineReshape,
             ("IE", "Multiply") => FoldKind::Multiply,
@@ -536,6 +538,30 @@ pub(crate) fn try_fold(ctx: &mut IrContext, op: OpId) -> Result<bool, String> {
         // it keeps the unfolded op, the previously-gated state)
         FoldKind::PermuteCast => {
             if let Some(folded) = fold_const_declare_splat_permute(ctx, op) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            // permute_cast.cpp:468-477 — the general const arm: the
+            // memPermute transform over a NON-splat const (the trivial
+            // permutation is the no-data-movement premise; the
+            // splat arm above keeps the any-perm splat class)
+            if let Some(folded) = fold_const_declare_mem_permute(ctx, op) {
+                ctx.replace_all_uses_with(results[0], folded);
+                ctx.erase_op(op);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        // VPU/IR/ops/permute_cast.cpp:344-358 VPU::PermuteCastOp::fold —
+        // the VPU twin of the const arm (the DefaultHW canonicalizers'
+        // fold: the marshalling chains' dissolution ahead of ApplyTiling
+        // — the LFM prefill's weights-scales band, the BT-54
+        // const-rooted-chain root). The identity arm is NOT translated
+        // (the substrate's None-strides boundary, the VPUIP arms'
+        // judgment above).
+        FoldKind::VpuPermuteCast => {
+            if let Some(folded) = fold_const_declare_mem_permute(ctx, op) {
                 ctx.replace_all_uses_with(results[0], folded);
                 ctx.erase_op(op);
                 return Ok(true);
@@ -1328,6 +1354,94 @@ fn fold_const_declare_splat_permute(ctx: &mut IrContext, op: OpId) -> Option<Val
     // and the key compounds through fold chains (the phase-1 table's
     // #1 mass class). The token is injective on distinct types, so the
     // key's equality partition is UNCHANGED.
+    let tok = ctx.type_token(&out_ty);
+    let derived_key = derived_content_attr(ctx, def, format!("reorder::t{tok}"));
+    let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
+    let new = crate::vpux::ir::create_op_at(
+        ctx,
+        OpName::new("const", "Declare"),
+        vec![],
+        vec![out_ty],
+        Some(format!("{base_loc}.reorder")),
+        InsertPos::Before(op),
+    );
+    ctx.set_attr(
+        new,
+        "content_bytes",
+        crate::vpux::ir::Attribute::Bytes(bytes.clone()),
+    );
+    if let Some(c) = content {
+        ctx.set_attr(new, "content", c);
+    }
+    ctx.set_attr(new, "content_attr", derived_key);
+    crate::vpux::dialect::ie::propagate_storage_elem(ctx, new, def);
+    Some(ctx.op(new).results[0])
+}
+
+/// PermuteCastOp::fold's const arm (permute_cast.cpp:105-118 IE /
+/// :344-358 VPU / :468-477 VPUIP — the memPermute transform): a
+/// PermuteCast over a const folds into the const's content — the
+/// reference appends `#const.MemPermute<dstOrder, memPerm>` to the
+/// ContentAttr, and the transform "will not perform any data
+/// movements": the PermuteCast VERIFIER guarantees the trivial
+/// permutation (utils/permute_utils.cpp:12-38 `isTrivialPermute` over
+/// the input's memory shape — permute_cast.cpp:35-36 throws on the
+/// non-trivial form), so the same byte window re-typed with the
+/// cast's result type IS the folded value. The substrate's
+/// materialized product: the SAME content_bytes under the cast's
+/// result type.
+///
+/// THE GATES (the verifier + the trivial-arm discrimination,
+/// translated as the fold's premises — the substrate has no op
+/// verifier, so the fold carries its own):
+/// - the operand is a const.Declare with `content_bytes`;
+/// - the shape/elem/mem/quant are preserved and the result order IS
+///   the `dst_order` (the well-formed form — VPUIP's fallback arm
+///   (:457-466, inferred != result) is the DATA-MOVING class the
+///   substrate keeps declined, the recorded m4-judgment boundary);
+/// - `isTrivialPermute(inMemShape, memPerm)` — the no-data-movement
+///   premise itself. The data-moving reference arms (layoutCast /
+///   the fallback reshape+reorder) stay untranslated.
+fn fold_const_declare_mem_permute(ctx: &mut IrContext, op: OpId) -> Option<ValueId> {
+    let input = ctx.op(op).operands[0];
+    let def = ctx.defining_op(input)?;
+    if ctx.op(def).name != OpName::new("const", "Declare") {
+        return None;
+    }
+    let bytes = ctx.op(def).attrs.get("content_bytes")?.as_byte_arc()?;
+    let mem_perm =
+        crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_mem_perm(ctx, op)?;
+    let dst_order =
+        crate::vpux::passes::propagate_mem_permute_through_softmax::mem_permute_dst_order(ctx, op)?;
+    let in_ty = ctx.value(input).ty.clone();
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    // the trivial-arm form: the result is the input re-ordered (the
+    // shape/elem/mem/quant preserved, the order == dst_order)
+    if in_ty.shape.raw() != out_ty.shape.raw()
+        || in_ty.elem_type != out_ty.elem_type
+        || in_ty.mem_kind != out_ty.mem_kind
+        || in_ty.quant != out_ty.quant
+        || out_ty.order != dst_order
+    {
+        return None;
+    }
+    // the trivial permutation — the fold's no-data-movement premise
+    let perm: Vec<i64> = (0..mem_perm.num_dims())
+        .map(|i| mem_perm.dim_at(i).expect("dim_at").0)
+        .collect();
+    if !is_trivial_permute(&in_ty.mem_shape(), &perm) {
+        return None;
+    }
+    // the window parity (sub-byte storage declines — the packed form
+    // is the m4-class boundary)
+    let elem_bits = in_ty.elem_type.bit_width() as usize;
+    let elem_bytes = elem_bits / 8;
+    if elem_bytes == 0 || bytes.is_empty() || bytes.len() % elem_bytes != 0 {
+        return None;
+    }
+    let content = ctx.op(def).attrs.get("content").cloned();
+    // STAGE51-MEM3 (phase 2): the transform embeds the type's INTERN
+    // TOKEN (the splat twin's discipline)
     let tok = ctx.type_token(&out_ty);
     let derived_key = derived_content_attr(ctx, def, format!("reorder::t{tok}"));
     let base_loc = ctx.op(op).loc.clone().unwrap_or_default();
@@ -9686,5 +9800,259 @@ mod mile21_tests {
             Some(&Attribute::Opaque("#IE.pad_mode<CONSTANT>".into())),
             "the mode carried verbatim"
         );
+    }
+
+    /// permute_cast.cpp:344-358 VPU::PermuteCastOp::fold's const arm —
+    /// a TRIVIAL permutation over a const folds into the re-typed
+    /// const (the same content_bytes, the cast's result order): the
+    /// LFM prefill's weights-scales band (the [1,65536,1,1] NCHW const
+    /// re-ordered to NHWC — only the unit dims move), the BT-54
+    /// const-rooted-chain root.
+    #[test]
+    fn vpu_trivial_permute_cast_over_const_folds() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+        fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
+            NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::DDR)
+        }
+        let nchw = DimsOrder::from_permutation(&[
+            crate::vpux::ir::types::Dim(0),
+            crate::vpux::ir::types::Dim(1),
+            crate::vpux::ir::types::Dim(2),
+            crate::vpux::ir::types::Dim(3),
+        ])
+        .unwrap();
+        let nhwc = DimsOrder::from_permutation(&[
+            crate::vpux::ir::types::Dim(0),
+            crate::vpux::ir::types::Dim(2),
+            crate::vpux::ir::types::Dim(3),
+            crate::vpux::ir::types::Dim(1),
+        ])
+        .unwrap();
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        // the scales const: [1,65536,1,1] NCHW, 65536 f16 elements
+        let payload: Vec<u8> = (0..65536usize)
+            .flat_map(|i| (i as u16).to_le_bytes())
+            .collect();
+        let mut b = OpBuilder::new(&mut ctx);
+        let cst = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![f16(vec![1, 65536, 1, 1], nchw)],
+            body,
+        );
+        b.ctx().set_attr(
+            cst,
+            "content_bytes",
+            Attribute::Bytes(payload.clone().into()),
+        );
+        let cstv = b.ctx().op(cst).results[0];
+        let pc = b.create(
+            OpName::new("VPU", "PermuteCast"),
+            vec![cstv],
+            vec![f16(vec![1, 65536, 1, 1], nhwc)],
+            body,
+        );
+        b.ctx()
+            .set_attr(pc, "mem_perm", Attribute::Opaque("NHWC".into()));
+        b.ctx()
+            .set_attr(pc, "dst_order", Attribute::Opaque("NHWC".into()));
+        let pcv = b.ctx().op(pc).results[0];
+        b.create(OpName::new("func", "return"), vec![pcv], vec![], body);
+
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+
+        let mut consts = 0;
+        let mut permutes = 0;
+        let mut returned_ty = None;
+        for o in ctx.walk_block(body) {
+            let n = ctx.op(o).name.clone();
+            if n == OpName::new("VPU", "PermuteCast") {
+                permutes += 1;
+            }
+            if n == OpName::new("const", "Declare") {
+                consts += 1;
+                let bytes = ctx
+                    .get_attr(o, "content_bytes")
+                    .and_then(|a| a.as_byte_arc())
+                    .unwrap();
+                assert_eq!(&bytes[..], &payload[..], "the window is unchanged");
+            }
+            if n == OpName::new("func", "return") {
+                let v = ctx.op(o).operands[0];
+                returned_ty = Some(ctx.value(v).ty.clone());
+            }
+        }
+        assert_eq!(permutes, 0, "the PermuteCast folded");
+        assert_eq!(consts, 1, "the base const is DCEd, ONE folded const stays");
+        let ty = returned_ty.expect("the return");
+        assert_eq!(ty.order, nhwc, "the folded const carries the cast's order");
+        assert_eq!(ty.shape.raw(), vec![1, 65536, 1, 1]);
+    }
+
+    /// The NON-trivial permutation declines (the data-moving class the
+    /// substrate keeps unfolded — the m4-judgment boundary): a perm
+    /// that reorders two non-unit dims moves bytes, so the fold's
+    /// no-data-movement premise fails and the op survives.
+    #[test]
+    fn nontrivial_permute_cast_over_const_survives() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+        fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
+            NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::DDR)
+        }
+        let nchw = DimsOrder::from_permutation(&[
+            crate::vpux::ir::types::Dim(0),
+            crate::vpux::ir::types::Dim(1),
+            crate::vpux::ir::types::Dim(2),
+            crate::vpux::ir::types::Dim(3),
+        ])
+        .unwrap();
+        // the perm moving d1 (size 3) before d0 (size 2): non-trivial
+        let swapped = DimsOrder::from_permutation(&[
+            crate::vpux::ir::types::Dim(1),
+            crate::vpux::ir::types::Dim(0),
+            crate::vpux::ir::types::Dim(2),
+            crate::vpux::ir::types::Dim(3),
+        ])
+        .unwrap();
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let payload: Vec<u8> = (0..6usize).flat_map(|i| (i as u16).to_le_bytes()).collect();
+        let mut b = OpBuilder::new(&mut ctx);
+        let cst = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![f16(vec![2, 3, 1, 1], nchw)],
+            body,
+        );
+        b.ctx()
+            .set_attr(cst, "content_bytes", Attribute::Bytes(payload.into()));
+        let cstv = b.ctx().op(cst).results[0];
+        let pc = b.create(
+            OpName::new("VPU", "PermuteCast"),
+            vec![cstv],
+            vec![f16(vec![2, 3, 1, 1], swapped)],
+            body,
+        );
+        b.ctx()
+            .set_attr(pc, "mem_perm", Attribute::Opaque("[1, 0, 2, 3]".into()));
+        b.ctx()
+            .set_attr(pc, "dst_order", Attribute::Opaque("[1, 0, 2, 3]".into()));
+        let pcv = b.ctx().op(pc).results[0];
+        b.create(OpName::new("func", "return"), vec![pcv], vec![], body);
+
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+
+        let permutes: Vec<_> = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).name == OpName::new("VPU", "PermuteCast"))
+            .collect();
+        assert_eq!(permutes.len(), 1, "the non-trivial perm keeps the op");
+    }
+
+    /// The BT-54 chain dissolution (the round's product pin): const →
+    /// PermuteCast → SubView collapses onto ONE window const — the
+    /// PermuteCast folds first (the trivial re-type), then the SubView
+    /// folds over the folded const (subview.cpp:451-458), the greedy
+    /// driver's fixpoint ordering the reference's own canonicalizer
+    /// runs.
+    #[test]
+    fn const_permute_cast_subview_chain_collapses() {
+        use crate::vpux::ir::types::{DimsOrder, ElemType, MemoryKind, NdType, Shape};
+        fn f16(shape: Vec<i64>, order: DimsOrder) -> NdType {
+            NdType::new(Shape(shape), order, ElemType::F16, MemoryKind::DDR)
+        }
+        let nchw = DimsOrder::from_permutation(&[
+            crate::vpux::ir::types::Dim(0),
+            crate::vpux::ir::types::Dim(1),
+            crate::vpux::ir::types::Dim(2),
+            crate::vpux::ir::types::Dim(3),
+        ])
+        .unwrap();
+        let nhwc = DimsOrder::from_permutation(&[
+            crate::vpux::ir::types::Dim(0),
+            crate::vpux::ir::types::Dim(2),
+            crate::vpux::ir::types::Dim(3),
+            crate::vpux::ir::types::Dim(1),
+        ])
+        .unwrap();
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let mut b = OpBuilder::new(&mut ctx);
+        let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+        let payload: Vec<u8> = (0..65536usize)
+            .flat_map(|i| (i as u16).to_le_bytes())
+            .collect();
+        let mut b = OpBuilder::new(&mut ctx);
+        let cst = b.create(
+            OpName::new("const", "Declare"),
+            vec![],
+            vec![f16(vec![1, 65536, 1, 1], nchw)],
+            body,
+        );
+        b.ctx().set_attr(
+            cst,
+            "content_bytes",
+            Attribute::Bytes(payload.clone().into()),
+        );
+        let cstv = b.ctx().op(cst).results[0];
+        let pc = b.create(
+            OpName::new("VPU", "PermuteCast"),
+            vec![cstv],
+            vec![f16(vec![1, 65536, 1, 1], nhwc)],
+            body,
+        );
+        b.ctx()
+            .set_attr(pc, "mem_perm", Attribute::Opaque("NHWC".into()));
+        b.ctx()
+            .set_attr(pc, "dst_order", Attribute::Opaque("NHWC".into()));
+        let pcv = b.ctx().op(pc).results[0];
+        let sv = b.create(
+            OpName::new("VPUIP", "SubView"),
+            vec![pcv],
+            vec![f16(vec![1, 13120, 1, 1], nhwc)],
+            body,
+        );
+        b.ctx()
+            .set_attr(sv, "static_offsets", Attribute::IntArray(vec![0, 0, 0, 0]));
+        b.ctx().set_attr(
+            sv,
+            "static_sizes",
+            Attribute::IntArray(vec![1, 13120, 1, 1]),
+        );
+        let svv = b.ctx().op(sv).results[0];
+        b.create(OpName::new("func", "return"), vec![svv], vec![], body);
+
+        CanonicalizerPass
+            .run(&mut ctx, &PassContext::default())
+            .unwrap();
+
+        let mut consts = 0;
+        for o in ctx.walk_block(body) {
+            let n = ctx.op(o).name.clone();
+            assert_ne!(n, OpName::new("VPU", "PermuteCast"), "the cast folded");
+            assert_ne!(n, OpName::new("VPUIP", "SubView"), "the subview folded");
+            if n == OpName::new("const", "Declare") {
+                consts += 1;
+                let ty = ctx.value(ctx.op(o).results[0]).ty.clone();
+                assert_eq!(ty.shape.raw(), vec![1, 13120, 1, 1], "the window const");
+                assert_eq!(ty.order, nhwc, "the window carries the cast's order");
+                let bytes = ctx
+                    .get_attr(o, "content_bytes")
+                    .and_then(|a| a.as_byte_arc())
+                    .unwrap();
+                assert_eq!(&bytes[..], &payload[..13120 * 2], "the window bytes");
+            }
+        }
+        assert_eq!(consts, 1, "ONE window const, the base DCEd");
     }
 }
