@@ -53,7 +53,7 @@ use crate::vpux::passes::{Pass, PassContext, PassError};
 /// 438->439 diff: only shapecast_expand/shapecast_out/expand_out locs).
 pub const ADJUST_INPUT_SHAPE_GAPS: &[&str] = &[
     "ExpandGroupConvRewriter (:733-808 — no IE.GroupConvolution on the corpus)",
-    "ExpandPermuteQuantizeRewriter / AdjustPermuteQuantizeRewriter (:1209-1457 — PQ 0 at this position)",
+    "AdjustPermuteQuantizeRewriter (:1386-1446 — the W/H-limit arm: only fires when exactly one of the output H/W exceeds VPU_DIMENSION_LIMIT, after NCEPermuteOp::isSupported(checkChannelAlignment=true) already passed; the LFM prefill lm_head PQ declines at the both-within-limits gate)",
     "ExpandPoolingRewriter / ExpandSingleChannelPoolingRewriter (:810-1206 — no pool wraps)",
     "AdjustBatchedMultiplyShapeRewriter / AdjustBatchedAddShapeRewriter (:1459-1720 — no batched forms)",
     "EltwiseShapeRewriter<Add> (:1722-1903, the x20 greedy tail — no op added in the 438->439 diff)",
@@ -800,6 +800,126 @@ impl RewritePattern for ExpandEltwiseRewriter {
     }
 }
 
+/// :1209-1330 `ExpandPermuteQuantizePattern` — the PQ subclass: only
+/// `init` is overridden (the orders/pads gates, the single width-only
+/// input Expand, the width-aligned expanded shape
+/// [N, C, IH*IW/alignment, alignment]); `opCostReduced` and `rewrite`
+/// are the ExpandEltwisePattern base's (the single-input PQ case skips
+/// the non-expand/const/GroupConv arms of the base body).
+struct ExpandPermuteQuantizeRewriter;
+
+/// :1241-1251 `checkValidPermuteQuantizeOrders` — NCHW in, NHWC out,
+/// mem_perm == NHWC.
+fn check_valid_permute_quantize_orders(ctx: &IrContext, op: OpId) -> bool {
+    let in_ty = ctx.value(ctx.op(op).operands[0]).ty.clone();
+    let out_ty = ctx.value(ctx.op(op).results[0]).ty.clone();
+    if in_ty.order.canonical_name() != "NCHW" || out_ty.order.canonical_name() != "NHWC" {
+        return false;
+    }
+    // op.getMemPerm() == DimsOrder::NHWC
+    ctx.get_attr(op, "mem_perm")
+        .and_then(|a| {
+            crate::vpux::passes::propagate_mem_permute_through_softmax::parse_order_attr(a)
+        })
+        .map(|o| o.canonical_name() == "NHWC")
+        .unwrap_or(false)
+}
+
+/// :65-79 `checkValidPermuteQuantizePads` — no positive pads.
+fn check_valid_permute_quantize_pads(ctx: &IrContext, op: OpId) -> bool {
+    let zero = |name: &str| {
+        ctx.get_attr(op, name)
+            .and_then(|a| a.as_int_array())
+            .map(|v| v.iter().all(|&p| p == 0))
+            .unwrap_or(true)
+    };
+    zero("pads_begin") && zero("pads_end")
+}
+
+/// :1253-1293 `ExpandPermuteQuantizePattern::init` — the match.
+fn expand_permute_quantize_init(ctx: &IrContext, op: OpId) -> Option<ExpandEltwiseMatch> {
+    if ctx.op(op).name != OpName::new("IE", "PermuteQuantize") {
+        return None;
+    }
+    if !check_valid_permute_quantize_orders(ctx, op) {
+        return None;
+    }
+    // match input expand — pads end non-zero only on W
+    let operand = ctx.op(op).operands[0];
+    let expand = ctx.defining_op(operand)?;
+    if ctx.op(expand).name != OpName::new("IE", "Expand") {
+        return None;
+    }
+    let pads_end = ctx
+        .get_attr(expand, "pads_end")
+        .and_then(|a| a.as_int_array())
+        .map(|v| v.to_vec())
+        .unwrap_or_default();
+    if pads_end.len() != 4 || pads_end[0] != 0 || pads_end[1] != 0 || pads_end[2] != 0 {
+        return None;
+    }
+    // match output slices or non-slices (the classification only)
+    let result = ctx.op(op).results[0];
+    let mut non_slice_outputs: Vec<OpId> = Vec::new();
+    for u in &ctx.value(result).uses {
+        if ctx.op(u.op).name != OpName::new("IE", "Slice") {
+            non_slice_outputs.push(u.op);
+        }
+    }
+    // the unexpanded shape — the Expand input's
+    let unexpanded_shape = ctx
+        .value(ctx.op(expand).operands[0])
+        .ty
+        .shape
+        .raw()
+        .to_vec();
+    // getWidthAlignedExpandedShape (:1256-1293)
+    if !check_valid_permute_quantize_pads(ctx, op) || unexpanded_shape.len() != 4 {
+        return None;
+    }
+    let alignment =
+        crate::vpux::dialect::layout_info::nce::get_alignment(&ctx.value(operand).ty.elem_type);
+    let (ih, iw) = (unexpanded_shape[2], unexpanded_shape[3]);
+    if ih * iw % alignment != 0 {
+        return None;
+    }
+    let new_expanded_shape = vec![
+        unexpanded_shape[0],
+        unexpanded_shape[1],
+        ih * iw / alignment,
+        alignment,
+    ];
+    Some(ExpandEltwiseMatch {
+        expand_inputs: vec![expand],
+        non_expand_inputs: vec![],
+        const_inputs: vec![],
+        non_slice_outputs,
+        unexpanded_shape,
+        new_expanded_shape,
+    })
+}
+
+impl RewritePattern for ExpandPermuteQuantizeRewriter {
+    fn name(&self) -> &'static str {
+        "ExpandPermuteQuantizeRewriter"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/adjust_input_shape.cpp:1209-1330"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "PermuteQuantize"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        let Some(m) = expand_permute_quantize_init(rw.ctx, op) else {
+            return Ok(false);
+        };
+        if !op_cost_reduced(rw.ctx, op, &m) {
+            return Ok(false);
+        }
+        expand_eltwise_rewrite(rw, op, &m)
+    }
+}
+
 /// :1722-1903 `EltwiseShapeRewriter<IE::AddOp>` — the closing greedy
 /// sweep (maxIterations x20, :1926-1934). THE MILE-18 (B2) OWNER: the
 /// rope Add's [1,48,1,32] re-expression. SHAPE_OP_BEFORE_NCE —
@@ -964,6 +1084,7 @@ impl Pass for AdjustInputShapePass {
             set.add(Box::new(ExpandEltwiseRewriter {
                 root: OpName::new("IE", "Add"),
             }));
+            set.add(Box::new(ExpandPermuteQuantizeRewriter));
             drivers::collect_ops_and_apply_patterns(module, body, set).map_err(|e| PassError {
                 pass: "IE.adjust-input-shape",
                 message: e,
@@ -1111,6 +1232,101 @@ mod tests {
             .collect();
         assert_eq!(scs.len(), 3);
         let _ = (expand0, expand1, expand_out);
+    }
+
+    /// The LFM prefill lm_head form (round 20): the [274] product —
+    /// Expand([1,2048,4,4] -> [1,2048,4,16], pads end W only) ->
+    /// PermuteQuantize([1,2048,4,16] NCHW->NHWC) -> Slice back — moves
+    /// to the width-aligned ShapeCast domain: SC([1,2048,1,16]) ->
+    /// PQ'@[1,2048,1,16] -> SC([1,2048,4,4]) -> Expand -> Slice.
+    #[test]
+    fn permute_quantize_moves_to_the_width_aligned_domain() {
+        let mut ctx = IrContext::default();
+        let body = body_of(&mut ctx);
+        let pq = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![f16(vec![1, 2048, 4, 4], DimsOrder::NCHW)],
+                body,
+            );
+            b.ctx()
+                .set_attr(x, "auto_broadcast", Attribute::Opaque("NUMPY".into()));
+            let xv = b.ctx().op(x).results[0];
+            let e = b.create(
+                OpName::new("IE", "Expand"),
+                vec![xv],
+                vec![f16(vec![1, 2048, 4, 16], DimsOrder::NCHW)],
+                body,
+            );
+            b.ctx()
+                .set_attr(e, "pads_begin", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(e, "pads_end", Attribute::IntArray(vec![0, 0, 0, 12]));
+            let ev = b.ctx().op(e).results[0];
+            let pq = b.create(
+                OpName::new("IE", "PermuteQuantize"),
+                vec![ev],
+                vec![f16(vec![1, 2048, 4, 16], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx()
+                .set_attr(pq, "dst_order", Attribute::Opaque("NHWC".into()));
+            b.ctx()
+                .set_attr(pq, "mem_perm", Attribute::Opaque("[0, 2, 3, 1]".into()));
+            b.ctx()
+                .set_attr(pq, "dst_elem_type", Attribute::Str("f16".into()));
+            b.ctx()
+                .set_attr(pq, "pads_begin", Attribute::IntArray(vec![0, 0, 0, 0]));
+            b.ctx()
+                .set_attr(pq, "pads_end", Attribute::IntArray(vec![0, 0, 0, 0]));
+            let pv = b.ctx().op(pq).results[0];
+            let slice = b.create(
+                OpName::new("IE", "Slice"),
+                vec![pv],
+                vec![f16(vec![1, 2048, 4, 4], DimsOrder::NHWC)],
+                body,
+            );
+            b.ctx().set_attr(
+                slice,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0]),
+            );
+            b.ctx().set_attr(
+                slice,
+                "static_sizes",
+                Attribute::IntArray(vec![1, 2048, 4, 4]),
+            );
+            let sv = b.ctx().op(slice).results[0];
+            b.create(OpName::new("func", "return"), vec![sv], vec![], body);
+            pq
+        };
+        let mut pass = AdjustInputShapePass;
+        pass.run(&mut ctx, &PassContext::default()).unwrap();
+        // the PQ works at the width-aligned [1,2048,1,16] form
+        assert_eq!(
+            ctx.value(ctx.op(pq).results[0]).ty.shape.raw().to_vec(),
+            vec![1, 2048, 1, 16],
+            "the PermuteQuantize result is retyped to the width-aligned form"
+        );
+        assert_eq!(ctx.value(ctx.op(pq).results[0]).ty.order, DimsOrder::NHWC);
+        // the input chain: ShapeCast([1,2048,1,16]) feeds the PQ
+        let pq_in = ctx.op(pq).operands[0];
+        assert_eq!(ctx.op(ctx.defining_op(pq_in).unwrap()).name.op, "ShapeCast");
+        assert_eq!(
+            ctx.value(pq_in).ty.shape.raw().to_vec(),
+            vec![1, 2048, 1, 16]
+        );
+        // the output chain: SC([1,2048,4,4]) -> Expand -> Slice
+        let sc_out = ctx.value(ctx.op(pq).results[0]).uses[0].op;
+        assert_eq!(ctx.op(sc_out).name.op, "ShapeCast");
+        assert_eq!(
+            ctx.value(ctx.op(sc_out).results[0]).ty.shape.raw().to_vec(),
+            vec![1, 2048, 4, 4]
+        );
+        let expand_out = ctx.value(ctx.op(sc_out).results[0]).uses[0].op;
+        assert_eq!(ctx.op(expand_out).name.op, "Expand");
     }
 
     /// mnist-style no-regression guard: an Add with NO expand inputs

@@ -35,7 +35,7 @@ pub const CONVERT_REORDER_TO_PERMUTE_QUANTIZE_GAPS: &[&str] = &[
 
 /// permute_quantize_utils.cpp:9-29 `isPurePermuteCompatiblePrecision`:
 /// f16→f16, or identical i8 zero-pointed quant types.
-fn is_pure_permute_compatible_precision(
+pub fn is_pure_permute_compatible_precision(
     in_elem: crate::vpux::ir::types::ElemType,
     out_elem: crate::vpux::ir::types::ElemType,
 ) -> bool {
@@ -50,7 +50,7 @@ fn is_pure_permute_compatible_precision(
 }
 
 /// permute_quantize_utils.cpp:182-190 `isShapeCompatibleWithODUPermute`.
-fn is_shape_compatible_with_odu_permute(shape: &[i64], _alignment: i64) -> bool {
+pub fn is_shape_compatible_with_odu_permute(shape: &[i64], _alignment: i64) -> bool {
     if shape.len() != 4 {
         return false;
     }
@@ -63,7 +63,7 @@ fn is_shape_compatible_with_odu_permute(shape: &[i64], _alignment: i64) -> bool 
 }
 
 /// permute_quantize_utils.cpp:192-221 `isODUPermuteEffectiveForShape`.
-fn is_odu_permute_effective_for_shape(shape: &[i64], alignment: i64) -> bool {
+pub fn is_odu_permute_effective_for_shape(shape: &[i64], alignment: i64) -> bool {
     const VPU_DIMENSION_LIMIT: i64 = 8192;
     if !is_shape_compatible_with_odu_permute(shape, 1) {
         return false;
@@ -81,7 +81,7 @@ fn is_odu_permute_effective_for_shape(shape: &[i64], alignment: i64) -> bool {
 }
 
 /// permute_quantize_utils.cpp:96-131 `isLegalReorderLikeToPermuteQuantize`.
-fn is_legal_reorder_like_to_permute_quantize(in_ty: &NdType, out_ty: &NdType) -> bool {
+pub fn is_legal_reorder_like_to_permute_quantize(in_ty: &NdType, out_ty: &NdType) -> bool {
     if in_ty.order.canonical_name() != "NCHW" {
         return false;
     }
@@ -104,7 +104,7 @@ fn is_legal_reorder_like_to_permute_quantize(in_ty: &NdType, out_ty: &NdType) ->
 
 /// permute_quantize_utils.cpp:159-165 `canConvertToNCHWInOrderWithPermuteCast`:
 /// the CNHW-input + CHWN-perm special case.
-fn can_convert_to_nchw_in_order_with_permute_cast(in_ty: &NdType, mem_perm: &[i64]) -> bool {
+pub fn can_convert_to_nchw_in_order_with_permute_cast(in_ty: &NdType, mem_perm: &[i64]) -> bool {
     if in_ty.order.canonical_name() != "CNHW" {
         return false;
     }

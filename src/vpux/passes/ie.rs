@@ -2483,8 +2483,14 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         crate::vpux::passes::mem_permute_processing::ConvertMemPermuteToOpPass,
     )); // :340
     v.push(pass(CanonicalizerPass)); // :341
-                                     // MILE-9 DSIE: the optimize-view-like-ops block SPLIT into its
-                                     // pinned member list (pipelines.cpp:24-28)
+    v.push(pass(CsePass)); // :342 — the MemPermuteProcessing tail CSE (the
+                           // duplicated-op merge: the two sibling PQs of the
+                           // LFM prefill lm_head band fold here)
+    v.push(pass(
+        crate::vpux::passes::uniquify_similar_ops::UniquifySimilarOpsPass,
+    )); // :343
+        // MILE-9 DSIE: the optimize-view-like-ops block SPLIT into its
+        // pinned member list (pipelines.cpp:24-28)
     v.push(pass(
         crate::vpux::passes::remove_view_like_ops_chain::RemoveViewLikeOpsChainPass,
     )); // :25 — MILE-9 DSIE: TRANSLATED (ViewLikeOpsChainRewriter — the
@@ -2498,25 +2504,42 @@ pub fn build_ie_pipeline_40xx(options: &IEPipelineOptions) -> Vec<IEPipelineEntr
         "IE.optimize-slice-op",
         "dialect/IE/transforms/pipelines.cpp:48-57",
     ));
-    v.push(gap(
-        "IE.dimension-alignment",
-        "dialect/IE/transforms/pipelines.cpp:33-44 (AlignDimensionsForDPU, AdjustInputShape-2nd site, canonicalizer, THE 3RD propagate-affine-reshape site :39, OptimizeSliceExpand, canonicalizer)",
-    ));
-    // NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 —
-    // arch40xx::buildFinalTransformationPipeline (after DimensionAlignment,
-    // before the Shave configs / ConvertIEToVPUNCE). LFM ROUND 37: the
-    // FIRST member TRANSLATED — the ODU-permute adaptor that re-stamps
-    // the 1-dim-carrying outputs of the LayerWithPermuteInterface ops
-    // (Convolution/GroupConvolution/TransposedConvolution/MaxPool/
-    // AvgPool/Add/Interpolate — the arch37xx table the 40XX registry
-    // reuses, NPU40XX/interfaces_registry.cpp:45-46) to the ODU's
-    // better-read order + a restoring PermuteCast: the LFM's 20
-    // conv-state MaxPools ([1,2048,3,1] NCHW out, W=1 → NWCH) are the
-    // blob's odu_cfg configurePermuteMode residue class (a) — the r36
-    // round's 2-section remainder. The SDPA MaxPools decline at the
-    // 1-dims gate, the pools/convs/adds at in==out; the corpus chains
-    // never reach this member (their pinned stage lists end at
-    // convert-mem-permute-to-op).
+    // DimensionAlignment (:33-44) — the sub-pipeline SPLIT into its
+    // pinned member list. LFM ROUND 20: the first TWO members
+    // TRANSLATED (the band's proven fires — the lm_head PQ's route to
+    // the [1,2048,1,16] NCE-convertible form: [274] pads the PQ, [275]
+    // moves it to the ShapeCast domain, [278] cancels the padded
+    // round-trip); the LogSoftmax half of the first member is the
+    // recorded gap (no IE.LogSoftmax on the LFM graph).
+    v.push(pass(
+        crate::vpux::passes::align_dimensions_for_dpu::AlignDimensionsForDPUPass,
+    )); // :36
+    v.push(pass(
+        crate::vpux::passes::adjust_input_shape::AdjustInputShapePass,
+    )); // :37 — the SECOND site
+    v.push(pass(CanonicalizerPass)); // :38
+    v.push(pass(
+        crate::vpux::passes::propagate_affine_reshape::PropagateAffineReshapePass,
+    )); // :39 — THE 3RD SITE
+    v.push(pass(
+        crate::vpux::passes::optimize_slice_expand::OptimizeSliceExpandPass,
+    )); // :40 — THE 3RD SITE
+    v.push(pass(CanonicalizerPass)); // :41
+                                     // NPU40XX/dialect/IE/transforms/pipelines.cpp:121-140 —
+                                     // arch40xx::buildFinalTransformationPipeline (after DimensionAlignment,
+                                     // before the Shave configs / ConvertIEToVPUNCE). LFM ROUND 37: the
+                                     // FIRST member TRANSLATED — the ODU-permute adaptor that re-stamps
+                                     // the 1-dim-carrying outputs of the LayerWithPermuteInterface ops
+                                     // (Convolution/GroupConvolution/TransposedConvolution/MaxPool/
+                                     // AvgPool/Add/Interpolate — the arch37xx table the 40XX registry
+                                     // reuses, NPU40XX/interfaces_registry.cpp:45-46) to the ODU's
+                                     // better-read order + a restoring PermuteCast: the LFM's 20
+                                     // conv-state MaxPools ([1,2048,3,1] NCHW out, W=1 → NWCH) are the
+                                     // blob's odu_cfg configurePermuteMode residue class (a) — the r36
+                                     // round's 2-section remainder. The SDPA MaxPools decline at the
+                                     // 1-dims gate, the pools/convs/adds at in==out; the corpus chains
+                                     // never reach this member (their pinned stage lists end at
+                                     // convert-mem-permute-to-op).
     v.push(pass(
         crate::vpux::passes::adapt_odu_permute::AdaptODUPermutePass,
     )); // buildFinalTransformationPipeline:122

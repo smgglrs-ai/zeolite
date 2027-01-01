@@ -101,7 +101,6 @@ pub const MEM_PERMUTE_PROCESSING_GAPS: &[&str] = &[
 ];
 
 pub const CONVERT_MEM_PERMUTE_TO_OP_GAPS: &[&str] = &[
-    "ConvertMemPermuteToPermuteQuantize (convert_mem_permute_to_op.cpp:456-546 — the wave-1 pattern; PQ 0 enters member 292 on the corpus)",
     "ConvertMemPermuteWithShapeCast (:272-325) and ConvertMemPermuteWithExpand (:361-436) rewrite bodies — both decline on the corpus at their leading already-legal/per-axis gates after WithPermuteCast wraps the 2 pv MPs (the dump-proven route); their deep arms (the PermuteDMA benefit check :306-311, the NCWH/NWCH expand heuristics :383-405) are unreached",
 ];
 
@@ -1185,13 +1184,165 @@ impl RewritePattern for ConvertMemPermuteToMaxPool {
     }
 }
 
+/// convert_mem_permute_to_op.cpp:433-540
+/// `ConvertMemPermuteToPermuteQuantize` — the wave-1 pattern: a
+/// Reorder-like MemPermute (NCHW->NHWC, NHWC mem_perm, identical
+/// H*W-aligned shapes) becomes a PermuteQuantize, with the optional
+/// CNHW->NCHW in-PermuteCast and the NHWC-retype out-PermuteCast the
+/// canConvertToNCHWInOrderWithPermuteCast arm requires.
+struct ConvertMemPermuteToPermuteQuantize;
+
+impl RewritePattern for ConvertMemPermuteToPermuteQuantize {
+    fn name(&self) -> &'static str {
+        "ConvertMemPermuteToPermuteQuantize"
+    }
+    fn reference(&self) -> &'static str {
+        "dialect/IE/transforms/passes/convert_mem_permute_to_op.cpp:433-540"
+    }
+    fn root_op(&self) -> Option<OpName> {
+        Some(OpName::new("IE", "MemPermute"))
+    }
+    fn match_and_rewrite(&self, op: OpId, rw: &mut PatternRewriter) -> Result<bool, String> {
+        if rw.ctx.op(op).name != OpName::new("IE", "MemPermute") {
+            return Ok(false);
+        }
+        let input = rw.ctx.op(op).operands[0];
+        let mut in_ty = rw.ctx.value(input).ty.clone();
+        let mut out_ty = rw.ctx.value(rw.ctx.op(op).results[0]).ty.clone();
+        let in_order = in_ty.order;
+        // origOp.getMemPerm()
+        let orig_mem_perm = mem_permute_mem_perm(rw.ctx, op)
+            .ok_or("ConvertMemPermuteToPermuteQuantize: no mem_perm")?;
+        let mut mem_perm = orig_mem_perm;
+        let mut in_permute_cast_required = false;
+        let mut out_permute_cast_required = false;
+        // :447-460 — the CNHW-input + CHWN-perm special case: retype the
+        // input to NCHW, the perm to the canonical NCHW->NHWC one, and
+        // maybe the output to NHWC at the input's shape
+        if crate::vpux::passes::convert_reorder_to_permute_quantize::can_convert_to_nchw_in_order_with_permute_cast(
+            &in_ty,
+            &ie::get_permutation_from_orders(&DimsOrder::from_num_dims(4), &mem_perm),
+        ) {
+            in_ty.order = DimsOrder::NCHW;
+            mem_perm = DimsOrder::NHWC;
+            in_permute_cast_required = true;
+            if out_ty.order.canonical_name() != "NHWC" {
+                out_ty.order = DimsOrder::NHWC;
+                out_ty.shape = crate::vpux::ir::types::Shape(in_ty.shape.raw().to_vec());
+                out_permute_cast_required = true;
+            }
+        }
+        // :462-489 — isLegalReorderOp
+        let alignment = crate::vpux::dialect::layout_info::nce::get_alignment(&in_ty.elem_type);
+        let legal = crate::vpux::passes::convert_reorder_to_permute_quantize::is_legal_reorder_like_to_permute_quantize(
+            &in_ty, &out_ty,
+        ) && mem_perm.canonical_name() == "NHWC"
+            && in_ty.shape.raw() == out_ty.shape.raw()
+            && in_ty.shape.raw()[2] * in_ty.shape.raw()[3] % alignment == 0;
+        if !legal {
+            return Ok(false);
+        }
+        // :491-507 — the optional input PermuteCast to NCHW
+        let mut cur_input = input;
+        if in_permute_cast_required {
+            let in_mem_perm = ie::get_permutation_from_orders(&in_order, &DimsOrder::NCHW);
+            let perm_dims: Vec<crate::vpux::ir::types::Dim> = in_mem_perm
+                .iter()
+                .map(|&n| crate::vpux::ir::types::Dim(n))
+                .collect();
+            let pc = ie::create_permute_cast(
+                rw.ctx,
+                crate::vpux::ir::InsertPos::Before(op),
+                &ie::append_loc(rw.ctx, op, "PermuteCast"),
+                input,
+                DimsOrder::NCHW,
+                DimsOrder::from_permutation(&perm_dims).unwrap_or(DimsOrder::from_num_dims(4)),
+            )
+            .map_err(|e| e)?;
+            cur_input = rw.ctx.op(pc).results[0];
+        }
+        // :509-516 — the PermuteQuantize at the (possibly retyped)
+        // output form
+        let pq_loc = ie::take_op_loc(rw.ctx, op, "PermuteQuantize");
+        let pq = rw.create_before(
+            op,
+            OpName::new("IE", "PermuteQuantize"),
+            vec![cur_input],
+            vec![out_ty.clone()],
+        );
+        rw.ctx.op_mut(pq).loc = Some(pq_loc);
+        rw.ctx.set_attr(
+            pq,
+            "dst_order",
+            Attribute::Opaque(ie::order_attr_str(&DimsOrder::NHWC)),
+        );
+        rw.ctx.set_attr(
+            pq,
+            "mem_perm",
+            Attribute::Opaque(format!(
+                "[{}]",
+                mem_perm
+                    .to_permutation()
+                    .iter()
+                    .map(|d| d.0.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        );
+        rw.ctx.set_attr(
+            pq,
+            "dst_elem_type",
+            Attribute::Str(out_ty.elem_type.name().to_string()),
+        );
+        let zeros = vec![0i64; out_ty.shape.raw().len()];
+        rw.ctx
+            .set_attr(pq, "pads_begin", Attribute::IntArray(zeros.clone()));
+        rw.ctx.set_attr(pq, "pads_end", Attribute::IntArray(zeros));
+        // :518-533 — the optional output PermuteCast back to the
+        // MemPermute's own dst order
+        if out_permute_cast_required {
+            let dst_order = mem_permute_dst_order(rw.ctx, op)
+                .ok_or("ConvertMemPermuteToPermuteQuantize: no dst_order")?;
+            let out_pc = {
+                let ty = {
+                    let mut t = out_ty.clone();
+                    t.order = dst_order;
+                    t
+                };
+                let o = rw.create_before(
+                    op,
+                    ie::PERMUTE_CAST(),
+                    vec![rw.ctx.op(pq).results[0]],
+                    vec![ty],
+                );
+                rw.ctx.op_mut(o).loc = rw.ctx.op(op).loc.clone();
+                rw.ctx.set_attr(
+                    o,
+                    "dst_order",
+                    Attribute::Opaque(ie::order_attr_str(&dst_order)),
+                );
+                rw.ctx.set_attr(
+                    o,
+                    "mem_perm",
+                    Attribute::Opaque(ie::order_attr_str(&DimsOrder::from_num_dims(4))),
+                );
+                rw.ctx.op(o).results[0]
+            };
+            rw.replace_op(op, &[out_pc]);
+        } else {
+            rw.replace_op(op, &[rw.ctx.op(pq).results[0]]);
+        }
+        Ok(true)
+    }
+}
+
 /// convert_mem_permute_to_op.cpp:562-589 — the pass: the
-/// PermuteQuantize-first wave (corpus PQ 0 — the recorded scoped gap),
-/// then the pool wave with the reference's benefit order
-/// (WithPermuteCast > WithShapeCast > WithExpand > ToMaxPool; the two
-/// middle arms decline on the corpus at their already-legal gates once
-/// WithPermuteCast has wrapped the MPs — their deep arms are the
-/// recorded scoped gaps, see CONVERT_MEM_PERMUTE_TO_OP_GAPS).
+/// PermuteQuantize-first wave, then the pool wave with the reference's
+/// benefit order (WithPermuteCast > WithShapeCast > WithExpand >
+/// ToMaxPool; the two middle arms decline on the corpus at their
+/// already-legal gates once WithPermuteCast has wrapped the MPs — their
+/// deep arms are the recorded scoped gaps, see
+/// CONVERT_MEM_PERMUTE_TO_OP_GAPS).
 pub struct ConvertMemPermuteToOpPass;
 
 impl Pass for ConvertMemPermuteToOpPass {
@@ -1203,6 +1354,14 @@ impl Pass for ConvertMemPermuteToOpPass {
     }
     fn run(&mut self, module: &mut IrContext, _ctx: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(module) {
+            // :568-573 — the PermuteQuantize wave first ("As a priority")
+            let mut pq_set = PatternSet::new();
+            pq_set.add(Box::new(ConvertMemPermuteToPermuteQuantize));
+            drivers::apply_patterns_greedily(module, body, pq_set, 10).map_err(|e| PassError {
+                pass: self.name(),
+                message: e,
+            })?;
+            // :580-589 — the pool wave (the benefit order)
             let mut set = PatternSet::new();
             set.add(Box::new(ConvertMemPermuteWithPermuteCast));
             set.add(Box::new(ConvertMemPermuteToMaxPool));
@@ -1450,5 +1609,71 @@ mod tests {
             ctx.value(ctx.op(last).results[0]).ty.shape.raw(),
             &[64, 8, 1, 1]
         );
+    }
+
+    /// The LFM prefill lm_head sibling form (round 20): a
+    /// [1,2048,4,4] NCHW->NHWC MemPermute (the ReduceSum input reorder)
+    /// converts to a PermuteQuantize in the wave-1 sweep — the
+    /// duplicated-PQ class the :342 CSE then folds.
+    #[test]
+    fn reorder_like_mem_permute_becomes_permute_quantize() {
+        let mut ctx = IrContext::default();
+        let body = build_func(&mut ctx);
+        let mp = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let x = b.create(
+                OpName::new("IE", "Add"),
+                vec![],
+                vec![ty(vec![1, 2048, 4, 4], "NCHW")],
+                body,
+            );
+            b.ctx()
+                .set_attr(x, "auto_broadcast", Attribute::Opaque("NUMPY".into()));
+            let xv = b.ctx().op(x).results[0];
+            let mp = b.create(
+                OpName::new("IE", "MemPermute"),
+                vec![xv],
+                vec![ty(vec![1, 2048, 4, 4], "NHWC")],
+                body,
+            );
+            b.ctx()
+                .set_attr(mp, "dst_order", Attribute::Opaque("NHWC".into()));
+            b.ctx()
+                .set_attr(mp, "mem_perm", Attribute::Opaque("[0, 2, 3, 1]".into()));
+            let mv = b.ctx().op(mp).results[0];
+            b.create(OpName::new("func", "return"), vec![mv], vec![], body);
+            mp
+        };
+        let _ = mp;
+        let mut pass = ConvertMemPermuteToOpPass;
+        pass.run(&mut ctx, &PassContext::default()).unwrap();
+        // the MemPermute is gone; a PermuteQuantize carries the band
+        let mut saw_mp = false;
+        let mut saw_pq = false;
+        for op in ctx.walk_block(body) {
+            if ctx.op(op).name == OpName::new("IE", "MemPermute") {
+                saw_mp = true;
+            }
+        }
+        assert!(!saw_mp, "the MemPermute is consumed");
+        for op in ctx.walk_block(body) {
+            if ctx.op(op).name == OpName::new("IE", "PermuteQuantize") {
+                saw_pq = true;
+                assert_eq!(
+                    ctx.value(ctx.op(op).results[0]).ty.shape.raw().to_vec(),
+                    vec![1, 2048, 4, 4]
+                );
+                assert_eq!(
+                    ctx.value(ctx.op(op).results[0]).ty.order.to_permutation()[3],
+                    crate::vpux::ir::types::Dim(1)
+                );
+                assert_eq!(
+                    ctx.get_attr(op, "mem_perm"),
+                    Some(&Attribute::Opaque("[0, 2, 3, 1]".into())),
+                    "the mem_perm keeps the array spelling the [227]-created PQs carry"
+                );
+            }
+        }
+        assert!(saw_pq);
     }
 }

@@ -1380,7 +1380,14 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // rounds repeated the r6/r8 class — the lib suite + the walls left
     // this pin stale for the CI census to catch; IE-pipeline-touching
     // rounds must run this test in their battery.
-    assert_eq!(translated, 164, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // LFM ROUND 20: + the MemPermuteProcessing tail (:342 mlir.cse +
+    // :343 uniquify-similar-ops — the duplicated-PQ merge the prefill
+    // lm_head band rides) and the DimensionAlignment split (:36-41 —
+    // align-dimensions-for-dpu TRANSLATED, the second adjust-input-shape
+    // + 3rd propagate-affine-reshape/OptimizeSliceExpand sites, the two
+    // canonicalizers; the [1,2048,4,4] PQ's route to the NCE-convertible
+    // [1,2048,1,16] ShapeCast domain) = 172.
+    assert_eq!(translated, 172, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
