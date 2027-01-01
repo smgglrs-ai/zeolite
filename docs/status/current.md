@@ -1,5 +1,47 @@
 # zeolite status
 
+## 2027-01-01c — the LLM Compressor campaign rung 1.5 item 1 (#1): the
+## prefill-blob convention round — the const extraction landed, the +4-shift
+## class refuted, the boundary redirected to the blob's conv-path defect
+
+The rung-1.5 ranked item executed. **The extraction**
+(`scripts/lfm-pf-const-extract.py` — the DMA-relocation const-pool reader,
+the blob's own map): INTERNAL_CONSTANT_146 = `0xd5000`, 9,216 B,
+**arange(0,1152) si64** (the Range op's i64 output; the dump's si32 view is
+its low words) — the gather it feeds is a runtime **IDENTITY** (pad-after
+`[mask | zeros(1136)]`, `gathered = mask`); INTERNAL_CONSTANT_141 =
+`0x100fb3c0`, 18,432 B, **the exact IR LessEqual** (`le[r][j] = j ≤ 1136+r`,
+zeros exactly `[1137+r, 1151]`); INTERNAL_CONSTANT_140 = the 1-B scalar-1
+splat at `0x100fb380` whose 64-B pool alignment shifts any run-start read
+of 141 by 64 columns — the "+4-slot shift" signature class, **refuted**.
+**The convention pinned — negatively**: the right-anchored staging (the
+probe's existing form) is the correct one (CPU 0.9998 vs the stateful
+truth at both the 6-token and full-16 chunks) and the blob's mask response
+matches the identity model exactly (band-sensitive, zero-past-insensitive,
+popcount-equivalent outside the band: left-6 ≡ 1082-6 at 0.3576 both).
+**The boundary redirected**: with the mask exonerated (the first attention
+layer's K is BIT-IDENTICAL across mask forms), the blob's divergence
+(same staging: CPU 0.9998 vs NPU 0.3604) is a **mask-independent,
+compiler-build-independent conv-path left-edge defect** — the first ~2
+rows after any zero-valued conv-input region (the cold state boundary or
+the conv-gate 0→1 transition) corrupt with a kernel-3 decay (L0-K corr
+0.20/0.60), compounding through the conv states (0.97 → 0.47 by conv6);
+the logits ceiling across every protocol: 0.36 partial / 0.58 all-ones /
+0.71 full-16 / 0.51 32-token-all-full / 0.55 145-token corpus. The
+release-wheel recompile (lfm-pf.r2.blob, `203b8948…`, 20.7 s) is
+bit-identical in behavior to the dev-build r1 oracle — the defect is the
+export graph's NPU lowering, not a convention. **The smoke**: parity
+BIT-IDENTICAL, interleave isolated, context-limit clean (3 mechanical
+arms GREEN); the two greedy arms stay BLOCKED on the conv defect — fail
+closed, the staging space exhausted (12 mask forms + full-chunk +
+warm-tail + BOS-prefix protocols; the probe's `--pf-mask`/`--dump-state`
+instruments landed). Gates: vpux_gate_check 7/3-ignored (corpus sha
+EXACT), fmt/clippy clean (CI form), the qwen/ds walls re-run. **The
+next-decision**: the zeolite-side prefill compile arc is now THE unlock
+(the reference compiler's conv defect bypassed entirely); the conv-defect
+hunt inside the reference blob is the bounded alternative. Full record:
+zeolite#1 (this round's comment).
+
 ## 2027-01-01b — the LLM Compressor campaign rung 1.5 (#1): the prefill
 ## leg — MoveThroughSlice closed, the ladder mapped three arms deep with
 ## the reference oracle frozen, the two-blob probe runs end-to-end
