@@ -31,17 +31,19 @@
 //!   the ppe region stays EMPTY and the attrs ride on the task (the
 //!   serialization reads the same fields either way; the region-form
 //!   divergence is recorded for the DPU-task serialization work).
-//! - `addDPUTasks` (:36-124): one DPUTaskOp per DPUWorkloadOp in the
-//!   op's `workloads` region, with the W/H/C out-start/end mapping
-//!   (:99-117 — "as soon as we need workload_x, workload_y,
-//!   workload_z coords"). THE NAMED GAP: the substrate's VPU.NCE ops
-//!   carry NO workloads region (the NCEWorkloadsPipeline member —
-//!   WorkloadsForNCEOps — is untranslated), so ZERO DPU tasks are
-//!   created on the corpus today. The golden m4 carries exactly 1 DPU
-//!   task (task.dpu.variant 224 B); the re-entry is that pipeline
-//!   member (the parallel DPU-composition work feeds the task
-//!   body). The WtOffsetBuilder (:42, weight_table_offset_utils) is
-//!   part of the same gap.
+//! - `addDPUTasks` (:36-124): one DPUTaskOp per workload — the
+//!   substrate's workload form is the VPU op's `workload_*` ATTR set
+//!   (the WorkloadsPipeline member's product, stage28-mnist; the
+//!   reference's DPUWorkload region never rides the substrate), with
+//!   the W/H/C out-start/end mapping (:99-117 — "as soon as we need
+//!   workload_x, workload_y, workload_z coords") or the isNCEPermute
+//!   CHW→HCW re-map (:60-63) when the caller sets the flag. The
+//!   WtOffsetBuilder (:42, weight_table_offset_utils) is the
+//!   DisabledWtOffsetBuilder on every substrate form (a single
+//!   cluster id per task's workloads, and no
+//!   weightTableDataPtr/weightZeroPoints on the split forms) — a
+//!   no-op; the data-pointer/zero-point builders remain unreached
+//!   (no substrate form constructs their operand shapes).
 //!
 //! ## The corpus operand forms (the golden config)
 //!
@@ -218,7 +220,9 @@ fn sparse_group_producer(ctx: &IrContext, mut v: ValueId) -> Option<OpId> {
 
 /// createNCEClusterTask (:243-331) — the op creation over the params.
 /// `ppe_attrs` are copied verbatim from the VPU op (the addPPETask
-/// judgment above); `task_type` is the NCETaskType enum value.
+/// judgment above); `task_type` is the NCETaskType enum value;
+/// `is_nce_permute` is NCEClusterTaskParams::isNCEPermute (:232) —
+/// the addDPUTasks coordinate-word mapping selector.
 #[allow(clippy::too_many_arguments)]
 fn create_nce_cluster_task(
     ctx: &mut IrContext,
@@ -231,6 +235,7 @@ fn create_nce_cluster_task(
     cm_sp_pattern: Option<i64>,
     eltwise_type: Option<i64>,
     is_inplace: Option<bool>,
+    is_nce_permute: bool,
     output_ty: NdType,
 ) -> OpId {
     let (ops, seg) = operands.into_frame();
@@ -318,7 +323,8 @@ fn create_nce_cluster_task(
     // addDPUTasks (nce_cluster_task.cpp:36-124): one DPUTaskOp per
     // workload — the VPU op's workload attrs (the workloads family's
     // product, stage28-mnist) become the task's variant entry, with
-    // the W/H/C out-start/end mapping (:99-117) and the mpe mode.
+    // the W/H/C out-start/end mapping (:99-117) — or the isNCEPermute
+    // CHW→HCW re-map (:60-63) when the flag is set — and the mpe mode.
     // GQA14: the CorrectNCEWorkloads channel split — one DPUTask per
     // SPLIT workload (the reference's own form: the mask_add expand
     // MaxPool's two 64-channel DPUTasks, the dpu.variant
@@ -375,6 +381,18 @@ fn create_nce_cluster_task(
                         } else {
                             z_off
                         } + if key.ends_with("end") { size - 1 } else { 0 };
+                    }
+                    // addDPUTasks' isNCEPermute arm (:60-63, :65-76):
+                    // the permuter's out/in start/end words are the
+                    // CHW→HCW re-map — {offsets[H], offsets[C],
+                    // offsets[W]}, the SAME re-map over the in
+                    // offsets — not the shared W/H/C form (:99-117)
+                    // the workload attrs store ([W-1, H-1, OC-1]; the
+                    // DPUWorkload's 4-D offsets/sizes never ride the
+                    // substrate). The left-rotation [w, h, c] ->
+                    // [h, c, w] IS that re-map over the stored words.
+                    if is_nce_permute && a.len() == 3 {
+                        a.rotate_left(1);
                     }
                     ctx.set_attr(dpu_task, key, Attribute::IntArray(a));
                 }
@@ -573,6 +591,7 @@ pub fn bufferize_nce_convolution(
         cm_sp_pattern_of(ctx, operands[0]),
         None,
         None,
+        false,
         output_ty,
     );
 
@@ -669,6 +688,7 @@ pub fn bufferize_nce_max_pool(
         None,
         None,
         None,
+        false,
         output_ty,
     );
     assert_no_workloads(ctx, op)?;
@@ -738,6 +758,7 @@ pub fn bufferize_nce_eltwise(
             ctx.get_attr(op, "is_inplace"),
             Some(Attribute::Bool(true))
         )),
+        false,
         output_ty,
     );
     assert_no_workloads(ctx, op)?;
@@ -900,6 +921,7 @@ pub fn bufferize_nce_average_pool(
         None,
         None,
         None,
+        false,
         output_ty,
     );
     // params.smallKernelOptimization (:623) — the unit prop
@@ -982,6 +1004,7 @@ pub fn bufferize_nce_depth_convolution(
         cm_sp_pattern_of(ctx, operands[0]),
         None,
         None,
+        false,
         output_ty,
     );
     if is_small_kernel_optimization_supported(ctx, op) {
@@ -1065,6 +1088,7 @@ pub fn bufferize_nce_mat_mul(
         cm_sp_pattern_of(ctx, operands[0]),
         None,
         None,
+        false,
         output_ty,
     );
     assert_no_workloads(ctx, op)?;
@@ -1073,10 +1097,12 @@ pub fn bufferize_nce_mat_mul(
 }
 
 /// bufferizeOp(VPU::NCEPermuteOp) (:979-1163) — the Single Tile path
-/// (:1078-1160). LLM-COMPRESSOR RUNG 1.6 — the prefill graph's 21
-/// VPU.NCE.Permute products (the PermuteQuantizeToNCEPermute targets of
-/// IE.convert-reorder-to-permute-quantize), the bufferization
-/// boundary's named stop on the prefill walk.
+/// (:1078-1160). LLM-COMPRESSOR RUNG 1.6 — the prefill graph's 10
+/// conv-band VPU.NCE.Permute products (the PermuteQuantizeToNCEPermute
+/// targets over the AdjustShapeForNCEPermute-expanded [1,16,128,16]
+/// forms), each with its DPU task under addDPUTasks' isNCEPermute
+/// CHW→HCW word re-map (:60-63) — the bufferize arm that replaced the
+/// 198d97f loud guard.
 pub fn bufferize_nce_permute(
     ctx: &mut IrContext,
     op: OpId,
@@ -1242,6 +1268,9 @@ pub fn bufferize_nce_permute(
         None,
         None,
         None,
+        // :1141 — params.isNCEPermute = true: addDPUTasks' CHW→HCW
+        // coordinate-word re-map (:60-63) over the workload attrs
+        true,
         // the task's output type: the WCH/NWCH form (the reference's
         // task result comes from outputs.data's type — the allocated
         // buffer)
@@ -1268,24 +1297,14 @@ pub fn bufferize_nce_permute(
     }
 
     // addDPUTasks(params.workloads, isNCEPermute=true) (:290): the
-    // permuter's DPU-task out-start/end coords are the CHW→HCW re-map
-    // (:60-63 — {offsets[H], offsets[C], offsets[W]}), NOT the W/H/C
-    // form the shared helper stamps (:99-117). No carrier exists
-    // today: the workloads family runs past the DHW tiling stop on
-    // the prefill walk, and the corpus graphs carry no NCE.Permute.
-    // LOUD — never a silently wrong coordinate map.
-    if !ctx.op(op).regions.is_empty() || ctx.get_attr(op, "workload_out_end").is_some() {
-        return Err(PassError {
-            pass: PASS,
-            message: format!(
-                "VPU.NCE.Permute at '{:?}' carries workloads — the isNCEPermute \
-                 DPU-task mapping (bufferize_vpu_nce_ops_interface.cpp:60-63, the \
-                 CHW→HCW out-start/end re-map) is not translated; the shared \
-                 W/H/C mapping (:99-117) would be wrong here",
-                ctx.op(op).loc
-            ),
-        });
-    }
+    // permuter's DPU tasks carry the CHW→HCW re-mapped words —
+    // {offsets[H], offsets[C], offsets[W]} over the workload's
+    // out/in offsets (:60-63, :65-76) — stamped inside the create
+    // call above. The WtOffsetBuilder's maybeSetWeightTableOffsetAttr
+    // (:42, :122) is the DisabledWtOffsetBuilder on this form (one
+    // workload = one cluster id → create(nceOp, false) → the disabled
+    // arm; weightTableDataPtr/weightZeroPoints are null anyway), a
+    // no-op.
 
     // ViewOp Output (:1149-1154)
     // Reshape to NxCxHxW
@@ -1861,12 +1880,16 @@ mod tests {
         assert!(err.message.contains(":983-1076"));
     }
 
-    /// The addDPUTasks(isNCEPermute=true) boundary (:60-63): a
-    /// workload-carrying permuter fails LOUDLY — the shared DPU-task
-    /// mapping (:99-117) would silently mis-map the permuter's
-    /// CHW→HCW coordinates.
+    /// The addDPUTasks(isNCEPermute=true) arm (:60-63, :65-76): a
+    /// workload-carrying permuter stamps its DPU task with the
+    /// CHW→HCW re-mapped words — the walk-STOP form's attrs
+    /// ([15,127,15] = the shared {W,H,C} ends over [1,16,128,16])
+    /// become the reference's own DPUTask words
+    /// {inEnd,outEnd} = [127,15,15] (r16-pf-bufferize.ir:12986 —
+    /// DPUTask {inEnd = [127, 15, 15], inStart = [0, 0, 0], outEnd =
+    /// [127, 15, 15], outStart = [0, 0, 0], CUBOID_16x16}).
     #[test]
-    fn nce_permute_workload_carrying_form_fails_loudly() {
+    fn nce_permute_workloads_stamp_the_hcw_dpu_task_words() {
         let mut ctx = IrContext::default();
         let body = build_func(&mut ctx);
         let arg = ctx.add_block_arg(body, f16(vec![1, 16, 128, 16], DimsOrder::NCHW));
@@ -1884,17 +1907,64 @@ mod tests {
                 &PpeIntAttr::default(),
                 f16(vec![1, 16, 128, 16], DimsOrder::NHWC),
             );
+            // the workloads family's product (the [W-1, H-1, OC-1]
+            // shared-mapping words over the full [1,16,128,16] tile)
+            for (k, v) in [
+                ("workload_out_start", vec![0i64, 0, 0]),
+                ("workload_out_end", vec![15, 127, 15]),
+                ("workload_in_start", vec![0, 0, 0]),
+                ("workload_in_end", vec![15, 127, 15]),
+            ] {
+                b.ctx().set_attr(p, k, Attribute::IntArray(v));
+            }
             b.ctx().set_attr(
                 p,
-                "workload_out_end",
-                Attribute::IntArray(vec![15, 127, 15]),
+                "workload_mpe_mode",
+                Attribute::Int {
+                    value: 3, // CUBOID_16x16
+                    width: 32,
+                },
             );
             let pv = b.ctx().op(p).results[0];
             b.ctx().op_mut(ret).operands.push(pv);
             p
         };
-        let err = bufferize_nce_permute(&mut ctx, perm, &PassContext::default()).unwrap_err();
-        assert!(err.message.contains("isNCEPermute"));
-        assert!(err.message.contains(":60-63"));
+        bufferize_nce_permute(&mut ctx, perm, &PassContext::default()).unwrap();
+        let task = ctx
+            .walk_block(body)
+            .into_iter()
+            .find(|&o| ctx.op(o).name.op == "NCEClusterTask")
+            .expect("the NCEClusterTask");
+        // the task's variants region carries ONE DPUTask
+        let variants = ctx.op(task).regions[0];
+        let block = ctx.regions[variants.0 as usize].blocks[0];
+        let dpu = *ctx
+            .block(block)
+            .ops
+            .iter()
+            .find(|&&o| ctx.op(o).name.op == "DPUTask")
+            .expect("the DPUTask in the variants region");
+        for (key, want) in [
+            ("workload_out_start", vec![0i64, 0, 0]),
+            ("workload_out_end", vec![127, 15, 15]),
+            ("workload_in_start", vec![0, 0, 0]),
+            ("workload_in_end", vec![127, 15, 15]),
+        ] {
+            assert_eq!(
+                ctx.get_attr(dpu, key).and_then(|a| a.as_int_array()),
+                Some(&want[..]),
+                "the {key} words are the CHW→HCW re-map (:60-63)"
+            );
+        }
+        assert_eq!(
+            ctx.get_attr(dpu, "mpe_mode").and_then(|a| a.as_int()),
+            Some(3),
+            "the workload's CUBOID_16x16 rides the DPUTask"
+        );
+        // the permuter is erased; the output view replaces it
+        assert!(!ctx
+            .walk_block(body)
+            .into_iter()
+            .any(|o| ctx.op(o).name.op == "NCE.Permute"));
     }
 }

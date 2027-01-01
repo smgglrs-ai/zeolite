@@ -1,5 +1,76 @@
 # zeolite status
 
+## 2027-01-01f — the LLM Compressor campaign rung 1.6, round 4 (#1):
+## the bufferize leg's coupled pair — the isNCEPermute DPU-task mapping
+## LANDED (the 198d97f guard replaced by the arm), the boundary CROSSED,
+## and the walk's next stop is the marshalling residue's 11 ours-only
+## VPU.PermuteQuantize
+
+The r19 round (the issue-#1 comment carries the record; the evidence
+map `~/.cache/zeolite/refdump/lfm/r19-pf-evidence.md`). The r18
+judgment call named the coupled pair owning the bufferize stop; the
+landing found **item 1 already converged by the r18 tree itself**: the
+"un-expanded [1,16,1,2048]" premise described the pre-r18 state — with
+the NCE.Permute carrier existing, DHW 6's `AdjustShapeForNCEPermute`
+(adjust_for_optimized_layers.cpp:593-670, mile-23) fired (+20
+VPU.ShapeCast at the DHW-6 census delta) and our conv-gate permutes
+carry the reference's own expanded form op-for-op: [1,16,128,16]
+NCHW→NHWC, expandedChannels 16, dstOrder NHWC, the halved-scale PPE
+(NOOP, quant_scale [0.5]) — the walk STOP FORM and the reference's
+r16-pf-dhwexit.ir:12934 agree field-for-field. The mandate's expansion
+gate — AddExplicitPaddingBeforeNCEPermute's `isExplicitPadNeeded`
+(:84) — declines on BOTH sides (every NCE.Permute carries
+expandedChannels == inputChannels; the reference's own dumps carry no
+Concat pads; our DHW 25 passes with zero census delta): the expansion
+the pair needed is AdjustShapeForNCEPermute's W-split, not the C-pad.
+**Item 2 — `addDPUTasks(..., isNCEPermute)` (bufferize_vpu_nce_ops_
+interface.cpp:60-63, :65-76) — TRANSLATED**: `create_nce_cluster_task`
+gains the `is_nce_permute` flag (NCEClusterTaskParams::isNCEPermute
+:232; the seven bufferize callers pass it — the permute true, the
+rest false), and the permuter's DPU-task words are the CHW→HCW re-map
+over the substrate's stored {W,H,C} words — the left-rotation
+[w,h,c]→[h,c,w]. The WtOffsetBuilder is the DisabledWtOffsetBuilder on
+this form (one workload → one cluster id; no weight-table operands) —
+a no-op. The 198d97f loud guard is REPLACED by the arm; the unit test
+`nce_permute_workloads_stamp_the_hcw_dpu_task_words` pins the walk's
+own stop-form attrs ([15,127,15] shared words) to the reference's
+exact DPUTask words ([127,15,15], r16-pf-bufferize.ir:12986).
+**Verified op-for-op in the stopped state**: `ZEOLITE_DSIE_BUFFERIZE_
+DUMP` now also fires on the STOP (the in-order sweep's processed
+prefix — `r19-pf-bufstop.ir`), and the layers.0 sandwich matches the
+reference's SSA-6311..6320 chain op-for-op — ShapeCast → CMX alloc →
+Copy → input ViewOp ([1,16,16,128] NHWC) → NWCH task alloc → the
+NCEClusterTask (in/W/PI = the view, PO = the alloc; ELTWISE, PPE ADD;
+DPUTask start [0,0,0] / end [127,15,15], mpe CUBOID_16x16) → output
+ViewOp → DDR staging alloc+Copy → the ShapeCast restore. **The walk
+(pf-r19a, 44.3 s, 3.69 GB RSS): the isNCEPermute boundary CROSSED** —
+all 10 conv-band NCE.Permutes consumed — and the next stop, verbatim:
+`[OneShotBufferizeVPU2VPUIP] VPU.PermuteQuantize at
+'…layers.0.conv.out_proj/…reorder_in_0.PermuteQuantize' is bufferizable
+in the reference … but its pattern is not translated` — ours-only
+marshalling residue (our DHW-exit census: 11 VPU.PermuteQuantize vs
+the reference's 0; its out_proj reorders are PermuteCast chains and
+its lm_head reorder is the 11th NCE.Permute over the [1,2048,1,16]
+sandwich). Recorded judgment call: translating the SW-layer PQ
+bufferization (bufferize_sw_ops_interface.cpp:486) would codify a form
+the reference's own graph never lowers — a wrong-form emission, worse
+than the loud stop; the owning round is the marshalling convergence
+(the 219..249 band), the r18 residue's named class. BT-23
+OptimizeConvertDMAOp stays behind the new stop — the partial recorded
+again. The blob does NOT emit. **The battery**: vpux_gate_check 7/3
+(corpus sha EXACT); the lib suite 1378/0; fmt + clippy clean in the
+CI form (pinned 1.101.0, the allow-list); the ds IE-exit census wall
+exact (40.06 s); the qwen full-blob wall IDENTICAL (1 passed,
+921.92 s); the LFM decode-chain recompile BYTE-IDENTICAL
+(`1cc0c07a…`, 4:17.6 wall / 4.10 GB RSS, run — not inferred; the arm
+is decode-inert, the decode graph carries no NCE.Permute). The honest residue: the DHW-exit census unchanged (ours
+37,693 vs ref 30,801, 17 type diffs; PermuteQuantize +11 is the new
+boundary's class), the bufferize-exit census gate unreachable until
+the marshalling round, and the reference's
+minimumHardwareExecutionCost stamp (2848, the VPUNN layer-split arm
+our heuristic-form translation omits) recorded as a blob-neutral
+IR-level divergence.
+
 ## 2027-01-01e — the LLM Compressor campaign rung 1.6, the third
 ## marshalling/tail round (#1): the lm_head band's TWO roots + the
 ## NCE.Permute class's two 1:1 gaps — the DHW walk runs COMPLETE (81

@@ -4969,6 +4969,31 @@ fn main() {
                                          DefaultHW-exit state: [{}] {}",
                                         err.pass, err.message
                                     );
+                                    // LFM r19: the stop-state dump — the
+                                    // same ZEOLITE_DSIE_BUFFERIZE_DUMP
+                                    // product as the crossing arm, over
+                                    // the PARTIAL state (the in-order
+                                    // sweep's processed prefix — the
+                                    // crossing-products verification
+                                    // against the reference dump before
+                                    // the boundary's own round).
+                                    if let Ok(path) = std::env::var("ZEOLITE_DSIE_BUFFERIZE_DUMP") {
+                                        let mut out = String::new();
+                                        if let Some(fb) = net_func_block_for_dump(&ctx) {
+                                            ir_dump_block(
+                                                &ctx,
+                                                fb,
+                                                0,
+                                                &mut out,
+                                                &mut Default::default(),
+                                            );
+                                        }
+                                        std::fs::write(&path, out)
+                                            .expect("write the bufferize stop-state IR dump");
+                                        println!(
+                                            "vpux-dsie: bufferize STOP-state IR dump written to {path}"
+                                        );
+                                    }
                                     // the stopping op's form: the first op
                                     // of the named dialect.op, its attrs +
                                     // the operand/result types (the owner
