@@ -1,5 +1,69 @@
 # zeolite status
 
+## 2027-01-01k — the LLM Compressor campaign rung 1.6, round 9 (#1):
+## THE DHW-67 CROSSING + THE BACKEND-TAIL OPENING — CMXConcat's VF arm
+## translated 1:1 (the r23 named boundary), three real roots fixed on
+## the way (the ViewOp mnemonic split, the spilling's missing exec-body
+## block args, the areAnyInputsInPlace spelling), the walk crosses the
+## full 81-member DHW leg + the bufferize + BT-42 FA + the never-reached
+## members 44/45/46/48/49/51/52/53, and the NEW boundary is BT-54
+## ConvertViewOpsToDeclarations — the weights-marshalling divergence's
+## face. The blob does NOT emit.
+
+The r24 round (the issue-#1 comment carries the record; the evidence
+map `~/.cache/zeolite/refdump/lfm/r24-pf-evidence.md`; commits
+`2933470` + `a035de9` + `d1d1146`, not pushed — the orchestrator
+integrates). The reference's own CMXConcat BEFORE/AFTER probes (the
+r24-pf-cmxcat-* pair, this round) pin the products: +34 VPU.Copy over
+42 CMX-retyped FOV Concats, and the 58 VF-windowed pool Concats ALL
+decline at the outer-mem-dim arm (the VF fit check itself PASSES —
+peak 786,432 ≤ 1,471,472 on the in_proj loop). Our walk reproduces
+the pinned outcome exactly (DHW 67 crosses with no census delta); the
+missing +34 is the r17-era marshalling divergence's product (our
+per-tile view chains vs the reference's Copy→Concat), not a CMXConcat
+bug. The decode recompile is BYTE-IDENTICAL (1cc0c07a…15fe, the full
+102-member tail, 177.4 s / 4.12 GB RSS) — every fix decode-neutral.
+
+The backend-tail opening: the r23 stop ('async.await has non return
+consumer') was the VPUIP.ViewOp mnemonic split (the "View" arms in
+PURE_VIEW_OPS never matched the ops nce_cluster_task creates as
+"ViewOp" — BT-39 never moved the NCE-task views, BT-51's traverse
+stopped at them); unified to the reference's single "ViewOp" (17
+sites) → BT-51 crosses (+15,120 VPURT.Task). The next panic (the
+compaction's u32::MAX index) was the spilling's spill-read exec built
+with ZERO body-block args — the clone mapper zipped against nothing
+and the cloned view chains kept reading the ORIGINAL exec's block
+args; one add_block_arg per body operand (mlir's async.execute
+builder + the BT-40 convention) → BT-51..53 cross, and the new
+CompactionStats.dangling_operand guard names any future
+live-op-reads-dead-value site. The next boundary, verbatim:
+
+    [BT 54] STOP VPUIP.ConvertViewOpsToDeclarations — Unsupported
+    source owner: 'const.Declare' at '__module.model.lm_head/
+    ov_ext::linear/MatMul.as_convolution.scales_f16' (the alias root
+    of 'VPUIP.PermuteCast') — expected a VPURT.DeclareBuffer
+
+The reference's own arm (:193-194) throws on exactly this form — its
+BT-54-entry graph carries no const-rooted view chains (the weight
+reorders are folded into #const.Reorder attrs before the backend).
+The next-mile owner: the weights/FOV marshalling convergence (the
+bufferize-exit census gate's class: ours 78,343 vs ref 67,684, 10
+type diffs) — then BT-54+ (the HardwareAdaptation family, the
+emission) opens. The ZEOLITE_DSIE_DHW_DUMP_AT hook lands as the
+our-side diff surface at any DHW position (the r24-ours-dhw67-entry
+pinning the q_proj band side-by-side with the reference's
+r24-pf-cmxcat-before.ir).
+
+GATES: vpux_wave4_ie_check 5; vpux_wave4_ffn_gate 2;
+vpux_wave6_backend_check 4; vpux_wave7_nce_check 7;
+vpux_wave7_vpu_default_hw_check 4; vpux_gate_check 7 passed / 3
+perf-ignored; **the LFM decode-chain recompile BYTE-IDENTICAL**
+(1cc0c07a…15fe); the lib suite 1393/0 (the swz_probe race — a
+pre-existing OnceLock-handle/unlink race exposed by the round's added
+tests — fixed with the per-call append-open form; 3× stable); fmt
+clean; clippy in the CI form; the qwen/ds walls per the issue
+comment.
+
 ## 2027-01-01j — the LLM Compressor campaign rung 1.6, round 8 (#1):
 ## THE VPU.VERTICALFUSION FAMILY OPENING — the net-form VfTiling
 ## landed (the SDPA band + the three pool classes window-tile into
