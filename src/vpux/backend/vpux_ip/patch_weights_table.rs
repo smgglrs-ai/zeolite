@@ -854,8 +854,7 @@ fn is_view_like(n: &OpName) -> bool {
     n.dialect == "VPUIP"
         && matches!(
             n.op.as_str(),
-            "View"
-                | "ViewOp"
+            "ViewOp"
                 | "SubView"
                 | "PermuteCast"
                 | "GenericReshape"

@@ -71,7 +71,7 @@ const VIEW_LIKE_OPS: &[(&str, &str)] = &[
     ("VPUIP", "NonDistributedCast"),
     ("VPUIP", "ShapeCast"),
     ("VPUIP", "Stub"),
-    ("VPUIP", "View"),
+    ("VPUIP", "ViewOp"),
     ("VPUIP", "ExtractFlatSlice"),
 ];
 
@@ -254,9 +254,10 @@ pub fn convert_view_ops_to_declarations(
             return Err(PassError {
                 pass: PASS,
                 message: format!(
-                    "Unsupported source owner: '{}' (the alias root of '{}' at {:?}) — \
-                     expected a VPURT.DeclareBuffer",
+                    "Unsupported source owner: '{}' at {:?} (the alias root of '{}' at \
+                     {:?}) — expected a VPURT.DeclareBuffer",
                     rn,
+                    ctx.op(root).loc,
                     ctx.op(op).name,
                     ctx.op(op).loc
                 ),
@@ -510,7 +511,7 @@ mod tests {
         let alloc_res = ctx.op(alloc).results[0];
         let view = create_op_at(
             &mut ctx,
-            OpName::new("VPUIP", "View"),
+            OpName::new("VPUIP", "ViewOp"),
             vec![alloc_res],
             vec![buf(vec![8], MemoryKind::CMX_NN)],
             None,

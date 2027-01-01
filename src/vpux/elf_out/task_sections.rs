@@ -390,12 +390,7 @@ fn resolve_addr_with_offset(ctx: &IrContext, v: ValueId) -> (AddrSymbol, u64) {
                 } else if name.dialect == "VPUIP"
                     && matches!(
                         name.op.as_str(),
-                        "View"
-                            | "ViewOp"
-                            | "PermuteCast"
-                            | "GenericReshape"
-                            | "QuantizeCast"
-                            | "ShapeCast"
+                        "ViewOp" | "PermuteCast" | "GenericReshape" | "QuantizeCast" | "ShapeCast"
                     )
                 {
                     v = ctx.op(op).operands[0];
@@ -559,7 +554,6 @@ fn resolve_addr_raw(
                 && matches!(
                     name.op.as_str(),
                     "SubView"
-                        | "View"
                         | "ViewOp"
                         | "PermuteCast"
                         | "GenericReshape"
@@ -1189,8 +1183,7 @@ fn swizzle_weights_const_of(ctx: &IrContext, mut v: ValueId) -> Option<OpId> {
                 if n.dialect == "VPUIP"
                     && matches!(
                         n.op.as_str(),
-                        "View"
-                            | "ViewOp"
+                        "ViewOp"
                             | "SubView"
                             | "PermuteCast"
                             | "GenericReshape"
@@ -1229,12 +1222,7 @@ fn const_decl_of(ctx: &IrContext, v: ValueId) -> Option<OpId> {
                 if n.dialect == "VPUIP"
                     && matches!(
                         n.op.as_str(),
-                        "View"
-                            | "ViewOp"
-                            | "SubView"
-                            | "PermuteCast"
-                            | "GenericReshape"
-                            | "ShapeCast"
+                        "ViewOp" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast"
                     )
                 {
                     v = ctx.op(op).operands[0];
@@ -2511,12 +2499,7 @@ fn nce_operand_addr(ctx: &IrContext, v: ValueId) -> Option<(u64, bool)> {
                 } else if n.dialect == "VPUIP"
                     && matches!(
                         n.op.as_str(),
-                        "View"
-                            | "ViewOp"
-                            | "GenericReshape"
-                            | "PermuteCast"
-                            | "ShapeCast"
-                            | "QuantizeCast"
+                        "ViewOp" | "GenericReshape" | "PermuteCast" | "ShapeCast" | "QuantizeCast"
                     )
                 {
                     // a pure retype — no offset contribution
@@ -3733,8 +3716,7 @@ fn emit_dpu_tasks(
             for _ in 0..8 {
                 let def = ctx.defining_op(v)?;
                 let n = &ctx.op(def).name;
-                if n.dialect == "VPUIP" && (n.op == "View" || n.op == "ViewOp" || n.op == "SubView")
-                {
+                if n.dialect == "VPUIP" && (n.op == "ViewOp" || n.op == "SubView") {
                     v = ctx.op(def).operands[0];
                 } else if n.dialect == "VPUIP" && n.op == "NNDMA" {
                     let src = ctx.op(def).operands[0];

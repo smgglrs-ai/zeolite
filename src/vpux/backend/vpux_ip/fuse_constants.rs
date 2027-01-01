@@ -395,7 +395,7 @@ fn fuse_constants(ctx: &mut IrContext, task: OpId) -> Result<(), PassError> {
         let out_buff_ty = ctx.value(ctx.op(p.copy).operands[1]).ty.clone();
         let view = crate::vpux::ir::create_op_at(
             ctx,
-            OpName::new("VPUIP", "View"),
+            OpName::new("VPUIP", "ViewOp"),
             vec![ctx.op(subview).results[0]],
             vec![out_buff_ty],
             ctx.op(p.copy).loc.clone(),

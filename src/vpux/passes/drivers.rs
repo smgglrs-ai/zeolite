@@ -190,7 +190,7 @@ pub fn run_local_dce(ctx: &mut IrContext, block: crate::vpux::ir::BlockId) {
             "UngroupSparseBuffer",
             "StorageElementTable",
             "Stub",
-            "View",
+            "ViewOp",
             "ExtractFlatSlice",
             "GroupBoundedBuffer",
             "UngroupBoundedBuffer",

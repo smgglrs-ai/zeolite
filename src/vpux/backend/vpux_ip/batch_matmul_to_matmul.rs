@@ -207,7 +207,8 @@ impl Pass for BatchMatMulToMatMulPass {
         // correct for the declaration-based graph (its unit tests).
         let view_world_pending = ctx.walk_block(ctx.module_block()).into_iter().any(|o| {
             let n = &ctx.op(o).name;
-            n.dialect == "VPUIP" && matches!(n.op.as_str(), "View" | "GenericReshape" | "ShapeCast")
+            n.dialect == "VPUIP"
+                && matches!(n.op.as_str(), "ViewOp" | "GenericReshape" | "ShapeCast")
         });
         // is5DTask (:303-311) — collected up front, the IR mutates in
         // the loop

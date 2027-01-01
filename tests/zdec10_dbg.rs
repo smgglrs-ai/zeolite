@@ -304,12 +304,7 @@ fn zdec10_constant_slots() {
                     if dn.dialect == "VPUIP"
                         && matches!(
                             dn.op.as_str(),
-                            "View"
-                                | "ViewOp"
-                                | "SubView"
-                                | "PermuteCast"
-                                | "GenericReshape"
-                                | "ShapeCast"
+                            "ViewOp" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast"
                         )
                     {
                         v = ctx.op(op).operands[0];

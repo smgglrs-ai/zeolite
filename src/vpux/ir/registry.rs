@@ -908,7 +908,7 @@ fn backend_task_defs() -> Vec<OpDefinition> {
         ("QuantizeCast", 1755),
         ("GenericReshape", 1791),
         ("ShapeCast", 1947),
-        ("View", 2245),
+        ("ViewOp", 2245),
         ("Expand", 2275),
         ("ExtractFlatSlice", 2447),
         ("GroupBoundedBuffer", 2527),

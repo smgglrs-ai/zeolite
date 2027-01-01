@@ -1467,6 +1467,17 @@ impl FeasibleMemorySchedulerSpilling {
         let new_body_block = ctx.create_block(region);
         ctx.regions[region.0 as usize].blocks.push(new_body_block);
 
+        // the async.execute builder's body block args: one per BODY
+        // operand (the dep tokens are not args — mlir's builder and the
+        // BT-40 append convention). The original body's block args map
+        // 1:1 onto them, in capture order — WITHOUT the args the
+        // value_mapper zip below is empty and the cloned body ops keep
+        // reading the ORIGINAL exec's block args (a cross-exec edge
+        // that dangles when BT-51 erases the original).
+        for &bod in &new_body_operands {
+            ctx.add_block_arg(new_body_block, ctx.value_type(bod).clone());
+        }
+
         // Step 3: clone the body (cpp:1404-1430)
         let original_body_block = ctx.exec_body_block(op_that_was_spilled);
         let mut value_mapper: HashMap<ValueId, ValueId> = HashMap::new();
@@ -1823,7 +1834,7 @@ impl FeasibleMemorySchedulerSpilling {
             let mut user = user;
             // walk through view ops (cpp:1670-1672)
             while ctx.op(user).name.dialect == "VPUIP"
-                && matches!(ctx.op(user).name.op.as_str(), "View" | "DistributedCast")
+                && matches!(ctx.op(user).name.op.as_str(), "ViewOp" | "DistributedCast")
             {
                 let next = ctx.users(ctx.op(user).results[0]);
                 user = *next.first().expect("view has a user");

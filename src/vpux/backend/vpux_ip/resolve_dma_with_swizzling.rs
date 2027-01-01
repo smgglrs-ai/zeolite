@@ -201,12 +201,7 @@ fn value_swizzle_key(ctx: &IrContext, v: crate::vpux::ir::ValueId) -> Option<i64
                 if n.dialect == "VPUIP"
                     && matches!(
                         n.op.as_str(),
-                        "View"
-                            | "ViewOp"
-                            | "SubView"
-                            | "PermuteCast"
-                            | "ShapeCast"
-                            | "GenericReshape"
+                        "ViewOp" | "SubView" | "PermuteCast" | "ShapeCast" | "GenericReshape"
                     )
                 {
                     v = ctx.op(op).operands[0];

@@ -61,7 +61,7 @@ pub const PURE_VIEW_OPS: &[&str] = &[
     "QuantizeCast",         // ops.td:1755
     "GenericReshape",       // ops.td:1791
     "ShapeCast",            // ops.td:1947
-    "View",                 // ops.td:2245
+    "ViewOp",               // ops.td:2245
     "Expand",               // ops.td:2275
     "ExtractFlatSlice",     // ops.td:2447
     "GroupBoundedBuffer",   // ops.td:2527 (GroupedViewOpInterface)
@@ -94,7 +94,7 @@ pub fn is_pure_view_op(ctx: &IrContext, op: OpId) -> bool {
 /// semantics:
 ///
 /// - `VIEW_SOURCE_OPERAND0_OPS` return `getSource()` (operand 0):
-///   SubView (subview.cpp:66), View (view.cpp:16), PermuteCast
+///   SubView (subview.cpp:66), ViewOp (view.cpp:16), PermuteCast
 ///   (permute_cast.cpp:39), QuantizeCast (quantize_cast.cpp:15),
 ///   GenericReshape (generic_reshape.cpp:67), ShapeCast
 ///   (shape_cast.cpp:65), DistributedCast (distributed_cast.cpp:18),
@@ -123,7 +123,7 @@ pub fn is_pure_view_op(ctx: &IrContext, op: OpId) -> bool {
 /// dispatch on the mlir interface stop on them.
 pub const VIEW_SOURCE_OPERAND0_OPS: &[&str] = &[
     "SubView",
-    "View",
+    "ViewOp",
     "PermuteCast",
     "QuantizeCast",
     "GenericReshape",

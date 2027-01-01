@@ -90,32 +90,22 @@ struct OpSwizzlingFlags {
 /// calls vs the phase order).
 fn swz_probe(msg: &str) {
     use std::io::Write as _;
-    use std::sync::{Mutex, OnceLock};
     if std::env::var("ZEOLITE_SWZ_PROBE").is_ok() {
         eprintln!("swz-probe: {msg}");
     }
-    static FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
-    let cell = FILE.get_or_init(|| Mutex::new(None));
-    let mut g = cell.lock().unwrap();
-    if g.is_none() {
-        // the lazy re-check: the parallel lib suite's other swizzling
-        // tests trip the guard before the smoke test sets the env var
-        // (the OnceLock-None caching made the write unreachable then);
-        // in the WALK the env var is set from process start, so the
-        // first call opens and the behavior is unchanged
-        if let Ok(path) = std::env::var("ZEOLITE_SWZ_PROBE") {
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(path)
-            {
-                *g = Some(f);
-            }
+    // The per-call open: the parallel lib suite's other swizzling tests
+    // call this while the smoke test holds the env var set — a cached
+    // handle survives the test's remove_file and the writes land on the
+    // unlinked inode (the OnceLock form raced). Append-per-call keeps
+    // the walk's one-line-per-decline output and is race-free.
+    if let Ok(path) = std::env::var("ZEOLITE_SWZ_PROBE") {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{msg}");
         }
-    }
-    if let Some(m) = g.as_mut() {
-        let _ = writeln!(m, "{msg}");
     }
 }
 

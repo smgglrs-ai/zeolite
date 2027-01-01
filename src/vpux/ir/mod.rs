@@ -374,7 +374,7 @@ impl Default for IrContext {
 /// MILE-19: the `IrContext::compact` report — the before/after arena
 /// occupancies and the stale-use count (a clean walk drops ZERO uses
 /// of alive values; the byte-neutrality gate pins it).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompactionStats {
     pub ops_before: usize,
     pub ops_after: usize,
@@ -385,6 +385,10 @@ pub struct CompactionStats {
     pub regions_before: usize,
     pub regions_after: usize,
     pub stale_uses_dropped: usize,
+    /// the first live-op-reads-dead-value site (a rewrite bug — the
+    /// u32::MAX sentinel it would produce panics far from its cause;
+    /// None on a clean walk)
+    pub dangling_operand: Option<String>,
 }
 
 impl IrContext {
@@ -999,6 +1003,53 @@ impl IrContext {
         let map_block = |m: &[u32], b: BlockId| -> BlockId { BlockId(m[b.0 as usize]) };
         let map_region = |m: &[u32], r: RegionId| -> RegionId { RegionId(m[r.0 as usize]) };
         let map_value = |m: &[u32], v: ValueId| -> ValueId { ValueId(m[v.0 as usize]) };
+        // the dangling-operand guard: a LIVE op reading a DEAD value is
+        // a rewrite bug (the C++ replaceOp semantics never leave one) —
+        // the u32::MAX sentinel would panic far away from its cause.
+        // Name it here (the loud-boundary discipline).
+        let mut dangling: Option<String> = None;
+        for (i, o) in self.ops.iter().enumerate() {
+            if !op_alive[i] {
+                continue;
+            }
+            for (vi, v) in o.operands.iter().enumerate() {
+                if value_map[v.0 as usize] == u32::MAX {
+                    dangling = Some(format!(
+                        "op '{}' at '{}' operand {vi} reads dead value {} (defined by {})",
+                        o.name,
+                        o.loc.clone().unwrap_or_default(),
+                        v.0,
+                        match &self.values[v.0 as usize].def {
+                            ValueDef::OpResult { op, .. } => format!(
+                                "'{}' at '{}'",
+                                self.ops[op.0 as usize].name,
+                                self.ops[op.0 as usize].loc.clone().unwrap_or_default()
+                            ),
+                            ValueDef::BlockArg { block, index } => {
+                                let region = self.blocks[block.0 as usize].parent;
+                                let parent = self.regions[region.0 as usize].parent;
+                                format!(
+                                    "block arg {} of block {} (index {index}, region parent op {:?})",
+                                    v.0,
+                                    block.0,
+                                    parent.map(|p| {
+                                        format!(
+                                            "'{}' at '{}'",
+                                            self.ops[p.0 as usize].name,
+                                            self.ops[p.0 as usize].loc.clone().unwrap_or_default()
+                                        )
+                                    })
+                                )
+                            }
+                        }
+                    ));
+                    break;
+                }
+            }
+            if dangling.is_some() {
+                break;
+            }
+        }
         // --- 4. rebuild the four vectors in (relative) order ---
         let old_ops = std::mem::take(&mut self.ops);
         let old_blocks = std::mem::take(&mut self.blocks);
@@ -1121,6 +1172,7 @@ impl IrContext {
             regions_before: n_regions,
             regions_after: live_regions,
             stale_uses_dropped,
+            dangling_operand: dangling,
         }
     }
 

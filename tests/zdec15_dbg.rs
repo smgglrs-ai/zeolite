@@ -181,12 +181,7 @@ fn const_decl_of(ctx: &IrContext, v: ValueId) -> Option<zeolite::vpux::ir::OpId>
                 if n.dialect == "VPUIP"
                     && matches!(
                         n.op.as_str(),
-                        "View"
-                            | "ViewOp"
-                            | "SubView"
-                            | "PermuteCast"
-                            | "GenericReshape"
-                            | "ShapeCast"
+                        "ViewOp" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast"
                     )
                 {
                     v = ctx.op(op).operands[0];
@@ -222,13 +217,7 @@ fn zdec15_band_order_probe() {
             || (name.dialect == "VPUIP"
                 && !matches!(
                     name.op.as_str(),
-                    "View"
-                        | "ViewOp"
-                        | "SubView"
-                        | "PermuteCast"
-                        | "GenericReshape"
-                        | "ShapeCast"
-                        | "Copy"
+                    "ViewOp" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast" | "Copy"
                 ));
         if !is_task {
             continue;

@@ -217,7 +217,7 @@ mod tests {
         let dma_res = ctx.op(dma).results[0];
         let view = create_op_at(
             &mut ctx,
-            OpName::new("VPUIP", "View"),
+            OpName::new("VPUIP", "ViewOp"),
             vec![dma_res],
             vec![buf(16, MemoryKind::DDR)],
             Some("v".into()),
