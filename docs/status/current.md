@@ -79,7 +79,7 @@ verify the denial fires before the commit attempt.
 **Commits** (all `-s`, all after the wiring through the live hook):
 `a133ac8` (the wiring: `.githooks/pre-commit` + the AGENTS.md section)
 → `15e4615` + `2dcc6d3` (the vacuous control + its revert, the record
-above) → `8320b6e` (the oracle re-pin) → DOCS_COMMIT (this entry).
+above) → `8320b6e` (the oracle re-pin) → `dd30c27` (this entry).
 Ruling: org AGENTS.md practice 22, `org@e8b7581`. The wave's record:
 org #10 (12/12 surfaces).
 ## 2027-01-01l — the LLM Compressor campaign rung 1.6, round 10 (#1):
