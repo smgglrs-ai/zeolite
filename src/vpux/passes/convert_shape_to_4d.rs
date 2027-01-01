@@ -197,12 +197,9 @@ fn convert_with_2_inputs(
     {
         extend_on_h = true;
     }
-    if rw.ctx.op(op).name == ie::MULTIPLY() && non_trivial_orig_output_shape_dims > 1 {
-        // :832-834 — AddOp in the reference; the substrate keeps the same
-        // special case for Add only.
-        extend_on_h = false;
-    }
     if rw.ctx.op(op).name == OpName::new("IE", "Add") && non_trivial_orig_output_shape_dims > 1 {
+        // :832-834 — AddOp only; Multiply keeps extendOnH (the NCE-friendly
+        // H extension whose 4D form the prefill conv gating band rides).
         extend_on_h = false;
     }
     // hasUnboundedOperand (:835, dynamic-shape guard — static corpus).
