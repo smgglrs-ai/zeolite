@@ -241,6 +241,9 @@ fn fuse_last_copy(ctx: &mut IrContext, copy_op: OpId) -> Result<(), PassError> {
     // GenericReshape -> Copy(->arg)] output chain); the other cast
     // classes and the ConcatView path are LOUD gaps.
     let mut new_buffer = output_buff;
+    // :266-268 — the ConcatView at the cast-chain root (the concatView
+    // path's erase candidate, :285-290)
+    let mut concat_view_op: Option<OpId> = None;
     // :271 — in the cast path the last copy is replaced by the OUTPUT
     // BUFFER itself (the return reads the buffer through the replayed
     // view chain)
@@ -338,22 +341,16 @@ fn fuse_last_copy(ctx: &mut IrContext, copy_op: OpId) -> Result<(), PassError> {
             }
         }
         // :266-268 — a ConcatView at the chain root takes the
-        // reference's concatView path (untranslated, loud); a pure
-        // view op bails
+        // reference's concatView path; a pure view op bails
         let n = ctx.op(cur).name.clone();
         if n.dialect == "VPUIP" && n.op == "ConcatView" {
-            return Err(PassError {
-                pass: PASS,
-                message: format!(
-                    "{PASS}: the ConcatView arm (fuse_last_copy.cpp:266-292) is an \
-                     untranslated gap"
-                ),
-            });
-        }
-        if n.dialect == "VPUIP" && PURE_VIEW_OPS.contains(&n.op.as_str()) {
+            concat_view_op = Some(cur);
+        } else if n.dialect == "VPUIP" && PURE_VIEW_OPS.contains(&n.op.as_str()) {
             return Ok(());
         }
-        // :271 — the cast path's newOutput
+        // :269-271 — in the cast path the last copy is replaced by the
+        // OUTPUT BUFFER itself (the return reads the buffer through
+        // the replayed view chain)
         new_output = output_buff;
         // :270-279 — the device-info-free bridge: every substrate
         // type carries an explicit memory kind, so a residual mismatch
@@ -384,6 +381,13 @@ fn fuse_last_copy(ctx: &mut IrContext, copy_op: OpId) -> Result<(), PassError> {
             .all(|&r| ctx.users(r).is_empty())
         {
             ctx.erase_op(cast);
+        }
+    }
+    // :285-290 — the ConcatView dies when its result is use-empty
+    // (the erased cast chain was its only reader)
+    if let Some(cv) = concat_view_op {
+        if ctx.op(cv).results.iter().all(|&r| ctx.users(r).is_empty()) {
+            ctx.erase_op(cv);
         }
     }
     // the source root's alloc now has no users -> erase
