@@ -1,5 +1,46 @@
 # zeolite status
 
+## 2027-01-01d — the LLM Compressor campaign rung 1.6, the marshalling
+## convergence (#1): the concat per_axis root + the SDPA band's member-240
+## root — both landed, the DHW-38 boundary CROSSED
+
+Two items (the round record: the issue-#1 comment; the probe bisect map:
+`~/.cache/zeolite/refdump/lfm/r17-pf-evidence.md`). **Item 1** (`c21734a`):
+`parse_concat` wrote the imported Concat's axis under a key nothing reads
+("axis"); the substrate convention — the ConvertPerAxisToOffsets
+canonicalizer arm, the bufferize dispatch, every concat pass — is
+`per_axis` (the IE_ConcatAttr form the reference's own import builds,
+concat.cpp:45-54). With the fix the arm fires 1:1 with the reference's
+import path, the prefill walk's BUFFERIZE leg crosses the layers.2
+KV-window concat stop (`BUFFERIZE CROSSED 18893 → 30433`; the tail stop is
+now BT 23 `VPUIP.OptimizeConvertDMAOp`'s ConvertDMAViewLikeCopy view-chain
+arm), and the LFM decode chain re-compiles BYTE-IDENTICAL to the frozen
+`1cc0c07a…` (the divergence the reference's own decode walk absorbed,
+verified). **Item 2** (`6ff56a0`): the DHW-38 mask_add boundary's root is
+member **240 `IE.adjust-mem-permute-around-op`** — an untranslated
+reference pass (a loud walk GAP). The probe bisect: [232]
+move-permute-post-eltwise builds the same ShapeCast sandwich on both
+sides; [233]'s canonicalizer collapses the tail identically; [237]
+declines on both; **[240] converts the band** — its `AdjustForSoftmax`
+pattern (cpp:639-735, the rewrite diagram is verbatim the band's
+transformation) translated 1:1 with the exact gates (the trait table, the
+memshape-consistency view check, the axis-optimality gate, the ShapeCast
+relocation + NUMPY re-type, the remapped-axis SoftMax + the trailing
+PermuteCast); the pass's other nine families stay the module doc's loud
+scoped gaps. **The walk's DHW-38 stop moved past the mask_add** — the
+pinned `lfm_pf_sdpa_eltwise`/`softmax` [1,1152,32,16] → [1,1,2,1]
+strategies fire across all six attention layers, and the stop lands
+~5,000 ops deeper at the NEXT uncovered form: the lm_head
+`subtract_reduction.reorder_in_1` `VPU.MemPermute [1,65536,4,4]`
+(ISOLATED, no pinned signature) — the next round's owner. **The battery
+(both items)**: vpux_gate_check 7/3 (corpus sha EXACT); the qwen full-blob
+wall IDENTICAL (868.5 s / 895.5 s); the ds IE-exit census wall exact
+(35.7-37.2 s); the LFM decode-chain recompile byte-identical both times;
+the lib suite 1375/0 (4 new tests); fmt + clippy (CI form) clean. The
+IE-exit marshalling residue (PermuteCast ours 2,711 vs the r15-era
++2,140 class) remains — the other [240] families and the [261] executor's
+scoped-gap rewriters own those bands, each its own bounded round.
+
 ## 2027-01-01c — the LLM Compressor campaign rung 1.5 item 1 (#1): the
 ## prefill-blob convention round — the const extraction landed, the +4-shift
 ## class refuted, the boundary redirected to the blob's conv-path defect
