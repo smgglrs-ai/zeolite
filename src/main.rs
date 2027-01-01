@@ -2591,6 +2591,9 @@ fn main() {
                         stats.values_after,
                         stats.stale_uses_dropped
                     );
+                    if let Some(d) = &stats.dangling_operand {
+                        eprintln!("vpux-dsie:      DANGLING OPERAND: {d}");
+                    }
                 }
             }
             // MILE-46 (memory): the per-member CURRENT rss + the VmHWM
@@ -3802,6 +3805,14 @@ fn main() {
                         let mut prev = census(&ctx);
                         let mut stopped: Option<usize> = None;
                         for (i, e) in entries.iter_mut().enumerate() {
+                            // LFM r24: the member-entry IR dump
+                            if let Ok(spec) = std::env::var("ZEOLITE_DSIE_DHW_DUMP_AT") {
+                                if let Some((idx, path)) = spec.split_once(':') {
+                                    if idx.trim().parse::<usize>() == Ok(i) {
+                                        dsie_dhw_dump_at(&ctx, path.trim());
+                                    }
+                                }
+                            }
                             let tp = std::time::Instant::now();
                             ctx.recycle_fence(); // LEVER 3: the between-member recycling fence
                             match e.run(&mut ctx, &pc) {
@@ -4648,7 +4659,7 @@ fn main() {
                                                                                                 let body = ctx.exec_body_block(op);
                                                                                                 let inner = ctx.block(body).ops.iter().copied().find(|&io| {
                                                                                                     let n = &ctx.op(io).name;
-                                                                                                    !(n.dialect == "VPUIP" && matches!(n.op.as_str(), "View" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast" | "QuantizeCast" | "DistributedCast" | "NonDistributedCast"))
+                                                                                                    !(n.dialect == "VPUIP" && matches!(n.op.as_str(), "ViewOp" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast" | "QuantizeCast" | "DistributedCast" | "NonDistributedCast"))
                                                                                                 });
                                                                                                 match inner
                                                                                                     .map(|io| ctx.op(io).name.op.clone())
@@ -4688,7 +4699,7 @@ fn main() {
                                                                                 );
                                                                             ctx.block(body).ops.iter().copied().find(|&io| {
                                                                                 let n = &ctx.op(io).name;
-                                                                                !(n.dialect == "VPUIP" && matches!(n.op.as_str(), "View" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast" | "QuantizeCast" | "DistributedCast" | "NonDistributedCast"))
+                                                                                !(n.dialect == "VPUIP" && matches!(n.op.as_str(), "ViewOp" | "SubView" | "PermuteCast" | "GenericReshape" | "ShapeCast" | "QuantizeCast" | "DistributedCast" | "NonDistributedCast"))
                                                                             }).map(|io| ctx.op(io).name.to_string()).unwrap_or_default()
                                                                         };
                                                                         use std::fmt::Write as _;
@@ -12491,6 +12502,68 @@ fn ir_dump_block(
             }
         }
     }
+}
+
+// LFM r24: ZEOLITE_DSIE_DHW_DUMP_AT=<member>:<path> — the DHW-stage IR
+// dump in the ZEOLITE_DSIE_DUMP form, taken BEFORE the named member
+// runs (the member-entry state; the reference-probe ORDER=BEFORE
+// counterpart). The marshalling-chain diff surface at any DHW
+// position, not just the IE exit.
+fn dsie_dhw_dump_at(ctx: &zeolite::vpux::ir::IrContext, path: &str) {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (i, &op) in ctx.walk_block(ctx.module_block()).iter().enumerate() {
+        let od = ctx.op(op);
+        let shapes: Vec<String> = od
+            .results
+            .iter()
+            .map(|&r| {
+                format!(
+                    "{:?} order={:?} mem={:?}",
+                    ctx.value(r).ty.shape.raw(),
+                    ctx.value(r).ty.order.to_permutation(),
+                    ctx.value(r).ty.mem_kind
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "walk#{i:5} {} loc={} res=[{}]",
+            od.name,
+            od.loc.clone().unwrap_or_default(),
+            shapes.join(", ")
+        );
+        for (k, &v) in od.operands.iter().enumerate() {
+            let prod = ctx
+                .defining_op(v)
+                .map(|p| {
+                    format!(
+                        "{}@{}",
+                        ctx.op(p).name.op,
+                        ctx.op(p).loc.clone().unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|| "arg".into());
+            let _ = writeln!(
+                out,
+                "    op{k}: <- {prod} {:?} order={:?} mem={:?}",
+                ctx.value(v).ty.shape.raw(),
+                ctx.value(v).ty.order.to_permutation(),
+                ctx.value(v).ty.mem_kind
+            );
+        }
+        for (k, a) in &od.attrs {
+            if let Some(arr) = a.as_int_array() {
+                let _ = writeln!(out, "    {k}={arr:?}");
+            } else if let zeolite::vpux::ir::Attribute::Int { value, .. } = a {
+                let _ = writeln!(out, "    {k}={value}");
+            } else if let Some(s) = a.as_str() {
+                let _ = writeln!(out, "    {k}={s:?}");
+            }
+        }
+    }
+    std::fs::write(path, out).unwrap();
+    println!("vpux-dsie: DHW member-entry IR dump written to {path}");
 }
 
 // LFM r24: the per-member head-band order signature — MAIN's top-level

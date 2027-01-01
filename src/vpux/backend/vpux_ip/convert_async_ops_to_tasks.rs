@@ -277,14 +277,29 @@ fn remove_wait(ctx: &mut IrContext, wait_op: OpId, pass: &'static str) -> Result
     if ctx.value(leaf_result).uses.len() != 1 {
         return Err(PassError {
             pass,
-            message: "'async.await' doesn't have only one consumer".into(),
+            message: format!(
+                "'async.await' doesn't have only one consumer (await at '{}', leaf {} at \
+                 '{}', {} users)",
+                ctx.op(wait_op).loc.clone().unwrap_or_default(),
+                ctx.op(leaf).name,
+                ctx.op(leaf).loc.clone().unwrap_or_default(),
+                ctx.value(leaf_result).uses.len()
+            ),
         });
     }
     let consumer = ctx.users(leaf_result)[0];
     if !(ctx.op(consumer).name.dialect == "func" && ctx.op(consumer).name.op == "return") {
         return Err(PassError {
             pass,
-            message: "'async.await' has non 'return' consumer".into(),
+            message: format!(
+                "'async.await' has non 'return' consumer: await at '{}' -> leaf {} at '{}' \
+                 consumed by {} at '{}'",
+                ctx.op(wait_op).loc.clone().unwrap_or_default(),
+                ctx.op(leaf).name,
+                ctx.op(leaf).loc.clone().unwrap_or_default(),
+                ctx.op(consumer).name,
+                ctx.op(consumer).loc.clone().unwrap_or_default()
+            ),
         });
     }
 
