@@ -32,6 +32,13 @@
 //!   isPerAxisTileSwKernel "tile": the BT3-entry population carries
 //!   none of them — the memPermutes were folded to PermuteCast views
 //!   upstream; the SHAVE kernels are RMS/Convert/Gather/...).
+//! - LFM r21 (the genai-pf16 prefill form): the MemPermute chains ARE
+//!   present at BT3-entry — 34 reorder kernels (24 SDPA
+//!   `.memperm_NHCW` transposes — the reference's own 12-fire class —
+//!   plus 10 conv-band `GroupConvolution.reorder_in_0` chains, the
+//!   ours-only marshalling class) — and FuseMemPermuteWithCopy's
+//!   rewrite (:867-921) is TRANSLATED (the PermuteDMA product, the
+//!   reference's own r21-pf-bt3after.ir forms).
 //! - 0 PermuteDMA probes (FuseDistributedMemPermuteWithViewLikeOps
 //!   roots on VPUIP.PermuteDMA — created later, by ConvertToDMA).
 //!
@@ -59,7 +66,10 @@
 //!   Upsampling op exists on any wall-gated graph — loud body.
 //! - The second bucket (:1970-1981) — 8 patterns whose first gates are
 //!   the kernel-kind checks (the 173-probe census above): the kind
-//!   gates transcribed, the bodies loud.
+//!   gates transcribed, the bodies loud. `FuseMemPermuteWithCopy`
+//!   (:867-921) is the EXCEPTION — its rewrite is TRANSLATED (the
+//!   LFM prefill form presents the chain; the reference's own
+//!   AFTER dump carries the 12 PermuteDMA products).
 //!
 //! safeRunOnFunc (:1958-1982): TWO `collectOpsAndApplyPatterns` buckets
 //! (utils/walk_utils.cpp:73-77 — collect the root ops, apply the
@@ -758,10 +768,12 @@ fn check_permute_pattern(ctx: &IrContext, op: OpId) -> bool {
 /// checkPermutePattern + the child-copy walk; the FIRING body's last
 /// gate (:244-250) requires the child Copy's output in CMX — the
 /// distributed branch (:202-241) declines structurally on this
-/// substrate. The LFM census: 0 fires (no reorder kernel at
-/// BT3-entry); the corpus graphs' reorder kernels (gqa's
-/// `.memperm_NCWH`) decline in the chain — the recorded loud error
-/// only fires where the reference would FIRE.
+/// substrate. The rewrite (:867-921): the PermuteDMA replaces the
+/// child Copy (input = the chain head Copy's DDR source, output_buff
+/// = the child Copy's CMX buffer, mem_perm from the SwKernel, port
+/// unset — `PermuteDMAOp::create`'s nullptr), the copy-back, the
+/// SwKernel and the chain-head Copy are erased; the orphaned staging
+/// allocs die at the driver's runLocalDCE.
 struct FuseMemPermuteWithCopy;
 
 impl RewritePattern for FuseMemPermuteWithCopy {
@@ -769,8 +781,8 @@ impl RewritePattern for FuseMemPermuteWithCopy {
         "FuseMemPermuteWithCopy"
     }
     fn reference(&self) -> &'static str {
-        "wrap_with_permute_as_nndma.cpp:854-921 + :134-251 (the gate chain) — the firing \
-         body's distributed branch declines structurally on this substrate"
+        "wrap_with_permute_as_nndma.cpp:867-921 (the PermuteDMA rewrite) + :134-251 (the \
+         gate chain) — the distributed branch declines structurally on this substrate"
     }
     fn root_op(&self) -> Option<OpName> {
         Some(sw_kernel_name())
@@ -804,18 +816,60 @@ impl RewritePattern for FuseMemPermuteWithCopy {
         if child_out_ty.mem_kind != MemoryKind::CMX_NN {
             return Ok(false);
         }
-        // (:244-250) — the gates passed: the chain
-        // Copy(DDR→CMX)→MemPermute→Copy(CMX→DDR)→Copy(DDR→CMX) exists
-        // at '{loc}'. The reference would FIRE here (the PermuteDMA
-        // rewrite); the LFM/DS/census graphs never reach it (0 fires
-        // in the r21 trace). LOUD — the recorded next surface.
-        Err(format!(
-            "FuseMemPermuteWithCopy: the full Copy→MemPermute→Copy→Copy chain passed at \
-             '{:?}' — the PermuteDMA rewrite body has no member on the wall-gated graphs \
-             (wrap_with_permute_as_nndma.cpp:867-921; transcribe the rewrite + \
-             getDMATransactionFromPermutation first)",
-            ctx.op(op).loc
-        ))
+        // (:885-895) the distribution-mode gate on the child Copy's
+        // layer output — no DistributedBufferType exists on this
+        // single-cluster substrate (the dyn_cast_or_null is null; the
+        // gate is vacuous)
+        // (:897-901) memPerm != DimsOrder::NWHC — both
+        // getPermutationMap forms (dims_order.cpp:282-288), so the
+        // equality is the index-array equality
+        let Some(mem_perm) = mem_perm_of_sw_kernel(ctx, op) else {
+            return Ok(false);
+        };
+        let nwhc: Vec<i64> = DimsOrder::NWHC
+            .to_permutation()
+            .iter()
+            .map(|d| d.0)
+            .collect();
+        if mem_perm == nwhc {
+            return Ok(false);
+        }
+        // (:903-907) copyInCMXOp — checkPermuteWithoutCopyBackPattern
+        // proved the single-use Copy(DDR→CMX) producer
+        let copy_in_cmx_op = ctx.defining_op(ctx.op(op).operands[0]).unwrap();
+        // (:909-912) rewriter.setInsertionPointAfter(childCopyOp) +
+        // replaceOpWithNewOp<PermuteDMAOp>(childCopyOp,
+        // copyInCMXOp.getInput(), getLayerOutputs(childCopyOp)[0],
+        // AffineMapAttr::get(memPerm), nullptr) — the new op takes the
+        // REPLACED op's loc and the port stays unset (the OptionalAttr
+        // nullptr form; the substrate's static_allocation stamps the 0
+        // default later)
+        let input = ctx.op(copy_in_cmx_op).operands[0];
+        let output_buff = layer_outputs(ctx, copy_to_nce_op)[0];
+        let result_ty = ctx.value_type(ctx.op(copy_to_nce_op).results[0]).clone();
+        let dma = crate::vpux::ir::create_op_at(
+            ctx,
+            permute_dma_name(),
+            vec![input, output_buff],
+            vec![result_ty],
+            ctx.op(copy_to_nce_op).loc.clone(),
+            crate::vpux::ir::InsertPos::After(copy_to_nce_op),
+        );
+        // mem_perm (the AffineMapAttr form rides as the IntArray
+        // permutation — the substrate convention, convert_to_dma's
+        // PermuteDMA precedent)
+        ctx.set_attr(dma, "mem_perm", Attribute::IntArray(mem_perm));
+        // replaceOp(childCopyOp, newOp.getOutput()) (:910-912) — the
+        // replaced op dies with the replacement
+        ctx.replace_all_uses_with(ctx.op(copy_to_nce_op).results[0], ctx.op(dma).results[0]);
+        ctx.erase_op(copy_to_nce_op);
+        // (:916-918) rewriter.eraseOp(copyBackToDDROp / swKernelOp /
+        // copyInCMXOp) — the staging allocs die at the driver's
+        // runLocalDCE when use-free
+        ctx.erase_op(copy_back_to_ddr_op);
+        ctx.erase_op(op);
+        ctx.erase_op(copy_in_cmx_op);
+        Ok(true)
     }
 }
 
@@ -1839,5 +1893,266 @@ mod tests {
             !changed,
             "a builtin_Convert kernel declines every kind gate"
         );
+    }
+
+    /// `FuseMemPermuteWithCopy` (:867-921) — the FIRING form, the
+    /// prefill walk's own chain class: Copy(DDR→CMX NCHW) →
+    /// SW.Kernel(reorder) → Copy(CMX→DDR) → Copy(DDR→CMX) over
+    /// [1,2048,19,1] becomes ONE PermuteDMA(DDR → CMX) with the
+    /// SwKernel's mem_perm; the copy-back, the SwKernel and the
+    /// chain-head Copy are erased, the orphaned staging allocs die at
+    /// the driver's runLocalDCE.
+    #[test]
+    fn fuse_mem_permute_with_copy_fires() {
+        use crate::vpux::backend::lower_vpu2_vpuip::sw_kernel::reverse_permutation;
+        let (mut ctx, body) = module_with_func();
+        let (src_res, alloc4_res) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            // the module-level builtin func: kernel_entry = "reorder"
+            let mb = b.ctx().module_block();
+            let f = b.create(BName::new("func", "func"), vec![], vec![], mb);
+            b.ctx()
+                .set_attr(f, "sym_name", Attribute::Str("builtin_MemPermute".into()));
+            b.ctx()
+                .set_attr(f, "VPU.kernel_entry", Attribute::Str("reorder".into()));
+            // the chain head source (DDR)
+            let src = b.create(
+                BName::new("const", "Declare"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NCHW, MemoryKind::DDR)],
+                body,
+            );
+            let src_res = b.ctx().op(src).results[0];
+            // Copy(DDR→CMX) — the chain head
+            let a1 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NCHW, MemoryKind::CMX_NN)],
+                body,
+            );
+            let a1_res = b.ctx().op(a1).results[0];
+            let copy_in = b.create(
+                BName::new("VPUIP", "Copy"),
+                vec![src_res, a1_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NCHW, MemoryKind::CMX_NN)],
+                body,
+            );
+            let copy_in_res = b.ctx().op(copy_in).results[0];
+            // SW.Kernel(reorder) CMX NCHW→NHWC
+            let a2 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::CMX_NN)],
+                body,
+            );
+            let a2_res = b.ctx().op(a2).results[0];
+            let (sk, sk_body) = b.create_with_body(
+                BName::new("VPUIP", "SW.Kernel"),
+                vec![copy_in_res, a2_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::CMX_NN)],
+                body,
+            );
+            b.ctx().set_attr(
+                sk,
+                "kernel_function",
+                Attribute::Str("@VPU.SW::@builtin_MemPermute".into()),
+            );
+            // the SwKernelRun's attrs[0] = the sw lowering's reversed
+            // permutation stamp of mem_perm (0,2,3,1)
+            let run = b.create(BName::new("VPUIP", "SwKernelRun"), vec![], vec![], sk_body);
+            b.ctx().set_attr(
+                run,
+                "attrs",
+                Attribute::Array(vec![Attribute::IntArray(reverse_permutation(&[
+                    0, 2, 3, 1,
+                ]))]),
+            );
+            let sk_res = b.ctx().op(sk).results[0];
+            // Copy(CMX→DDR) — the copy-back
+            let a3 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::DDR)],
+                body,
+            );
+            let a3_res = b.ctx().op(a3).results[0];
+            let copy_back = b.create(
+                BName::new("VPUIP", "Copy"),
+                vec![sk_res, a3_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::DDR)],
+                body,
+            );
+            let copy_back_res = b.ctx().op(copy_back).results[0];
+            // Copy(DDR→CMX) — the child the PermuteDMA replaces
+            let a4 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::CMX_NN)],
+                body,
+            );
+            let a4_res = b.ctx().op(a4).results[0];
+            let child = b.create(
+                BName::new("VPUIP", "Copy"),
+                vec![copy_back_res, a4_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::CMX_NN)],
+                body,
+            );
+            let child_res = b.ctx().op(child).results[0];
+            b.create(BName::new("func", "return"), vec![child_res], vec![], body);
+            (src_res, a4_res)
+        };
+
+        let mut set = PatternSet::new();
+        set.add(Box::new(FuseMemPermuteWithCopy));
+        let changed = collect_ops_and_apply_patterns(&mut ctx, body, set).unwrap();
+        assert!(changed, "the full chain fires");
+
+        let mut dmas = 0;
+        let mut kernels = 0;
+        let mut copies = 0;
+        let mut allocs = 0;
+        for &o in &ctx.walk_block(body) {
+            let n = &ctx.op(o).name;
+            if *n == permute_dma_name() {
+                dmas += 1;
+                // the product reads the chain head's DDR source and the
+                // child Copy's CMX buffer (:910-912)
+                assert_eq!(ctx.op(o).operands[0], src_res);
+                assert_eq!(ctx.op(o).operands[1], alloc4_res);
+                // mem_perm (the substrate's IntArray convention)
+                assert_eq!(
+                    ctx.get_attr(o, "mem_perm").and_then(|a| a.as_int_array()),
+                    Some(&[0, 2, 3, 1][..])
+                );
+                // port stays unset (PermuteDMAOp::create's nullptr)
+                assert!(ctx.get_attr(o, "port").is_none());
+                // the result replaces the child Copy's result
+                let ret = ctx
+                    .walk_block(body)
+                    .iter()
+                    .copied()
+                    .find(|&x| ctx.op(x).name == BName::new("func", "return"))
+                    .unwrap();
+                assert_eq!(ctx.op(ret).operands[0], ctx.op(o).results[0]);
+            }
+            if n.dialect == "VPUIP" && n.op == "SW.Kernel" {
+                kernels += 1;
+            }
+            if n.dialect == "VPUIP" && n.op == "Copy" {
+                copies += 1;
+            }
+            if n.dialect == "memref" && n.op == "alloc" {
+                allocs += 1;
+            }
+        }
+        assert_eq!(dmas, 1, "one PermuteDMA");
+        assert_eq!(kernels, 0, "the SwKernel is erased (:917)");
+        assert_eq!(copies, 0, "all three Copies are erased/replaced");
+        assert_eq!(allocs, 1, "only the child's CMX buffer survives the DCE");
+    }
+
+    /// The child gate (:244-250): the chain's last Copy must land in
+    /// CMX — a DDR output declines (checkPermuteWithCopyPattern's
+    /// final gate).
+    #[test]
+    fn fuse_mem_permute_with_copy_declines_ddr_child() {
+        use crate::vpux::backend::lower_vpu2_vpuip::sw_kernel::reverse_permutation;
+        let (mut ctx, body) = module_with_func();
+        {
+            let mut b = OpBuilder::new(&mut ctx);
+            let mb = b.ctx().module_block();
+            let f = b.create(BName::new("func", "func"), vec![], vec![], mb);
+            b.ctx()
+                .set_attr(f, "sym_name", Attribute::Str("builtin_MemPermute".into()));
+            b.ctx()
+                .set_attr(f, "VPU.kernel_entry", Attribute::Str("reorder".into()));
+            let src = b.create(
+                BName::new("const", "Declare"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NCHW, MemoryKind::DDR)],
+                body,
+            );
+            let src_res = b.ctx().op(src).results[0];
+            let a1 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NCHW, MemoryKind::CMX_NN)],
+                body,
+            );
+            let a1_res = b.ctx().op(a1).results[0];
+            let copy_in = b.create(
+                BName::new("VPUIP", "Copy"),
+                vec![src_res, a1_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NCHW, MemoryKind::CMX_NN)],
+                body,
+            );
+            let copy_in_res = b.ctx().op(copy_in).results[0];
+            let a2 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::CMX_NN)],
+                body,
+            );
+            let a2_res = b.ctx().op(a2).results[0];
+            let (sk, sk_body) = b.create_with_body(
+                BName::new("VPUIP", "SW.Kernel"),
+                vec![copy_in_res, a2_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::CMX_NN)],
+                body,
+            );
+            b.ctx().set_attr(
+                sk,
+                "kernel_function",
+                Attribute::Str("@VPU.SW::@builtin_MemPermute".into()),
+            );
+            let run = b.create(BName::new("VPUIP", "SwKernelRun"), vec![], vec![], sk_body);
+            b.ctx().set_attr(
+                run,
+                "attrs",
+                Attribute::Array(vec![Attribute::IntArray(reverse_permutation(&[
+                    0, 2, 3, 1,
+                ]))]),
+            );
+            let sk_res = b.ctx().op(sk).results[0];
+            let a3 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::DDR)],
+                body,
+            );
+            let a3_res = b.ctx().op(a3).results[0];
+            let copy_back = b.create(
+                BName::new("VPUIP", "Copy"),
+                vec![sk_res, a3_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::DDR)],
+                body,
+            );
+            let copy_back_res = b.ctx().op(copy_back).results[0];
+            // the child Copy lands in DDR — the gate declines
+            let a4 = b.create(
+                BName::new("memref", "alloc"),
+                vec![],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::DDR)],
+                body,
+            );
+            let a4_res = b.ctx().op(a4).results[0];
+            let child = b.create(
+                BName::new("VPUIP", "Copy"),
+                vec![copy_back_res, a4_res],
+                vec![f16(&[1, 2048, 19, 1], DimsOrder::NHWC, MemoryKind::DDR)],
+                body,
+            );
+            let child_res = b.ctx().op(child).results[0];
+            b.create(BName::new("func", "return"), vec![child_res], vec![], body);
+        }
+        let mut set = PatternSet::new();
+        set.add(Box::new(FuseMemPermuteWithCopy));
+        let changed = collect_ops_and_apply_patterns(&mut ctx, body, set).unwrap();
+        assert!(!changed, "a DDR child Copy declines (:244-250)");
+        let any_dma = ctx
+            .walk_block(body)
+            .iter()
+            .any(|&o| ctx.op(o).name == permute_dma_name());
+        assert!(!any_dma, "no PermuteDMA is created");
     }
 }
