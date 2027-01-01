@@ -1053,11 +1053,9 @@ pub fn build_vpu_default_hw_pipeline_40xx() -> Vec<VpuEntry> {
         "dialect/VPU/transforms/passes/lower_sparsity_ops.cpp — VPU.Sparsify/Desparsify lowering",
         NoOpCondition::AbsentOps(&[("VPU", "Sparsify"), ("VPU", "Desparsify")]),
     ));
-    v.push(noop(
-        "VPU.AddExplicitPaddingBeforeNCEPermute",
-        "dialect/VPU/transforms/passes/add_explicit_padding_before_nce_permute.cpp — VPU.NCE.Permute",
-        NoOpCondition::AbsentOp("VPU", "NCE.Permute"),
-    ));
+    v.push(VpuEntry::Pass(Box::new(
+        crate::vpux::dialect::vpu::transforms::add_explicit_padding_before_nce_permute::AddExplicitPaddingBeforeNCEPermutePass,
+    )));
     // TRANSLATED: the in-place detection — a no-op on the whole corpus
     // (zdec2's 4 NCE.Eltwise decline via fitIntoCMX: the 2048-B
     // activations fit the 1.5 MiB CMX — the dump-proven no-op,
