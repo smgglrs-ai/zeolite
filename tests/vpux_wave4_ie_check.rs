@@ -1373,7 +1373,14 @@ fn pinned_pipeline_reaches_the_recorded_gaps_in_order() {
     // restoring PermuteCast; the conv-state MaxPool NWCH class) = 163.
     // NB: the r6/r8 rounds ran only the lib suite + the blob walls, so
     // that pin went stale until the r36 full-default-suite run.
-    assert_eq!(translated, 163, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
+    // RUNG 1.6 (the LLM-Compressor prefill arc): + IE.adjust-mem-permute
+    // -around-op (member 240, adjust_mem_permute_around_op.cpp — the
+    // AdjustForSoftmax arm r17 + the AdjustForEltwise arm r18, the SDPA
+    // and lm_head marshalling band owners) = 164. NB: the r17/r18
+    // rounds repeated the r6/r8 class — the lib suite + the walls left
+    // this pin stale for the CI census to catch; IE-pipeline-touching
+    // rounds must run this test in their battery.
+    assert_eq!(translated, 164, "the translated subset shrank"); // the pinned prefix order (NPU40XX/dialect/IE/transforms/pipelines.cpp:191-198)
     assert_eq!(
         &names[..4],
         &[
