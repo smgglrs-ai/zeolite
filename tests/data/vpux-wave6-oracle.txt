@@ -418,7 +418,7 @@
 28-add-buffers-for-net-results: VPUIP.Copy=6 VPUIP.DPUTask=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=2 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=7 
 29-canonicalizer: VPUIP.Copy=6 VPUIP.DPUTask=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=2 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 const.Declare=3 memref.alloc=7 
 30-async-scheduling: VPUIP.Copy=6 VPUIP.DPUTask=1 VPUIP.GenericReshape=2 VPUIP.GroupSparseBuffer=2 VPUIP.NCEClusterTask=1 VPUIP.PermuteCast=2 VPUIP.SubView=1 VPUIP.UngroupSparseBuffer=1 async.await=2 async.execute=7 async.yield=7 const.Declare=3 memref.alloc=7 
-31-convert-async-ops-to-tasks: BLOCKED VPUIP.ConvertAsyncOpsToTasks — 'async.await' has non 'return' consumer
+31-convert-async-ops-to-tasks: BLOCKED VPUIP.ConvertAsyncOpsToTasks — 'async.await' has non 'return' consumer: await at 'mm_m4.as_fc.as_convolution.expand_act_channels.input-1-CMX' -> leaf async.await at 'mm_m4.as_fc.as_convolution.expand_act_channels.input-1-CMX' consumed by VPUIP.UngroupSparseBuffer at 'mm_m4.as_fc.as_convolution.expand_act_channels.input-1-CMX'
 == zattn-rope
 00-imported: IE.RoPE=1 
 00-ov-gqa-decomposition: IE.RoPE=1 
@@ -622,4 +622,4 @@
 28-add-buffers-for-net-results: VPUIP.ConvertDMA=1 VPUIP.Copy=14 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=6 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=24 
 29-canonicalizer: VPUIP.ConvertDMA=1 VPUIP.Copy=14 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=6 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 builtin.module=1 const.Declare=9 memref.alloc=24 
 30-async-scheduling: VPUIP.ConvertDMA=1 VPUIP.Copy=14 VPUIP.DPUTask=5 VPUIP.Expand=1 VPUIP.GenericReshape=3 VPUIP.GroupSparseBuffer=6 VPUIP.NCEClusterTask=5 VPUIP.PermuteCast=3 VPUIP.SW.Kernel=1 VPUIP.SubView=1 VPUIP.SwKernelRun=1 VPUIP.UngroupSparseBuffer=3 VPURT.SWRunTime=1 async.await=4 async.execute=22 async.yield=22 builtin.module=1 const.Declare=9 memref.alloc=24 
-31-convert-async-ops-to-tasks: BLOCKED VPUIP.ConvertAsyncOpsToTasks — 'async.await' has non 'return' consumer
+31-convert-async-ops-to-tasks: BLOCKED VPUIP.ConvertAsyncOpsToTasks — 'async.await' has non 'return' consumer: await at 'Convolution28.expand_act_channels.input-1-CMX' -> leaf async.await at 'Convolution28.expand_act_channels.input-1-CMX' consumed by VPUIP.UngroupSparseBuffer at 'Convolution28.expand_act_channels.input-1-CMX'
