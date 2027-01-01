@@ -1,5 +1,46 @@
 # zeolite status
 
+## 2027-01-01b — the LLM Compressor campaign rung 1.5 (#1): the prefill
+## leg — MoveThroughSlice closed, the ladder mapped three arms deep with
+## the reference oracle frozen, the two-blob probe runs end-to-end
+
+Rung 1's named compiler blocker CLOSED and two more arms landed behind
+it, each byte-gated on the corpus (sha 795525b2…c96 EXACT, every
+landing): **MoveThroughSlice** (propagate_transpose.cpp:114-213 — the
+PatternApplicator insertion-point semantics reproduced exactly: the
+pairs land before the positionally-first slice in descending user
+order) — the walk crosses the whole 273-member IE pipeline (IE-exit
+16,462 ops, 39 s, 3.7 GB RSS);
+**retrievePermuteQuantizePPEAttribute** (ppe_factory.cpp:292-333, the
+halved-scale case-1 arm: quantScale = fpPReluAlpha = 0.5) — the NCE +
+SHAVE stages crossed; **VPU.AddExplicitPaddingBeforeNCEPermute** (the
+gate translated; the rewrite loud, no carrier — every NCE.Permute
+declines at expandedChannels == inputChannels) — DHW 25 crossed. The
+remaining prefill-compile ladder mapped loud: the tiling-strategy
+pinning (the prefill's [1,16,16,6144] AveragePool, no pinned
+signature) + the NCE.Permute bufferize pattern
+(bufferize_vpu_nce_ops_interface.cpp:976-1160). **The oracle frozen**:
+the reference compiler compiled the org's prefill export —
+lfm-pf.r1.blob 1,059,902,184 B sha256 711d117f… + the 593-MB IE-exit
+dump; the honest IE-exit delta decomposed (conv/slice/avgpool exact;
+the AR/PC marshalling band +4,381/+2,140 — the decode campaign's
+rounds-14-28 class at the prefill's scale). **The two-blob serving
+probe** (examples/lfmr15_two_blob.rs): the plugin's chunked-prefill
+architecture through the translated exec stack (slide-16 chunk rolls +
+the slide-1 decode handoff, the plugin's own staging) — the decode
+blob validated through the same path (top-2 EXACT, corr 0.88 vs the
+stateful truth), the prefill blob cold-starts a TRUE-STATE-CLASS state
+(layer-0 K corr 0.91 — boundary 1's fix form confirmed at the state
+level, NOT the decode blob's corr-0.20 class), and the mechanical
+smoke arms green (parity BIT-IDENTICAL, two-session interleave
+isolated, context-limit clean). **The next boundary, precisely
+named**: the reference-compiled prefill blob's SDPA mask is a
+const-folded Gather (INTERNAL_CONSTANT_146; the xml's dynamic index
+chain folded away) — no natural mask form reproduces the IR (best
+0.74, the +4-slot shift class; the IR-side staging itself validated at
+0.9997) — the folded index const's extraction is the convention round's
+bounded work. Full record: zeolite#1 comment 8269050634.
+
 ## 2027-01-01 — the LLM Compressor campaign rung 1 (#1): the corpus
 ## artifact reproduced BYTE-IDENTICALLY, compiled to the golden blob
 ## BYTE-IDENTICALLY — the org is a PRODUCER of NPU-servable checkpoints
