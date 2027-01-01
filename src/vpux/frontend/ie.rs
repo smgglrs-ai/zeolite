@@ -1346,7 +1346,12 @@ impl<'m, 'a> Importer<'m, 'a> {
         Ok(())
     }
 
-    /// `parseNode(ov::opset1::Concat)` (IE.cpp:3190-3206).
+    /// `parseNode(ov::opset1::Concat)` (IE.cpp:3190-3206). The attr key is
+    /// the op's own `per_axis` (data_movement.td:70, the IE_ConcatAttr):
+    /// `IE::ConcatOp::create(builder, loc, inputs, axisAttr)` resolves to
+    /// the IntegerAttr build (concat.cpp:50-54) whose ConcatAttr::get
+    /// (concat.cpp:45-49) sets the axis with offset/stride at their null
+    /// defaults — the substrate's per_axis Int form.
     fn parse_concat(&mut self, layer: &'m OvLayer) -> Result<(), String> {
         if layer.inputs.is_empty() {
             return Err(format!(
@@ -1366,7 +1371,7 @@ impl<'m, 'a> Importer<'m, 'a> {
             OpName::new("IE", "Concat"),
             operands,
             self.result_types(layer),
-            vec![("axis", IeAttr::I64(axis))],
+            vec![("per_axis", IeAttr::I64(axis))],
         );
         Ok(())
     }
@@ -2727,7 +2732,7 @@ mod tests {
         // ops: 2 consts + IE.Concat + IE.Reshape
         assert_eq!(m.ops.len(), 4);
         assert_eq!(m.ops[2].name.to_string(), "IE.Concat");
-        assert_eq!(m.ops[2].attr("axis"), Some(&IeAttr::I64(0)));
+        assert_eq!(m.ops[2].attr("per_axis"), Some(&IeAttr::I64(0)));
         let rs = &m.ops[3];
         assert_eq!(rs.name.to_string(), "IE.Reshape");
         assert_eq!(rs.attr("shape"), Some(&IeAttr::I64Array(vec![2, 3])));
@@ -2836,7 +2841,7 @@ mod tests {
             m.ops[cv].attr("dst_type"),
             Some(&IeAttr::ElemType(ElemType::F16))
         );
-        assert_eq!(m.ops[cc].attr("axis"), Some(&IeAttr::I64(0)));
+        assert_eq!(m.ops[cc].attr("per_axis"), Some(&IeAttr::I64(0)));
         assert_eq!(m.ops[cc].operands.len(), 2);
         assert_eq!(m.ops[uq].operands.len(), 2);
         assert_eq!(m.ops[bc].attr("mode"), Some(&IeAttr::Enum("BIDIRECTIONAL")));
