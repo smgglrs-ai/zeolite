@@ -1,5 +1,122 @@
 # zeolite status
 
+## 2027-01-01h — the LLM Compressor campaign rung 1.6, round 6 (#1):
+## BOTH named tail boundaries LANDED — BT-3 WrapWithPermuteAsNNDMA's
+## PermuteDMA rewrite + BT-23 OptimizeConvertDMAOp's back-inference —
+## plus BT-19 FuseLastCopy's ConcatView arm between them; the walk
+## advances BT-3 → BT-42 (39 members of never-reached tail) and the
+## next boundary is the feasible-memory scheduler's LLM surface
+
+The r21 round (the issue-#1 comment carries the record; the evidence
+map `~/.cache/zeolite/refdump/lfm/r21-pf-evidence.md`). The r20 stop —
+`[BT 3] STOP VPUIP.WrapWithPermuteAsNNDMA … FuseMemPermuteWithCopy:
+the full Copy→MemPermute→Copy→Copy chain passed at
+'GroupConvolution.reorder_in_0'` — resolved by transcribing the
+rewrite body (:867-921) the LFM-campaign-era gate chains had left
+loud. The reference's own BT-3 bracket (the r21-pf-bt3before/after
+probes — NOTE the filter form: the reference's mlir Pass::getName() is
+the BARE class name, `IR_FILTER=WrapWithPermuteAsNndma`; the
+dialect-prefixed filter matches nothing and produces an empty dump)
+pins the reference's products: **12 VPUIP.PermuteDMA**, all the SDPA
+q/k head-transpose class (mem_perm [0,2,1,3] = NHCW, the q
+[1,16,32,64]→[1,32,16,64] + k [1,16,8,64]→[1,8,16,64] pairs at
+layers {2,5,8,10,12,14}.self_attn), ZERO conv-band chains — the
+reference's concat band is already NHWC (the reorders folded
+upstream; the weights reorders are `#const.Reorder` attrs). OUR
+BT-3-entry carries 34 MemPermute chains — the reference's own 24 SDPA
+roots (its 12-fire class) PLUS 10 ours-only conv-band
+`GroupConvolution.reorder_in_0` chains ([1,2048,19,1] NCHW→NHWC), the
+bufferize-exit marshalling divergence's own class. The rewrite is
+1:1 (the PermuteDMA over the chain-head Copy's DDR source + the child
+Copy's CMX buffer, the replaced op's loc, the port unset, the NWHC
+decline, the three ops erased, the staging allocs at the driver's
+runLocalDCE); the emitter arm (getDMATransactionFromPermutation,
+ZDEC8) was already on the substrate. **The walk crosses BT-3**
+(`[-7384 memref.alloc, -66 VPUIP.Copy, -22 VPUIP.SwKernelRun]`).
+
+The next stop — BT-19 FuseLastCopy's ConcatView arm
+(fuse_last_copy.cpp:240-292) — was not on the round's map; translated
+on the existing cast-replay machinery (the ConcatView root continues
+the fusion instead of declining, `concat_view_op` rides the type-cast
+arm, the use-empty erase joins the tail). **The walk crosses BT-19**
+(`[-13 memref.alloc, -13 VPUIP.Copy, -1 VPUIP.ConcatView]` — the
+BT-15 concat bands' last copies).
+
+**BT-23 — the round's boundary 2** (the r17..r20 recorded partial,
+`ConvertDMAViewLikeCopy's non-empty view-chain arm fires at
+'cache_params.past.conv.0.converted_to_f16'`): the 46 ConvertDMAs
+split 36 empty-chain + 10 [GenericReshape] chains (the KV-cache conv
+bands: `ConvertDMA(f32 [1,1,2048,3]) → GenericReshape([1,2048,3,1])
+→ Copy(the concat window)`). `createNewViewLikeOps` (:116-151)
+TRANSLATED — the two-phase back-inference (the output types down the
+chain via BackInferUtils::inferOutputType → the per-class
+BackInferViewTypeOpInterface, then the CLONES with the mapped operand
++ the overridden type, after the user Copy in chain order).
+GenericReshape FULL (generic_reshape.cpp:75-105:
+inferReshapeOutputType's element-type propagation over the
+substrate's (elem_type, quant) pair + the per-axis-quant validity +
+the compact-strides changeShapeElemType; isSupportedGenericReshape
+Type's element-count + isInAndOutStridesCompatible gates — the
+left-memory-products rule with getStridesMemDims; the
+updateStridesForReshape repair arm reusing
+move_pure_view_op_before_copy's reshaped_strides_type). The other
+interface classes are loud (no chain carries them). The match
+restructured 1:1 (the chain-end Copy check before the empty branch;
+the non-empty gates: the user-Copy single-use + isCompactStride).
+**The walk crosses BT-23** (`[-82 memref.alloc, -82 VPUIP.Copy]`) and
+runs 19 MORE members — BT-24 ConvertToDMA (+12 PermuteDMA), BT-31
+FuseConstants, BT-35 ConvertTransferOpsToDMAs (+9932 NNDMA), the
+async family (BT-37..41) — all crossing.
+
+**BT-42 FeasibleAllocation — the round's recorded partial.** The walk
+first PANICKED in the alias construction: a consumer exec's
+entry-successor arm names a producer exec placed LATER in the func
+body (the wrap family's block order — '.expand_act_channels' [DPU]
+reads 'aten::mul/Convert.converted_to_f16' [SHAVE_ACT]'s results from
+behind; the token DAG, not the block order, carries the dep). FIXED
+(landed): the deferred-edge fixpoint in AliasesInfo::with_mem_kind —
+an edge whose source roots are not yet known is deferred and the
+construction drains the list to a fixpoint; the resulting map is
+IDENTICAL (only the construction order differs — the reference's
+program-order walk assumes the SSA dominance its own graph has);
+unresolved edges keep the reference's VPUX_THROW probe form. With the
+model fixed, the walk enters the feasible-memory SCHEDULER and hits
+the boundary: `Scheduler cannot schedule anything and there is no
+buffer to spill (free CMX 1473536); ready compute ops: {200+}; ready
+DMA ops: {}` — the LLM task mix's ready/spill deadlock. **The
+scheduler's LLM surface (its ready/spill model over the prefill's
+task mix) is the next round's owner**; behind it the whole BT-42+
+cascade (StaticAllocationDDR, OptimizeAsyncDeps, PatchWeightsTable,
+the HardwareAdaptation family, the blob emission) is never-reached
+territory. The blob does NOT emit.
+
+**THE GATES (the final tree):** vpux_wave4_ie_check 5 passed (the IE
+pin unchanged — the round's members are VPUIP); the lib suite
+**1385 passed / 0 failed** (3 new tests: the BT-3 firing + the
+DDR-child decline, the BT-23 back-inference product);
+vpux_wave6_backend_check 4 passed; vpux_gate_check **7 passed / 3
+perf-ignored** (corpus sha EXACT — the arms fire only on the prefill
+forms; the corpus graphs decline); the ds shave-exit gate (the full
+wall, --ignored) **passed in 940.77 s** (the BT-3 `[-2280
+memref.alloc]` orphan-sweep pin + the BT-15/BT-17 rows held — the
+arms are DS-neutral); **the LFM decode-chain recompile
+BYTE-IDENTICAL**, sha256 `1cc0c07ad824f40c65881718d944a76c7e0a855
+4512f10c0ebd41019819d15fe` = the frozen decode oracle (4:19.15 wall /
+4.12 GB RSS — the full 102-member tail COMPLETE, the blob 1,060,055,
+904 bytes — run on the final tree, not inferred; every new arm is
+decode-inert); the qwen full-blob wall **PASSED — 1 passed, 874.61 s**
+(the byte gate: IDENTICAL); fmt clean; clippy clean in the CI form
+(pinned 1.101.0, the full allow-list).
+
+## The honest residue
+
+The bufferize-exit census gate stays OPEN (12 type diffs, ours 75,981
+vs ref 67,684) — the marshalling divergence; our BT-3's 10 conv-band
+chains are its product (the reference's BT-3 fires only the 12 SDPA
+pairs). The BT-42 scheduler boundary owns the next round (with the
+BT-19/BT-23 reference-probe verification — the round's products are
+source-derived 1:1; the probes are queued evidence).
+
 ## 2027-01-01g — the LLM Compressor campaign rung 1.6, round 5 (#1):
 ## the marshalling convergence LANDED — TWO roots (the convert-shape-to-4d
 ## extendOnH override + the lm_head [262]+ cascade), the r19 bufferize
