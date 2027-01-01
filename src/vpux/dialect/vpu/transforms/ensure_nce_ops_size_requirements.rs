@@ -823,6 +823,143 @@ pub fn apply_strategy_matmul_g(
     )
 }
 
+/// LFM r16-pf — VPU.ApplyTiling's broadcast-eltwise arm: the
+/// lm_head multiply_scales VPU.Multiply ([1,1,4,4] x [1,65536,1,1] ->
+/// [1,65536,4,4], auto_broadcast NUMPY).
+/// backInferEltwiseTile's "Handle broadcasted inputs" clamp
+/// (core/tiling.cpp:3504-3510): a broadcast dim (operand shape 1)
+/// takes tile shape 1 / offset 0 — makeTile's full-tile passthrough
+/// then feeds the operand WHOLE to every tile (the reference's own
+/// product: the [1,1,4,4] buffer is the same SSA in all five
+/// SW.Kernel tiles, r16-pf-bufferize.ir:82910-82962). The C
+/// alignment is getSWEltwiseAlignment's NPU40XX innermost rule
+/// (sw_utils.cpp:2026-2060: opsNeedInnermostDimAlignment's
+/// Multiply/Divide/Subtract/Add class with differing innermost
+/// operand dims; 64 B / 2 B = 32 f16 elements) — the reference's own
+/// tiles [13120 x 4, 13056].
+pub fn apply_strategy_eltwise_broadcast(
+    ctx: &mut IrContext,
+    op: OpId,
+    dim: usize,
+    n_tiles: i64,
+) -> Result<(), PassError> {
+    let operands = ctx.op(op).operands.clone();
+    let mut divisors = vec![1i64; ctx.value_type(ctx.op(op).results[0]).shape.raw().len()];
+    divisors[dim] = n_tiles;
+    let mut alignment = vec![1i64; divisors.len()];
+    alignment[dim] = 32;
+    let operand_shapes: Vec<Vec<i64>> = operands
+        .iter()
+        .map(|&v| ctx.value_type(v).shape.raw().to_vec())
+        .collect();
+    apply_tiling(
+        ctx,
+        op,
+        dim,
+        &divisors,
+        &alignment,
+        &|ctx, tile| {
+            let mut ops = Vec::new();
+            for (i, &v) in operands.iter().enumerate() {
+                // the broadcast clamp: an operand's 1-dims keep tile
+                // shape 1 / offset 0 (core/tiling.cpp:3506-3510)
+                let mut t_shape = tile.shape.clone();
+                let mut t_offsets = tile.offsets.clone();
+                for (d, &s) in operand_shapes[i].iter().enumerate() {
+                    if s == 1 {
+                        t_shape[d] = 1;
+                        t_offsets[d] = 0;
+                    }
+                }
+                ops.push(make_tile(ctx, op, v, &t_offsets, &t_shape)?);
+            }
+            Ok(ops)
+        },
+        &|_ctx, _clone, _tile| {},
+    )
+}
+
+/// LFM r16-pf — VPU.ApplyTiling's pool W-arm for the STRIDED pool
+/// (NCEAveragePoolOp::backInferTileInfo -> backInferPoolTile,
+/// nce_average_pool.cpp:231-236 / core/tiling.cpp:1574-1615): the
+/// input tile covering an output tile [o_lo, o_hi) spans
+/// [o_lo*stride, (o_hi-1)*stride + kernel) per spatial dim
+/// (solutionForOutputTile's window arithmetic; pad 0 on the pinned
+/// forms). The pinned class carries kernel [8,1] / strides [8,1] — a
+/// W-split's input tile is [1,C,out_H*8,out_W] (the reference's own
+/// tiles: input [1,16,16,1024] under the output [1,16,2,1024],
+/// r16-pf-bufferize.ir:14768+).
+pub fn apply_strategy_pool_w_windowed(
+    ctx: &mut IrContext,
+    op: OpId,
+    dim: usize,
+    n_tiles: i64,
+) -> Result<(), PassError> {
+    let kernel = ctx
+        .get_attr(op, "kernel_size")
+        .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+        .unwrap_or_default();
+    let strides = ctx
+        .get_attr(op, "strides")
+        .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+        .unwrap_or_default();
+    let pad = ctx
+        .get_attr(op, "pad")
+        .and_then(|a| a.as_int_array().map(|v| v.to_vec()))
+        .unwrap_or_default();
+    if kernel.len() != 2 || strides.len() != 2 {
+        return Err(PassError {
+            pass: PASS,
+            message: "a pool tiling without the 2-element kernel_size/strides \
+                      attrs — no reference form"
+                .to_string(),
+        });
+    }
+    if pad.iter().any(|&p| p != 0) {
+        return Err(PassError {
+            pass: PASS,
+            message: "a padded pool under the tiling — backInferPoolTile's \
+                      inputForOutputDim pad arithmetic (a firing form does \
+                      not exist; the pinned pools are pad-0)"
+                .to_string(),
+        });
+    }
+    if ctx.op(op).operands.len() != 1 {
+        return Err(PassError {
+            pass: PASS,
+            message: "a scale/bias-table-carrying pool under the tiling — \
+                      getScaleTableTile/getBiasTableTile (a firing form does \
+                      not exist; the pinned pools carry no tables)"
+                .to_string(),
+        });
+    }
+    let input = ctx.op(op).operands[0];
+    let input_sizes = ctx.value_type(input).shape.raw().to_vec();
+    let mut divisors = vec![1i64; ctx.value_type(ctx.op(op).results[0]).shape.raw().len()];
+    divisors[dim] = n_tiles;
+    let alignment = vec![1i64; divisors.len()];
+    let (ky, kx) = (kernel[0], kernel[1]);
+    let (sy, sx) = (strides[0], strides[1]);
+    apply_tiling(
+        ctx,
+        op,
+        dim,
+        &divisors,
+        &alignment,
+        &|ctx, tile| {
+            // N/C pass through; H/W take the window arithmetic
+            let mut in_sizes = input_sizes.clone();
+            let mut in_offsets = vec![0i64; in_sizes.len()];
+            in_sizes[2] = (tile.shape[2] - 1) * sy + ky;
+            in_offsets[2] = tile.offsets[2] * sy;
+            in_sizes[3] = (tile.shape[3] - 1) * sx + kx;
+            in_offsets[3] = tile.offsets[3] * sx;
+            Ok(vec![make_tile(ctx, op, input, &in_offsets, &in_sizes)?])
+        },
+        &|_ctx, _clone, _tile| {},
+    )
+}
+
 /// The second conversion's tiling (the EnsureNCEOpSizeRequirements
 /// rewrite, :215-307): an over-limit NCE op is tiled over the C dim.
 /// Only the two LLM firing classes are translated (NCE.Convolution /
