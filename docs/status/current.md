@@ -1,5 +1,69 @@
 # zeolite status
 
+## 2027-01-01e — the LLM Compressor campaign rung 1.6, the third
+## marshalling/tail round (#1): the lm_head band's TWO roots + the
+## NCE.Permute class's two 1:1 gaps — the DHW walk runs COMPLETE (81
+## members), the walk's boundary ladder mapped to the bufferize
+## isNCEPermute DPU-task arm
+
+The r18 round (the issue-#1 comment carries the full record; the probe
+stems r18-pf-*: asymzp, adjlay, optreord). **Boundary 1 — the DHW-38
+lm_head MemPermute [1,65536,4,4] — CROSSED, two roots** (`e12707c`):
+(1) our ProcessAsymmetricZeroPoints translation forced the
+subtract_reduction Add's result to the replaced conv's pre-band
+[16,OC,1,1] type; the checkout's `AddOp::create` INFERS the NUMPY
+broadcast [1,OC,H,W] (probe-pinned on the oracle's own post-pass dump)
+— the forced type degenerated the rollback reshape's W/4 to a zero dim
+and poisoned the band's whole downstream marshalling (the reorder chains
+never converged). (2) Member 253's **AdjustForEltwise**
+(adjust_mem_permute_around_op.cpp:281-403, the r17 round's scoped gap)
+is the band's absorption owner: the least-nontrivial-permute search
+(the cost model: the reduce's [1,1,4,4] and the const's [1,65536,1,1]
+single-non-unit-dim inputs are trivial under any perm, so the
+output-side candidate costs 0 against the current 1) retypes the
+Multiply NHWC, folds the input permutes into the reduce chain and the
+const (the reference's own #const.MemPermute form), and the output pair
+composes to identity and folds away — the reference's own IE-exit band.
+The pass's own registration of `MemPermuteOp::getCanonicalizationPatterns`
+(:1680) is the fire's cleanup arm (the on-top permutes fuse inside the
+pass's greedy driver). **The walk: `DHW walk COMPLETE (81 members, no
+loud stop)`** — past member 38's tiling (the pinned multiply_scales
+[1,5,1,1] + lm_head conv [1,32,1,1] classes fire), ApplyTiling, the
+workload family — 43 members past the r17 boundary. **The NCE.Permute
+class** (`c04b56c`): the r17-era census "ours 10 / ref 0" was measured
+against the DECODE census file — the reference's own prefill TSA dump
+carries the SAME 10 conv-band NCE.Permutes ([1,16,1,2048], the
+scaleshift-reorder band) plus an 11th lm_head one operating on the
+[1,2048,1,16] ShapeCast-sandwich form. Our walk now matches the 10
+op-for-op: the missing isSupported fourth gate —
+`checkNCEPermuteShapeCompatibility` (N==1 && W % alignment == 0 over
+BOTH shapes) — declines our lm_head [1,2048,4,4] form exactly like the
+reference (its SW builtin_MemPermute path), and the workload kernel
+geometry gains the PermuteOpModel {1,1} arm (the NCE.Permute rides
+NCEEltwiseOpModel, NPU37XX nce_op_interfaces.cpp:95,116) so member 73
+crosses. **The boundary ladder's next owner (mapped, recorded)**: the
+bufferize leg stops at the isNCEPermute DPU-task mapping
+(bufferize_vpu_nce_ops_interface.cpp:60-63 — the {H,C,W} out-start/end
+remap over the WCH-expanded [1,16,16,128] buffers; the reference's own
+task form: DPUTask inStart [0,0,0] / inEnd [127,15,15], mpe
+CUBOID_16x16, PPE ADD). Its emission coupling (the task_sections
+tile-derivation reads the coordinate triples' [2] as the channel) needs
+the expanded-channels band (the reference's NCE.Permute output
+[1,16,128,16] + the ShapeCast restore) converged first — its own round.
+Behind it: the BT-23 ConvertDMAViewLikeCopy non-empty view-chain arm
+(the r17 record's boundary 2, createNewViewLikeOps' back-inference —
+still untranslated, now unreachable until the bufferize crosses). **The
+battery**: vpux_gate_check 7/3 (corpus sha EXACT); the LFM decode-chain
+recompile BYTE-IDENTICAL (`1cc0c07a…`, run — not inferred); the ds
+IE-exit census wall exact (37.5 s); the lib suite 1378/0 (3 new tests:
+the Add-inference regression, the AdjustForEltwise fire + decline);
+fmt + clippy clean in the CI form (pinned 1.101.0, the full allow-list);
+the qwen full-blob wall in the round record. The honest residue: the
+ShapeCast-sandwich formation (the lm_head band's [1,2048,1,16] PQ form
+— a member in 219..249 whose products carry bare locs on the oracle
+.so) and the IE-exit marshalling delta remain divergent; each is its
+own bounded round, ranked behind the bufferize NCE.Permute arm.
+
 ## 2027-01-01d — the LLM Compressor campaign rung 1.6, the marshalling
 ## convergence (#1): the concat per_axis root + the SDPA band's member-240
 ## root — both landed, the DHW-38 boundary CROSSED
