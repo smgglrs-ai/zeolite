@@ -387,7 +387,10 @@ fn permuted_strides_type(
 /// mem dim whose left-product matches (the dims left of it re-derive
 /// compactly). More than one strided input mem dim, or a left-product
 /// mismatch, is the reference's own failure (:110-114/:152-154).
-fn reshaped_strides_type(src_ty: &NdType, out_ty: &NdType) -> Result<NdType, PassError> {
+// LFM r21: pub(crate) — OptimizeConvertDMAOp's GenericReshape
+// back-inference consumes the same repair arm
+// (generic_reshape.cpp:96-105).
+pub(crate) fn reshaped_strides_type(src_ty: &NdType, out_ty: &NdType) -> Result<NdType, PassError> {
     // :107-109 — a size change keeps the declared output strides
     if src_ty.num_elements() != out_ty.num_elements() {
         return Ok(out_ty.clone());
