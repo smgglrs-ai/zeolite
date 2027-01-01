@@ -1,0 +1,33 @@
+# the reference compiler's OWN DefaultHW-exit census for the LFM2.5-1.2B PREFILL form (r16-pf-dhwexit.ir = the BEFORE-OneShotBufferize state, the frozen-oracle compile) — the walk's ZEOLITE_DSIE_DHW_EXIT_CENSUS target
+# source: ORDER=BEFORE scripts/lfmr16-pf-bufferize-probe.sh r16-pf-dhwexit @ 3be1af6; compile 122.7 s; probe blob sha 711d117f… (oracle-identical); the post-tiling state — VPU dialect, 794 strategies applied
+VPU.Copy	14013
+const.Declare	6418
+VPU.NCE.Convolution	3169
+VPU.Slice	2546
+VPU.AffineReshape	2110
+VPU.NCE.AveragePool	956
+VPU.PermuteCast	574
+VPU.ShapeCast	295
+VPU.Concat	232
+VPU.Convert	104
+VPU.NCE.Eltwise	70
+VPU.NCE.MatMul	48
+VPU.RMS	45
+VPU.Multiply	41
+VPU.MemPermute	34
+VPU.SoftMax	30
+VPU.NCE.MaxPool	29
+VPU.NCE.DepthConvolution	26
+VPU.Swish	16
+VPU.RoPE	12
+VPU.Reshape	12
+VPU.NCE.Permute	11
+VPU.GatherDMA	2
+VPU.BitwiseAnd	2
+VPU.Tile	1
+VPU.Sin	1
+VPU.Select	1
+VPU.ReduceSum	1
+VPU.Cos	1
+builtin.module	1
+TOTAL	30802

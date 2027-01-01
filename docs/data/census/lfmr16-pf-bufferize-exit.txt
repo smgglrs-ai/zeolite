@@ -1,0 +1,20 @@
+# the reference compiler's OWN OneShotBufferizeVPU2VPUIP AFTER census for the LFM2.5-1.2B PREFILL form (r16-pf-bufferize.ir, the frozen-oracle compile) — the walk's ZEOLITE_DSIE_BUFFERIZE_EXIT_CENSUS target (the ds27-bufferize-exit.txt conventions: our-census vocabulary, PPETask excluded per the attr-form substrate judgment, DPUTask nested-region ops counted)
+# source: scripts/lfmr16-pf-bufferize-probe.sh @ 3be1af6; probe blob sha 711d117f… (oracle-identical)
+memref.alloc	21395
+VPUIP.Copy	20419
+const.Declare	6418
+VPUIP.SubView	6402
+VPUIP.DPUTask	4960
+VPUIP.NCEClusterTask	4309
+VPUIP.GenericReshape	2122
+VPUIP.PermuteCast	574
+VPUIP.ShapeCast	295
+VPUIP.SW.Kernel	243
+VPUIP.SwKernelRun	243
+VPUIP.ConcatView	232
+VPUIP.ConvertDMA	46
+VPUIP.ViewOp	22
+VPUIP.GatherDMA	2
+VPURT.SWRunTime	1
+builtin.module	1
+TOTAL	63684
