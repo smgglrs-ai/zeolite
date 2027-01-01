@@ -141,6 +141,10 @@ pub struct AliasesInfo {
     roots: HashMap<ValueId, Vec<ValueId>>,
     /// _allAliases: root -> every alias under it.
     all_aliases: HashMap<ValueId, BTreeSet<ValueId>>,
+    /// The add-alias edges whose source roots were not yet known when
+    /// the call ran — resolved to a fixpoint at the end of the
+    /// construction (see `with_mem_kind`).
+    pending: Vec<(ValueId, ValueId)>,
 }
 
 /// The `isBufferizedType` lambda (aliases_info.cpp:108-114): buffer
@@ -184,6 +188,48 @@ impl AliasesInfo {
         // RegionBranch arm, not by this walk.
         for &op in &ctx.block(func_block).ops.clone() {
             info.visit_op(ctx, op, false);
+        }
+        // The deferred-edge fixpoint (the construction-order note in
+        // `add_alias_raw`): drain until no edge resolves. Re-processing
+        // is idempotent (unique_append); a pass either resolves an
+        // edge (the pending list shrinks — the re-deferred set is a
+        // subset of the processed set) or the fixpoint is reached.
+        loop {
+            let pending = std::mem::take(&mut info.pending);
+            if pending.is_empty() {
+                break;
+            }
+            for &(source, alias) in &pending {
+                info.add_alias_raw(ctx, source, alias);
+            }
+            if info.pending.len() >= pending.len() {
+                break;
+            }
+        }
+        // Edges that never resolved are the reference's own
+        // VPUX_THROW (aliases_info.cpp:83-84): a value no visited op
+        // ever rooted. The defining op + type + loc make the
+        // uncovered form root-causeable from the walk log.
+        if let Some(&(source, alias)) = info.pending.first() {
+            let def = match ctx.defining_op(source) {
+                Some(d) => format!(
+                    "{}.{}@{:?}",
+                    ctx.op(d).name.dialect,
+                    ctx.op(d).name.op,
+                    ctx.op(d).loc
+                ),
+                None => "<block-arg>".to_string(),
+            };
+            panic!(
+                "value {:?} is not covered by aliases analysis \
+                 (source def: {}, source type: {:?}, alias def op: {})",
+                source,
+                def,
+                ctx.value_type(source),
+                ctx.defining_op(alias)
+                    .map(|d| format!("{}.{}", ctx.op(d).name.dialect, ctx.op(d).name.op))
+                    .unwrap_or_else(|| "<block-arg>".into()),
+            );
         }
         info
     }
@@ -286,29 +332,24 @@ impl AliasesInfo {
             match self.roots.get(&source) {
                 Some(roots) => roots.clone(),
                 None => {
-                    // the probe-loud form: the reference's own
-                    // VPUX_THROW (aliases_info.cpp:83-84) carries the
-                    // value; the defining op + type + loc make the
-                    // uncovered form root-causeable from the walk log
-                    let def = match ctx.defining_op(source) {
-                        Some(d) => format!(
-                            "{}.{}@{:?}",
-                            ctx.op(d).name.dialect,
-                            ctx.op(d).name.op,
-                            ctx.op(d).loc
-                        ),
-                        None => "<block-arg>".to_string(),
-                    };
-                    panic!(
-                        "value {:?} is not covered by aliases analysis \
-                         (source def: {}, source type: {:?}, alias def op: {})",
-                        source,
-                        def,
-                        ctx.value_type(source),
-                        ctx.defining_op(alias)
-                            .map(|d| format!("{}.{}", ctx.op(d).name.dialect, ctx.op(d).name.op))
-                            .unwrap_or_else(|| "<block-arg>".into()),
-                    )
+                    // The reference's program-order walk relies on SSA
+                    // dominance: the source's roots are always known by
+                    // the time an edge names it (aliases_info.cpp:83-84
+                    // throws otherwise). The async-wrapped LLM graph
+                    // carries consumer execs whose operand list reads a
+                    // producer exec placed LATER in the function body
+                    // (the wrap family's block order — the token DAG,
+                    // not the block order, carries the dependency), so
+                    // the entry-successor arm can name a source before
+                    // the producer exec's yield arm has run. DEFER the
+                    // edge; the construction drains the deferred list
+                    // to a fixpoint (`with_mem_kind`) — the resulting
+                    // map is identical, only the construction order
+                    // differs. Edges that still cannot resolve at the
+                    // fixpoint are the reference's own uncovered-form
+                    // throw (the loud probe below).
+                    self.pending.push((source, alias));
+                    return;
                 }
             }
         };
