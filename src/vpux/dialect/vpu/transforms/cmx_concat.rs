@@ -30,11 +30,13 @@
 //!   tile — MultiClusterStrategyAssignment is a no-op, no
 //!   DistributedTensorType exists (the same judgment as
 //!   AdjustMemorySpace). They are documented, not translated.
-//! - `VFLoopAnalysis` — no op on this graph carries the
-//!   `vf_loop_index`/`vf_loop_tile_index` attrs (the VF family's
-//!   dump-proven identity, mile-25), so `areAllInputsFromSameVFLoop`
-//!   is false everywhere and the VF CMX fit check never runs. The
-//!   attrs are checked honestly.
+//! - `VFLoopAnalysis` — TRANSLATED (the LFM prefill's windowed band):
+//!   the VfTiling clones carry `vf_loop_index`/`vf_loop_tile_index`,
+//!   so `areAllInputsFromSameVFLoop` fires on the VF-windowed Concats
+//!   and `vfParentsFitInCMX` (:584-686) decides them. The
+//!   `getTilesForVFLoop == nullptr` decline (:1029-1035) is kept 1:1
+//!   (dead on the reachable forms — the parts' NCE producers are
+//!   themselves collected, so the map always has the loop).
 //! - `insertNCEOperation` (the identity-AveragePool insertion for
 //!   NCE results with non-Copy users, :760-868) — dump-proven ABSENT
 //!   on this graph (the exit census's NCE.AveragePool count is 224,
@@ -51,7 +53,7 @@ use crate::vpux::ir::types::{DimsOrder, MemoryKind, NdType};
 use crate::vpux::ir::{Attribute, IrContext, OpId, OpName, ValueId};
 use crate::vpux::passes::ie::func_bodies;
 use crate::vpux::passes::{Pass, PassContext, PassError};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const PASS: &str = "VPU.CMXConcat";
 
@@ -72,6 +74,9 @@ const FRAGMENTATION_AVOID_RATIO_MAX_PIPELINING: f64 = 0.85;
 /// manual_strategy_utils.hpp:49-50 — the VF-loop attrs.
 const VF_LOOP_INDEX_ATTR: &str = "vf_loop_index";
 const VF_LOOP_TILE_INDEX_ATTR: &str = "vf_loop_tile_index";
+
+/// vertical_fusion_utils.hpp:16 — `VPU::isInPlace` = "is_inplace".
+const IS_INPLACE_ATTR: &str = "is_inplace";
 
 /// The VPU dialect's `ViewLikeOpInterface` attach list (tblgen
 /// data_movement/data_type/internal/shape_manipulation/specialized
@@ -294,6 +299,248 @@ fn are_all_inputs_from_same_vf_loop(ctx: &IrContext, p: &InputConcatPattern) -> 
     first.is_some()
 }
 
+// ---------------------------------------------------------------------------
+// The VF arm (:54-91 VFLoopAnalysis + :584-686 vfParentsFitInCMX)
+// ---------------------------------------------------------------------------
+
+/// :54-91 `VFLoopAnalysis` — the per-func VF loop membership map
+/// `(vfIdx → tileIdx → NCE/SW ops)`, built once over the func body
+/// before the Concat walk (the C++ `getAnalysis` builds it lazily and
+/// keeps it for the whole pass run; `isInvalidated` only matters
+/// between passes). The BTreeMaps reproduce the C++ DenseMap iteration
+/// for the identity-hashed small non-negative int keys — ascending
+/// index order, so `begin()` is the LOWEST tile index.
+struct VfLoopAnalysis {
+    vf_ops: BTreeMap<i64, BTreeMap<i64, Vec<OpId>>>,
+}
+
+impl VfLoopAnalysis {
+    fn new(ctx: &IrContext, body: crate::vpux::ir::BlockId) -> Self {
+        let mut vf_ops: BTreeMap<i64, BTreeMap<i64, Vec<OpId>>> = BTreeMap::new();
+        for op in ctx.walk_block(body) {
+            // :60-65 — both VF-loop attrs required
+            let (Some(idx), Some(tile)) = (
+                ctx.get_attr(op, VF_LOOP_INDEX_ATTR)
+                    .and_then(|v| v.as_int()),
+                ctx.get_attr(op, VF_LOOP_TILE_INDEX_ATTR)
+                    .and_then(|v| v.as_int()),
+            ) else {
+                continue;
+            };
+            // :66-70 — NCE/SW interface ops only (the others are
+            // silently skipped — the reference's own behavior)
+            if !is_nce_op(&ctx.op(op).name) && !is_sw_op(&ctx.op(op).name) {
+                continue;
+            }
+            vf_ops
+                .entry(idx)
+                .or_default()
+                .entry(tile)
+                .or_default()
+                .push(op);
+        }
+        Self { vf_ops }
+    }
+
+    /// :74-78 `getTilesForVFLoop` — None when the loop is absent.
+    fn get_tiles_for_vf_loop(&self, vf_idx: i64) -> Option<&BTreeMap<i64, Vec<OpId>>> {
+        self.vf_ops.get(&vf_idx)
+    }
+}
+
+/// `VPU::SWOpInterface` (ops_interfaces.td:185-208) — the per-op
+/// attach list (activation.td / arithmetic.td / ...). The
+/// corpus-scoped subset the substrate's graphs carry — the same
+/// family the bufferize SW attach owns (bufferize_sw_ops_interface
+/// :341-547); the pinned LFM prefill carrier is the windowed SoftMax.
+fn is_sw_op(name: &OpName) -> bool {
+    name.dialect == "VPU"
+        && matches!(
+            name.op.as_str(),
+            "MatMul"
+                | "RoPE"
+                | "Add"
+                | "Gather"
+                | "AttentionDMA"
+                | "Convolution"
+                | "MemPermute"
+                | "SoftMax"
+                | "Swish"
+                | "Multiply"
+        )
+}
+
+/// `NCEOpInterface::getWeightsOperand` — the conv-like models return
+/// the filter, the MatMul model the weights (nce_op_interfaces.hpp
+/// :62-181); every other member carries the tblgen default `nullptr`
+/// (ops_interfaces.td:315-322). The substrate's operand layout: the
+/// filter/weights is operand 1 (the ensure_nce_ops_size_requirements
+/// convention).
+fn get_weights_operand(ctx: &IrContext, op: OpId) -> Option<ValueId> {
+    match ctx.op(op).name.op.as_str() {
+        "NCE.Convolution"
+        | "NCE.CompressConvolution"
+        | "NCE.DepthConvolution"
+        | "NCE.Interpolate"
+        | "NCEGroupConvolution"
+        | "NCE.MatMul" => ctx.op(op).operands.get(1).copied(),
+        _ => None,
+    }
+}
+
+/// :593-601 — the op's result feeds the concat through a single-use
+/// Copy (its result then lives inside the concat buffer, not as an
+/// extra peak allocation).
+fn is_concat_input(ctx: &IrContext, op: OpId, concat: OpId) -> bool {
+    for r in ctx.op(op).results.clone() {
+        for user in value_users(ctx, r) {
+            if ctx.op(user).name == OpName::new("VPU", "Copy")
+                && ctx.op(user).results.iter().any(|&cr| {
+                    let uses = &ctx.value(cr).uses;
+                    uses.len() == 1 && uses[0].op == concat
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// :584-686 `vfParentsFitInCMX` — the VF-loop peak-memory check: the
+/// concat output + the loop's shared (non-VF-local) weights + the
+/// largest per-tile NCE and SW footprints must fit CMX together.
+fn vf_parents_fit_in_cmx(
+    ctx: &IrContext,
+    p: &InputConcatPattern,
+    cmx_size: i64,
+    vf_tiles: &BTreeMap<i64, Vec<OpId>>,
+) -> bool {
+    let concat_output_bytes = ctx
+        .value_type(ctx.op(p.concat).results[0])
+        .total_alloc_size() as i64;
+    let mut shared_weights_bytes: i64 = 0;
+    let mut max_sw_op_bytes: i64 = 0;
+    let mut max_nce_op_bytes: i64 = 0;
+
+    let vf_idx = ctx
+        .get_attr(
+            p.parts[0].nce_op.expect("the front part is an NCE op"),
+            VF_LOOP_INDEX_ATTR,
+        )
+        .and_then(|v| v.as_int())
+        .expect("the front part carries the VF-loop index (areAllInputsFromSameVFLoop)");
+
+    // :591-610 calcNceOpBytesWithoutWeights
+    let calc_nce_op_bytes_without_weights = |op: OpId| -> i64 {
+        let weights = get_weights_operand(ctx, op);
+        let mut bytes: i64 = 0;
+        let mut seen: HashSet<ValueId> = HashSet::new();
+        for &input in &ctx.op(op).operands {
+            if seen.insert(input) && Some(input) != weights {
+                bytes += ctx.value_type(input).total_alloc_size() as i64;
+            }
+        }
+        let is_in_place_op = ctx.get_attr(op, IS_INPLACE_ATTR).is_some();
+        let concat_fed = is_concat_input(ctx, op, p.concat);
+        if !is_in_place_op && !concat_fed {
+            bytes += ctx.value_type(ctx.op(op).results[0]).total_alloc_size() as i64;
+        }
+        bytes
+    };
+    // :612-629 calcSWOpBytes — no weights exclusion, no in-place arm
+    let calc_sw_op_bytes = |op: OpId| -> i64 {
+        let mut bytes: i64 = 0;
+        let mut seen: HashSet<ValueId> = HashSet::new();
+        for &input in &ctx.op(op).operands {
+            if seen.insert(input) {
+                bytes += ctx.value_type(input).total_alloc_size() as i64;
+            }
+        }
+        if !is_concat_input(ctx, op, p.concat) {
+            bytes += ctx.value_type(ctx.op(op).results[0]).total_alloc_size() as i64;
+        }
+        bytes
+    };
+    // :631-641 getTileMaxBytes — NCE ops through the weights-less
+    // walk, the rest through the SW walk
+    let get_tile_max_bytes = |tile_ops: &[OpId]| -> i64 {
+        tile_ops
+            .iter()
+            .map(|&op| {
+                if is_nce_op(&ctx.op(op).name) {
+                    calc_nce_op_bytes_without_weights(op)
+                } else {
+                    calc_sw_op_bytes(op)
+                }
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    // :643-650 findParentBypassViewAndCopyOps — the isPureViewOp
+    // family is the VPU ViewLikeOpInterface attach list (the
+    // substrate's is_viewlike_op)
+    let find_parent_bypass_view_and_copy_ops = |mut operand: ValueId| -> Option<OpId> {
+        let mut parent = ctx.defining_op(operand);
+        while let Some(op) = parent {
+            if is_viewlike_op(&ctx.op(op).name) || ctx.op(op).name == OpName::new("VPU", "Copy") {
+                operand = ctx.op(op).operands[0];
+                parent = ctx.defining_op(operand);
+            } else {
+                break;
+            }
+        }
+        parent
+    };
+
+    // :652-667 — the shared-weights walk over the FIRST tile (the
+    // DenseMap begin = the lowest tile index)
+    if let Some(first_tile) = vf_tiles.values().next() {
+        for &op in first_tile {
+            if !is_nce_op(&ctx.op(op).name) {
+                continue;
+            }
+            let Some(weights) = get_weights_operand(ctx, op) else {
+                continue;
+            };
+            // Exclude weights produced in the same VF region from
+            // sharedWeightsBytes — such weights are VF-local and are
+            // accounted through the per-tile SW/NCE memory
+            if let Some(parent) = find_parent_bypass_view_and_copy_ops(weights) {
+                if let Some(parent_idx) = ctx
+                    .get_attr(parent, VF_LOOP_INDEX_ATTR)
+                    .and_then(|v| v.as_int())
+                {
+                    if parent_idx == vf_idx {
+                        continue;
+                    }
+                }
+            }
+            shared_weights_bytes += ctx.value_type(weights).total_alloc_size() as i64;
+        }
+    }
+
+    // :669-679 — the per-tile maxima
+    for tile_ops in vf_tiles.values() {
+        let sw: Vec<OpId> = tile_ops
+            .iter()
+            .copied()
+            .filter(|&o| is_sw_op(&ctx.op(o).name))
+            .collect();
+        max_sw_op_bytes = max_sw_op_bytes.max(get_tile_max_bytes(&sw));
+        let nce: Vec<OpId> = tile_ops
+            .iter()
+            .copied()
+            .filter(|&o| is_nce_op(&ctx.op(o).name))
+            .collect();
+        max_nce_op_bytes = max_nce_op_bytes.max(get_tile_max_bytes(&nce));
+    }
+
+    let peak_use_bytes =
+        concat_output_bytes + shared_weights_bytes + max_nce_op_bytes + max_sw_op_bytes;
+    peak_use_bytes <= cmx_size
+}
+
 /// :702-737 `inputsHaveNotOnlyCopiesUsers` — TRUE = complex (decline).
 /// The `insertNCEOps` flagging (:716) is recorded per part; a FIRING
 /// flag is the loud un-translated boundary on this graph (the
@@ -349,12 +596,14 @@ fn is_supported_and_beneficial_to_insert_nce_op(ctx: &IrContext, part: &InputCon
     true
 }
 
-/// :739-745 `areAnyInputsInPlace` — in-place NCEEltwise producers.
+/// :983-993 `areAnyInputsInPlace` — in-place NCEEltwise producers
+/// (`getIsInplace` — the `is_inplace` property,
+/// vertical_fusion_utils.hpp:16).
 fn are_any_inputs_in_place(ctx: &IrContext, p: &InputConcatPattern) -> bool {
     for part in &p.parts {
         let Some(nce) = part.nce_op else { continue };
         if ctx.op(nce).name == OpName::new("VPU", "NCE.Eltwise") {
-            if let Some(Attribute::Bool(true)) = ctx.get_attr(nce, "isInplace") {
+            if let Some(Attribute::Bool(true)) = ctx.get_attr(nce, IS_INPLACE_ATTR) {
                 return true;
             }
         }
@@ -380,19 +629,31 @@ fn input_pattern_can_be_cmxed(
     ctx: &IrContext,
     p: &mut InputConcatPattern,
     cmx_size: i64,
+    vf_analysis: &VfLoopAnalysis,
 ) -> Result<bool, String> {
     // areDistributionTypesConsistent / isMemConsistentPerCluster:
     // no multi-cluster parts at 1 tile — both true (the VF arm below
     // is the honest attr check)
+    // :1028-1046 — the VF-loop CMX fit check (an additional gate: the
+    // regular checks below still run on pass)
     if are_all_inputs_from_same_vf_loop(ctx, p) {
-        // :1029-1046 — the VF tile map walk; no VF attrs exist on this
-        // graph (the mile-25 VF-family identity), so this arm is
-        // unreachable; a future VF-carrying graph errors loudly
-        return Err(format!(
-            "{PASS}: the VF-loop CMX fit check fired — no op on the \
-             pinned graph carries the VF-loop attrs; the vfParentsFitInCMX \
-             walk is the recorded boundary"
-        ));
+        let vf_idx = ctx
+            .get_attr(
+                p.parts[0].nce_op.expect("the front part is an NCE op"),
+                VF_LOOP_INDEX_ATTR,
+            )
+            .and_then(|v| v.as_int())
+            .expect("the front part carries the VF-loop index");
+        // :1030-1035 — the loop's tile map is absent: "VF tile
+        // includes non-nce op; skipping verifying memory check due to
+        // complexity of analysis"
+        let Some(vf_tiles) = vf_analysis.get_tiles_for_vf_loop(vf_idx) else {
+            return Ok(false);
+        };
+        // :1037-1044 — the fit gate
+        if !vf_parents_fit_in_cmx(ctx, p, cmx_size, vf_tiles) {
+            return Ok(false);
+        }
     }
     if !concat_fits_in_cmx(ctx, p, cmx_size) {
         return Ok(false);
@@ -748,6 +1009,9 @@ impl Pass for CMXConcatPass {
     }
     fn run(&mut self, ctx: &mut IrContext, _pc: &PassContext) -> Result<(), PassError> {
         for body in func_bodies(ctx) {
+            // :54-91 — the VFLoopAnalysis is built once per func (the
+            // C++ getAnalysis; it is NOT updated as the pass rewrites)
+            let vf_analysis = VfLoopAnalysis::new(ctx, body);
             let roots: Vec<OpId> = ctx
                 .walk_block(body)
                 .into_iter()
@@ -784,12 +1048,16 @@ impl Pass for CMXConcatPass {
                 let Some(mut input_pattern) = get_input_pattern(ctx, concat) else {
                     continue;
                 };
-                if !input_pattern_can_be_cmxed(ctx, &mut input_pattern, TOTAL_CMX_SIZE).map_err(
-                    |e| PassError {
-                        pass: PASS,
-                        message: e,
-                    },
-                )? {
+                if !input_pattern_can_be_cmxed(
+                    ctx,
+                    &mut input_pattern,
+                    TOTAL_CMX_SIZE,
+                    &vf_analysis,
+                )
+                .map_err(|e| PassError {
+                    pass: PASS,
+                    message: e,
+                })? {
                     continue;
                 }
                 // :1658-1685 — the output pattern + compatibility
@@ -1010,5 +1278,317 @@ mod tests {
         assert_eq!(ctx.value_type(concat_result).mem_kind, MemoryKind::CMX_NN);
         // the consumer reads the concat result directly (the copy bypassed)
         assert_eq!(ctx.op(consumer).operands[0], concat_result);
+    }
+
+    /// THE VF FIRING FORM (the LFM prefill's windowed pool band): the
+    /// windowed NCE.AveragePool clones carry the VF-loop attrs; the
+    /// Concat reads them through Copy(CMX->DDR) parts. The VF fit
+    /// check passes (the windowed footprint is far under CMX), the
+    /// regular checks pass, and the input-only arm fires.
+    #[test]
+    fn vf_fit_arm_passes_then_input_only_fires() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (body, concat, pc) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            let ret = b.create(OpName::new("func", "return"), vec![], vec![], body);
+            let src = b.create(
+                OpName::new("VPU", "fake_src"),
+                vec![],
+                vec![ty(vec![1, 16, 16, 8], MemoryKind::CMX_NN)],
+                body,
+            );
+            let src_v = b.ctx().op(src).results[0];
+            let mut inputs = vec![];
+            for tile in [0i64, 1i64] {
+                let pool = b.create(
+                    OpName::new("VPU", "NCE.AveragePool"),
+                    vec![src_v],
+                    vec![ty(vec![1, 16, 16, 8], MemoryKind::CMX_NN)],
+                    body,
+                );
+                b.ctx().set_attr(
+                    pool,
+                    "vf_loop_index",
+                    Attribute::Int {
+                        value: 5,
+                        width: 64,
+                    },
+                );
+                b.ctx().set_attr(
+                    pool,
+                    "vf_loop_tile_index",
+                    Attribute::Int {
+                        value: tile,
+                        width: 64,
+                    },
+                );
+                let pool_v = b.ctx().op(pool).results[0];
+                let cpy = b.create(
+                    OpName::new("VPU", "Copy"),
+                    vec![pool_v],
+                    vec![ty(vec![1, 16, 16, 8], MemoryKind::DDR)],
+                    body,
+                );
+                inputs.push(b.ctx().op(cpy).results[0]);
+            }
+            let concat = b.create(
+                OpName::new("VPU", "Concat"),
+                inputs,
+                vec![ty(vec![2, 16, 16, 8], MemoryKind::DDR)],
+                body,
+            );
+            b.ctx().set_attr(
+                concat,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0, 1, 0, 0, 0]),
+            );
+            let concat_v = b.ctx().op(concat).results[0];
+            let pc = b.create(
+                OpName::new("VPU", "PermuteCast"),
+                vec![concat_v],
+                vec![ty(vec![2, 16, 16, 8], MemoryKind::DDR)],
+                body,
+            );
+            let pc_v = b.ctx().op(pc).results[0];
+            b.ctx().op_mut(ret).operands = vec![pc_v];
+            b.ctx().values[pc_v.0 as usize]
+                .uses
+                .push(crate::vpux::ir::Use {
+                    op: ret,
+                    operand: 0,
+                });
+            (body, concat, pc)
+        };
+
+        let mut pass = CMXConcatPass;
+        let pctx = PassContext::default();
+        pass.run(&mut ctx, &pctx).expect("the pass runs");
+
+        // the fit check passed and the input-only arm fired: the
+        // concat is CMX-typed, ONE Copy(CMX->DDR) inserted after it,
+        // the PermuteCast reads the inserted copy
+        let concat_result = ctx.op(concat).results[0];
+        assert_eq!(
+            ctx.value_type(concat_result).mem_kind,
+            MemoryKind::CMX_NN,
+            "the VF-windowed concat is retyped CMX (the fit check passed)"
+        );
+        let pc_operand = ctx.op(pc).operands[0];
+        assert_eq!(
+            ctx.value_type(pc_operand).mem_kind,
+            MemoryKind::DDR,
+            "the viewlike user reads the inserted DDR copy"
+        );
+        let copies = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).block.is_some() && ctx.op(o).name == OpName::new("VPU", "Copy"))
+            .count();
+        // 2 dead input copies + 1 inserted output copy = 3
+        assert_eq!(copies, 3, "the input copies stay (dead), one inserted");
+    }
+
+    /// The VF fit check DECLINES when a tile of the same loop carries
+    /// an SW op whose footprint pushes the peak over CMX — the concat
+    /// stays DDR even though concatFitsInCMX alone would pass (the
+    /// regular checks never run).
+    #[test]
+    fn vf_fit_declines_oversized_tile_op() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (body, concat) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            let ret = b.create(OpName::new("func", "return"), vec![], vec![], body);
+            let src = b.create(
+                OpName::new("VPU", "fake_src"),
+                vec![],
+                vec![ty(vec![1, 16, 16, 8], MemoryKind::CMX_NN)],
+                body,
+            );
+            let src_v = b.ctx().op(src).results[0];
+            let mut inputs = vec![];
+            for tile in [0i64, 1i64] {
+                let pool = b.create(
+                    OpName::new("VPU", "NCE.AveragePool"),
+                    vec![src_v],
+                    vec![ty(vec![1, 16, 16, 8], MemoryKind::CMX_NN)],
+                    body,
+                );
+                b.ctx().set_attr(
+                    pool,
+                    "vf_loop_index",
+                    Attribute::Int {
+                        value: 5,
+                        width: 64,
+                    },
+                );
+                b.ctx().set_attr(
+                    pool,
+                    "vf_loop_tile_index",
+                    Attribute::Int {
+                        value: tile,
+                        width: 64,
+                    },
+                );
+                let pool_v = b.ctx().op(pool).results[0];
+                let cpy = b.create(
+                    OpName::new("VPU", "Copy"),
+                    vec![pool_v],
+                    vec![ty(vec![1, 16, 16, 8], MemoryKind::DDR)],
+                    body,
+                );
+                inputs.push(b.ctx().op(cpy).results[0]);
+            }
+            // a tile-2 SoftMax in the SAME loop, not feeding the
+            // concat: its operand+result footprint (2 x 33 MB) is the
+            // per-tile SW maximum, far over the 1,471,472-B CMX
+            let big = b.create(
+                OpName::new("VPU", "fake_big"),
+                vec![],
+                vec![ty(vec![1, 64, 512, 512], MemoryKind::DDR)],
+                body,
+            );
+            let big_v = b.ctx().op(big).results[0];
+            let softmax = b.create(
+                OpName::new("VPU", "SoftMax"),
+                vec![big_v],
+                vec![ty(vec![1, 64, 512, 512], MemoryKind::DDR)],
+                body,
+            );
+            b.ctx().set_attr(
+                softmax,
+                "vf_loop_index",
+                Attribute::Int {
+                    value: 5,
+                    width: 64,
+                },
+            );
+            b.ctx().set_attr(
+                softmax,
+                "vf_loop_tile_index",
+                Attribute::Int {
+                    value: 2,
+                    width: 64,
+                },
+            );
+            let concat = b.create(
+                OpName::new("VPU", "Concat"),
+                inputs,
+                vec![ty(vec![2, 16, 16, 8], MemoryKind::DDR)],
+                body,
+            );
+            b.ctx().set_attr(
+                concat,
+                "static_offsets",
+                Attribute::IntArray(vec![0, 0, 0, 0, 1, 0, 0, 0]),
+            );
+            let concat_v = b.ctx().op(concat).results[0];
+            let pc = b.create(
+                OpName::new("VPU", "PermuteCast"),
+                vec![concat_v],
+                vec![ty(vec![2, 16, 16, 8], MemoryKind::DDR)],
+                body,
+            );
+            let pc_v = b.ctx().op(pc).results[0];
+            b.ctx().op_mut(ret).operands = vec![pc_v];
+            b.ctx().values[pc_v.0 as usize]
+                .uses
+                .push(crate::vpux::ir::Use {
+                    op: ret,
+                    operand: 0,
+                });
+            (body, concat)
+        };
+
+        let mut pass = CMXConcatPass;
+        let pctx = PassContext::default();
+        pass.run(&mut ctx, &pctx).expect("the pass runs");
+
+        let concat_result = ctx.op(concat).results[0];
+        assert_eq!(
+            ctx.value_type(concat_result).mem_kind,
+            MemoryKind::DDR,
+            "the VF fit check declines: the concat stays DDR"
+        );
+        let copies = ctx
+            .walk_block(body)
+            .into_iter()
+            .filter(|&o| ctx.op(o).block.is_some() && ctx.op(o).name == OpName::new("VPU", "Copy"))
+            .count();
+        // only the 2 live input copies — no output copy inserted
+        assert_eq!(copies, 2, "no Copy is inserted on the decline");
+    }
+
+    /// `areAnyInputsInPlace` — an `is_inplace` NCEEltwise producer
+    /// declines the concat (the attr spelling's own pin:
+    /// vertical_fusion_utils.hpp:16).
+    #[test]
+    fn in_place_eltwise_input_declines() {
+        let mut ctx = IrContext::default();
+        let mb = ctx.module_block();
+        let (body, concat) = {
+            let mut b = OpBuilder::new(&mut ctx);
+            let (_f, body) = b.create_with_body(OpName::new("func", "func"), vec![], vec![], mb);
+            let ret = b.create(OpName::new("func", "return"), vec![], vec![], body);
+            let src = b.create(
+                OpName::new("VPU", "fake_src"),
+                vec![],
+                vec![ty(vec![1, 8, 1, 1], MemoryKind::CMX_NN)],
+                body,
+            );
+            let src_v = b.ctx().op(src).results[0];
+            let elt = b.create(
+                OpName::new("VPU", "NCE.Eltwise"),
+                vec![src_v, src_v],
+                vec![ty(vec![1, 2048, 1, 1], MemoryKind::CMX_NN)],
+                body,
+            );
+            b.ctx().set_attr(elt, "is_inplace", Attribute::Bool(true));
+            let elt_v = b.ctx().op(elt).results[0];
+            let cpy = b.create(
+                OpName::new("VPU", "Copy"),
+                vec![elt_v],
+                vec![ty(vec![1, 2048, 1, 1], MemoryKind::DDR)],
+                body,
+            );
+            let cpy_v = b.ctx().op(cpy).results[0];
+            let concat = b.create(
+                OpName::new("VPU", "Concat"),
+                vec![cpy_v],
+                vec![ty(vec![1, 2048, 1, 1], MemoryKind::DDR)],
+                body,
+            );
+            let concat_v = b.ctx().op(concat).results[0];
+            let pc = b.create(
+                OpName::new("VPU", "PermuteCast"),
+                vec![concat_v],
+                vec![ty(vec![1, 2048, 1, 1], MemoryKind::DDR)],
+                body,
+            );
+            let pc_v = b.ctx().op(pc).results[0];
+            b.ctx().op_mut(ret).operands = vec![pc_v];
+            b.ctx().values[pc_v.0 as usize]
+                .uses
+                .push(crate::vpux::ir::Use {
+                    op: ret,
+                    operand: 0,
+                });
+            (body, concat)
+        };
+        let _ = body;
+
+        let mut pass = CMXConcatPass;
+        let pctx = PassContext::default();
+        pass.run(&mut ctx, &pctx).expect("the pass runs");
+
+        let concat_result = ctx.op(concat).results[0];
+        assert_eq!(
+            ctx.value_type(concat_result).mem_kind,
+            MemoryKind::DDR,
+            "the in-place Eltwise input declines the CMX move"
+        );
     }
 }
