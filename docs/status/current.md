@@ -1,3 +1,86 @@
+## 2027-01-02b — the RMS-STATISTIC BRACKET (#1, wave 3, the hunt's
+## next-decision item 1): THE STATISTIC EXONERATED — THE SHARED DEFECT
+## DECODED: the embedding dequant subtracts the CONSTANT 128 (the u8
+## midpoint, the symmetric default) instead of the per-token
+## asymmetric zero-point — `c_t = (zp_t−128)·scale_t` EXACTLY at every
+## token, and the RMSNorm chain FAITHFULLY normalizes the offset-
+## corrupted row. The hunt's locus moves upstream of the norm band.
+
+The two-variant probe (the r26 bandx pattern): `--rmsn` fusion-neutral
+(the chain boundary — emb/normout/normgated at layers 0+1; the fused
+RMS lowering preserved, `[+45 IE.RMS]` in the walk census) and
+`--rmsx` the de-fusion + statistic bracket (the chain internals;
+`[+43 IE.RMS]` — layers 0+1 de-fused exactly as designed). CPU parity
+BIT-EXACT on all three stagings (zs, zs-c2, SEEDED — the 16+16
+deposition form); rmsn NPU continuity BIT-IDENTICAL to the recorded
+dumps (every fingerprint reproduces) — the probe measured THE REAL
+DEFECT.
+
+**THE DECODE (ref-rmsx-zs, identical in every arm):** the blob's
+embedding row for token t = the truth's row + `c_t·ones` (slope
+0.9998-1.0002, residual ≤ 3.1e-5) with `c_t = (zp_t−128)·scale_t` at
+exact integer × scale — token 1 (zp 77): −51·0.000808; 768 (zp 112):
+−16·0.000716; 803 (zp 114): −14·0.000674; 3771 (zp 129): +1·0.000416;
+the r26 "clean" tokens 810/3771 are simply zp 127/129 (dz ±1).
+**32,768/32,768 emb elements within ONE f16 ulp of `(u8−128)·scale`,
+0/32,768 matching the correct `(u8−zp_t)·scale`**; the exact-zero
+signature ≡ the u8==128 channel set (100% agreement, every row); org
+≡ ref BIT-IDENTICAL at the embedding. The per-token "attenuation
+continuum" is the offset's rms inflation seen through projection
+(corr stays 1.000; the sign agreement drops to 0.434 at token 1); the
+"orthogonal garbage" is the offset's constant vector (⊥ the centered
+true pattern) riding through the faithful norm; the "content-gated"
+trigger is zp-gated (`|zp_t−128|·scale_t` — a property of the token's
+quantization constants, explaining position/mask/state-independence,
+bit-determinism, and the cross-carrier bit-identity in full).
+
+**THE STATISTIC EXONERATED:** the ReduceMean/Sqrt/Divide/multiplies
+are faithful to their own input (blob mean 0.00171280 vs faithful
+0.00171304 at the collapsed row; the full-chain reconstruction
+`normout = emb·div·gamma` closes at resid 5e-4) — the "statistic
+overestimate" is `mean((x+c)²) = mean(x²)+c²`, the offset's energy.
+The de-fusion experiment (rmsx-ref): the explicit chain carries the
+SAME defect (L0-K 0.20/0.59 ≈ the fused 0.20/0.60) — fusion-invariant;
+NOT the RMS kernel. The mask-gate exonerated (normgated ≡ normout on
+the ref). **THE COMPOUNDING IS INHERITANCE ONLY:** the layer-1
+faithful-norm closes at corr 1.0000 both carriers, all stagings —
+the norm machinery never fires anew.
+
+**THE ORG's ×2 NARROWED TO THE MASK-GATE MULTIPLY (id=94):** org ≡
+ref BIT-IDENTICAL at emb.0 and normout.0; normgated.0 = EXACTLY
+2.000000 × (32,768/32,768, resid 0.000000) — superseding r26's
+"at or before the norm-band output staging" (item 2's free evidence).
+
+**THE ORG-rmsx ARM BLOCKED FAIL-CLOSED** at the recorded
+`convert-reduce-to-pooling` ReduceMeanRewriter gap (member 93 —
+reachable exactly when a norm escapes the RMS fusion; the reference
+compiler accepts the de-fused IR). No blob emitted; the finding: the
+org's pass-coverage gap is now REACHABLE by graph shape.
+
+**NEXT (the fix round's mandate seed, design-review-first):** trace
+the zp const (id=49, [65536,1] u8) through the DynamicDequantize fold
+(IE member 15: [−103 IE.Multiply, +103 IE.DynamicDequantize, −11
+IE.Subtract]) to the backend eltwise/shave lowering — where 128
+substitutes for zp_t. THE FALSIFIABLE PREDICTIONS: (1) the decode
+immunity is UNRESOLVED at the per-position level — token 1 (dz −51)
+WAS in the r15/r26 decode prompts, and the recorded verdicts were
+stream-level (argmax-stable); a per-position K-corr on the decode
+blob settles whether the substitution is graph-independent; (2) the
+substitution is specific to the per-TOKEN zp shape (the per-CHANNEL
+conv weights dequant faithfully — r26's const-diff). Plus item 2's
+round (the ×2 at the gate multiply) and the ReduceMeanRewriter debt.
+
+GATES: fmt clean (both scopes); clippy clean in the exact CI form
+(the 105-entry frozen allowlist; the tools arm's 6 path-dep warnings
+non-fatal per ci.yml); the full `cargo test --release` battery + the
+r26 gate tree re-verified this session (below). No compiler source
+touched — the corpus blob gates prove the binary unchanged; the
+frozen oracles re-verified untouched (xml `af33fcfd…` / bin
+`63f14cda…`). Evidence:
+`~/.cache/zeolite/refdump/lfm/r27-rms-evidence.md` + the `r27-rms/`
+dumps (9 NPU runs, 6 CPU validations, `rms-analysis.json`). Full
+record: zeolite#1 (this round's roll-up).
+
 ## 2027-01-02a — the SHARED CONV-PATH DEFECT HUNT, THE OPENING (#1,
 ## the compile arc's next-decision items 1+2): THE CONV BAND EXONERATED
 ## — the defect enters at the MASK-GATED NORM OUTPUT (the RMSNorm-chain
