@@ -1,3 +1,77 @@
+## 2027-01-02d — THE LFM FIX ROUND (#1, the owner's green-light, both
+## fixes dispatched): FIX 2 (THE ORG's ×2) LANDED AND VERIFIED END-TO-END
+## — commit `9d5cc41`: the ELTWISE emission's `ppe_fp_scale` now carries
+## buildPPETask's fpScaleData (the PPEIntAttr's quantScale[0]) instead of
+## the hardcoded 1.0f — the LFM's 11 gate-multiply permute-eltwises carry
+## the halved permute scale 0.5 (retrievePermuteQuantizePPEAttribute,
+## ppe_factory.cpp:307-313) that the org's own IR already held; the
+## emission dropped it, doubling every normgated element. FIX 1 (THE
+## SHARED zp→128 SUBSTITUTION) STOPPED AT THE MANDATE'S OWN GATE — the
+## reference compiler shares the defect (measured, both carriers, both
+## graphs), so no translation correction exists: the decision is an
+## owner-level fork call.
+
+**THE GATE CLASSIFICATION** (recorded before any edit): reference-derived
+FROZEN (the corpus byte gates, the qwen wall's vcl golden, the decode
+oracle 1cc0c07a…, the ds census walls); NO org-produced goldens exist —
+the org's product is byte-equivalence to the reference BY DEFINITION.
+THE RE-BASELINE POLICY: a faithful translation keeps every frozen gate
+green (the gates validate faithfulness — fix 2's path); a deliberate
+divergence has no layer-2 path (the 1:1 founding contract) — the
+mandate's STOP condition.
+
+**FIX 2** (`9d5cc41`, `-s`, through .githooks; the one-line fix +
+two corrected doc-comments; every change cites the C++):
+`spec.fp_scale.unwrap_or(1.0f32).to_bits()` at the ELTWISE arm —
+mirroring the org's own AVEPOOL arm (workload_dpu_gen.rs:1109); the
+citations: configureFpPPE's ELTWISE/AVEPOOL arm
+(expand_dpu_config_invariant_ppe.cpp:88-91: `scaleStatic =
+ppeTask.fpScaleData`), the PPETask default (hpp:24), evalPPETasks'
+quantScale overwrite (:438-441), the halved permute scale
+(ppe_factory.cpp:307-313). THE VERIFICATION, every criterion:
+**normgated ×1.000000 vs the reference** (alpha 1.000000, max resid
+0.000000, both stagings, layers 0+1 — the ×2 GONE bit-identical);
+**gate.final.0 stays 1.0**; **the register census: ELTWISE 0.5f ×11 +
+1.0f ×70 — the exact reference distribution** (pre-fix: 81 × 1.0f);
+**the corpus byte gates 7/3 + the wave gates 5/2/4/7/4 green**; **the
+qwen full-blob wall byte-IDENTICAL** (846 s); **the decode-recompile
+convention byte-IDENTICAL** (the fixed compiler's decode blob sha =
+1cc0c07ad824f40c… = the frozen oracle); **the full battery 1,623/0/17**
+(the exact standing census); fmt + clippy clean in the exact CI form;
+the ds walls re-run at the close.
+
+**FIX 1 — THE STOP** (fail-closed, never forced): the reference's
+blob computes (u8−128)·scale (the r27/r28 measured base, both carriers,
+prefill + decode; the zp const in NEITHER blob); the weight-path
+dequants bake (u8−zp)·scale at compile time (the conv's NCE weight
+table carries f16 values, the r26 map), the Gather-path (the embedding,
+134-MB u8) runs on the NPU where BOTH compilers drop the zp — the NPU
+applies the symmetric-u8 default. The mandate's premise ("as the
+reference does") fails against the measurement; the success criteria
+are mutually contradictory ("(u8−zp_t)·scale within one ulp" + "org ≡
+ref stays bit-identical"); the qwen graph carries the identical class
+([151936,1536] u8 + [151936,1] zp → Gather) so a divergence breaks the
+frozen qwen wall with no re-baseline path. **THE OWNER'S DECISION**
+(a/b/c): (a) marshal the zp into the Gather-path dequant (org-only
+fork; the qwen golden re-based; byte-equivalence abandoned as the
+campaign goal), (b) bake the dequant at compile time (a 268-MB blob
+cost), (c) upstream to Intel and re-converge. The dossier:
+`~/.cache/zeolite/refdump/lfm/r29-fix-evidence.md` §2.
+
+**THE CAMPAIGN STATE**: the org's ×2 CLOSED (the second defect fixed,
+all gates green); the shared zp→128 defect OPEN at the owner's fork
+gate (the complete evidence chain stands); the queued debts unchanged
+(the ReduceMeanRewriter gap member 93; the arg-table name-association).
+
+**GATES**: the full standing census green — `cargo test --release`
+1,623/0/17 (77/77), vpux_gate_check 7/3, the wave gates 5/2/4/7/4, the
+qwen wall IDENTICAL (846 s), the decode convention IDENTICAL
+(1cc0c07a…), the ds IE-exit + shave-exit walls re-run, fmt/clippy both
+arms clean. Zero probe scripts in the compiler path; the frozen oracles
+untouched. Evidence: `r29-fix/` (the fixed blob + the NPU runs +
+`fix-verify.json` + the decode-recompile at the oracle sha) +
+`r29-fix-evidence.md`. Full record: zeolite#1 (the roll-up).
+
 ## 2027-01-02c — THE WAVE-4 ARMS (#1, the r27 close's next-decision
 ## items 1a/1b/2): THE DECODE IMMUNITY REFUTED (the zp substitution is
 ## GRAPH-INDEPENDENT — the frozen decode blob computes (u8−128)·scale,
