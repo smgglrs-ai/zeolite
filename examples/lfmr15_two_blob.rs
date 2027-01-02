@@ -24,7 +24,9 @@
 //!   cargo run --release --example lfmr15-two_blob -- \
 //!       --prefill <pf.blob> --decode <dec.blob> \
 //!       --prompt <tokens-file> [--n-decode 24] [--parity] \
-//!       [--interleave <tokens-file2>] [--context-limit] [--dump <dir>]
+//!       [--interleave <tokens-file2>] [--context-limit] [--dump <dir>] \
+//!       [--pf-mask <mask-file>] [--dump-state <dir>] \
+//!       [--seed-state <dir> --chunk-base <N>]
 //!
 //! Output (stdout): JSON per phase — the greedy stream, per-step
 //! argmax/top-5, the parity verdict, the interleave verdict, the
@@ -536,6 +538,28 @@ impl TwoBlob {
         }
     }
 
+    /// Seed the prefill graph's state inputs from a dump directory (the
+    /// seeded-state protocol): past_k{n}.f32 / past_v{n}.f32 in the
+    /// rolled past layout and conv{n}.f32 verbatim overwrite the state
+    /// buffers the zero reset just cleared.
+    fn seed_state_from(&mut self, dir: &str) -> Result<(), String> {
+        for n in 0..6 {
+            let (past_k, past_v) = self.pf_past[n];
+            let bytes = std::fs::read(format!("{dir}/past_k{n}.f32"))
+                .map_err(|e| format!("read '{dir}/past_k{n}.f32': {e}"))?;
+            self.pf.copy_in(past_k, &bytes);
+            let bytes = std::fs::read(format!("{dir}/past_v{n}.f32"))
+                .map_err(|e| format!("read '{dir}/past_v{n}.f32': {e}"))?;
+            self.pf.copy_in(past_v, &bytes);
+        }
+        for n in 0..10 {
+            let bytes = std::fs::read(format!("{dir}/conv{n}.f32"))
+                .map_err(|e| format!("read '{dir}/conv{n}.f32': {e}"))?;
+            self.pf.copy_in(self.pf_conv_past[n], &bytes);
+        }
+        Ok(())
+    }
+
     /// One FULL prefill chunk (16 real tokens) at base position
     /// `base`: rolls the present into the prefill graph's OWN past
     /// buffers for the next chunk — the window slides by the CHUNK
@@ -848,6 +872,9 @@ fn main() {
     let dump_dir = opt(&mut args, "--dump");
     let pf_mask_path = opt(&mut args, "--pf-mask");
     let dump_state = opt(&mut args, "--dump-state");
+    let seed_state = opt(&mut args, "--seed-state");
+    let chunk_base: Option<usize> =
+        opt(&mut args, "--chunk-base").map(|v| v.parse().expect("--chunk-base"));
     let flags = (parity, context_limit);
 
     // open the device + both graphs (the tempura npu.rs pattern)
@@ -878,6 +905,38 @@ fn main() {
     );
 
     let prompt = prompt_path.map(|p| read_tokens_file(&p).unwrap());
+
+    if let Some(base) = chunk_base {
+        // the seeded-state protocol: ONE prefill chunk at absolute
+        // positions base..base+n over --prompt's tokens, no decode
+        // steps. --seed-state overwrites the state buffers the zero
+        // reset just cleared; --pf-mask stages the seeded geometry's
+        // window mask (the two-band form a right-anchored mask cannot
+        // express when the past deposition and the chunk's real rows
+        // are not window-adjacent).
+        let tokens = prompt.as_ref().expect("--chunk-base needs --prompt");
+        tb.reset_state();
+        if let Some(dir) = &seed_state {
+            tb.seed_state_from(dir).expect("seed the prefill state");
+            println!("# state seeded from {dir}");
+        }
+        let row = tb.prefill_chunk(tokens, base).expect("prefill chunk");
+        let top = top_k(&row, 5);
+        println!(
+            "# chunk logits ({} tokens, base {base}) top5 {:?}",
+            tokens.len(),
+            top.iter()
+                .map(|(t, p)| format!("{t}:{p:.4}"))
+                .collect::<Vec<_>>()
+        );
+        if let Some(dir) = &dump_dir {
+            std::fs::create_dir_all(dir).unwrap();
+            let bytes: Vec<u8> = row.iter().flat_map(|f| f.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/row0.f32"), bytes).unwrap();
+            println!("# dumped row0 to {dir}");
+        }
+        return;
+    }
 
     if let Some(tokens) = &prompt {
         // phase A: the greedy stream
