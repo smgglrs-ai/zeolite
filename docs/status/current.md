@@ -1,3 +1,81 @@
+## 2027-01-02c — THE WAVE-4 ARMS (#1, the r27 close's next-decision
+## items 1a/1b/2): THE DECODE IMMUNITY REFUTED (the zp substitution is
+## GRAPH-INDEPENDENT — the frozen decode blob computes (u8−128)·scale,
+## token 1's first-step K at corr 0.2031, the same fingerprint), THE
+## zp-SCOPE NAMED (the GATHER-CONSUMED dequant — 103 DynamicDequantizes
+## all ride the NCE weight path faithfully except exactly ONE feeding a
+## Gather), and THE ORG's ×2 NAMED AT THE REGISTER LEVEL (the hardcoded
+## `ppe_fp_scale = 1.0f` vs the reference's 0.5f on the 11 gate-multiply
+## ELTWISE tasks — ACTIVATIONS_SCALE_FACTOR retired: nothing reads it).
+
+**ARM 1 (the decode per-position test)**: `lfmr28_decode_probe.rs`
+(the decode-step runner, the frozen decode blob 1cc0c07a… read-only) +
+`lfmr28-dec-{patch,cpu,diff}.py` (the decode-export exposure — the
+.bin is the SHARED frozen oracle, byte-verified untouched). Position 0
+is causally pure (cross-validated: the fresh CPU truths' row 0
+BIT-IDENTICAL to the recorded truth-zs on all 6 K layers). THE
+K-SWEEP: `1 (dz −51) → 0.2031` — the same 0.20-class fingerprint as
+the prefill — `768 → 0.7722, 803 → 0.8052, 523 → 0.8483, 941 →
+0.9942, 1311 → 0.9984, 3771 → 0.9999, 810 → 0.9989` (the degradation
+ordered by |dz|). THE DIRECT DEQUANT TEST (both carriers' exposure
+blobs): **2048/2048 within ONE f16 ulp of (u8−128)·scale, 0/2048 the
+correct (u8−zp_t)·scale, org ≡ ref BIT-IDENTICAL**. The r26 "decode
+immunity" was a stream-level (argmax-stable) measurement artifact —
+token 1 was in the r15/r26 decode prompts all along; the
+decode-vs-prefill differential is DEAD as a fault localizer.
+
+**ARM 2 (the zp-scope)**: the member-15 IR dump
+(`ZEOLITE_DSIE_IE_IR_BT=15` → `r28-shape/m15-ie15.ir`) + the consumer
+census: the fold creates 103 IE.DynamicDequantize ops (the embedding's
+[65536,1] U8 zp and the 10 conv depthwise [2048,1,1,1] U8 zp through
+the SAME fold, SAME `.ddq_zp` operand, SAME
+`weights_import_dyn_dequant=unit` stamp); **92 feed AffineReshape +
+10 conv feed Convert→AffineReshape→GroupConvolution (ALL the NCE
+WEIGHT path — zp faithful, the r26 conv-faithfulness) and exactly ONE
+feeds Convert→GATHER (the embedding — the ACTIVATION path —
+substituted)**. The scope is the CONSUMER CLASS, not the zp shape:
+the weights-import dequant applies the zp; a Gather-consumed dequant
+has no weights-import path and the fallback substitutes the u8
+midpoint. Blob byte-census: the zp/scale/u8-table raw bytes exist only
+in the repacked NCE weight-table spans — the Gather-path zp never
+lands anywhere.
+
+**ARM 3 (the org's ×2)**: `lfmr28-gate-{patch,cpu,diff}.py` (7
+fusion-neutral gate-chain exposures, `[+45 IE.RMS]` unchanged, NPU
+continuity BIT-IDENTICAL to the recorded dumps on all four arms).
+**gate.final.0 = 1.0 EXACTLY on BOTH carriers; normout bit-identical
+between the carriers; normgated = EXACTLY 2.000000 × (32,768/32,768,
+resid 0.000000) on the org** — the ×2 is the MULTIPLY's own config.
+THE REGISTER CENSUS (the r26 task-diff over the r26 blob pair): the
+11 gate-multiply ELTWISE tasks ([128,16,16] NHWC) carry
+**`ppe_fp_scale` (VpuDPUInvariantRegisters @176) = 0.5f (ref) vs 1.0f
+(org) — the org's blob has ZERO tasks at 0.5f**; every other scale
+word byte-identical. The org's own source hardcodes 1.0f
+(task_sections.rs:3497, "table-driven never for eltwise" — an
+assertion from the zdec2 ADD-class corpus; the reference drives 0.5f
+on the multiply-eltwise class). **ACTIVATIONS_SCALE_FACTOR=8.0
+RETIRED** (an ov::hint property nothing in the NPU plugin or either
+compiler reads). BONUS: the org's arg table MIS-NAMES the layer-0
+gate-final exposure as layers.1's Add (a result-binding marshalling
+debt).
+
+**THE STRENGTHENED FIX-ROUND MANDATE** (for the owner's review; NOT
+landed): (1) the shared defect's trace = the Gather-consumed
+DynamicDequantize's backend lowering (the weights-import fallback that
+substitutes 128); (2) the org's ×2 = the ppe_fp_scale derivation at
+task_sections.rs:3497 (the reference's table-driven configurePPE path
+is the missing translation); (3) the queued debts: the
+ReduceMeanRewriter gap (member 93) + the arg-table name association.
+
+**GATES**: fmt clean (both scopes); clippy clean in the exact CI form
+(the 105-entry frozen allowlist; the tools arm's path-dep warnings
+non-fatal per ci.yml); the full `cargo test --release` battery + the
+named walls re-verified this session (below). Zero compiler source
+touched; the frozen oracles re-verified untouched. Evidence:
+`~/.cache/zeolite/refdump/lfm/r28-wave4-evidence.md` + the
+`r28-dec/`, `r28-shape/`, `r27-rms/` artifacts (13 NPU runs, 12 CPU
+validations). Full record: zeolite#1 (the arm comments + the roll-up).
+
 ## 2027-01-02b — the RMS-STATISTIC BRACKET (#1, wave 3, the hunt's
 ## next-decision item 1): THE STATISTIC EXONERATED — THE SHARED DEFECT
 ## DECODED: the embedding dequant subtracts the CONSTANT 128 (the u8
