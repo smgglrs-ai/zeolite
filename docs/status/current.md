@@ -1,3 +1,108 @@
+## 2027-01-02a — the SHARED CONV-PATH DEFECT HUNT, THE OPENING (#1,
+## the compile arc's next-decision items 1+2): THE CONV BAND EXONERATED
+## — the defect enters at the MASK-GATED NORM OUTPUT (the RMSNorm-chain
+## row, the in_proj input), with the stage + the tensor + the divergence
+## form landed for BOTH defects: the shared content-conditional
+## attenuation/garbling (per-token alpha 0.126..1.000, bit-identical
+## across both carriers) and the org's bit-exact ×2.000 at the same
+## tensor (squared to ×4 by the faithful gate; ACTIVATIONS_SCALE_FACTOR
+## mishandling the prime suspect).
+
+Five arms, evidence-first, the two carriers (the reference blob
+`711d117f…` + the org's own `fe2bc700…`) as the isolation instrument.
+
+**THE REWRITTEN MECHANISM (the seeded-state two-carrier diff, wave 1):**
+the "left-edge conv defect" is CONTENT-GATED, not boundary-gated — the
+token pair (1,1098) corrupts at corr 0.20/0.60 wherever it sits (with
+zero state OR a real seeded state; position/mask/state-independent,
+bit-deterministic, identical on both compilers), the pair (779,3374)
+computes clean (0.92/1.00), and the reference blob computes a whole
+zero-free 16+16 chunk essentially perfectly (logits 0.9968, all conv
+states ≥0.99, all KV ≥0.957). The zero-block, the seam, and the
+carry-echo hypotheses are all REFUTED by the crossed controls (the
+evidence map `r26-pf-evidence.md`; the probe extensions `--seed-state`/
+`--chunk-base` + `scripts/lfmr26-seedgen.py` + `scripts/lfmr26-two-carrier.py`).
+
+**THE TASK-FORM CENSUS (the C3 test, three blobs, address-masked):**
+decode-vs-prefill conv tasks are the SAME config modulo H (80/82 fields;
+only tensor_size_y 4-vs-19 and te_dim_y 1-vs-16) — the per-task NCE
+config is exonerated. The prefill conv runs FLAT (20 DWCONV [3,1] tasks
+[1,2048,19,1]→[1,2048,17,1], 16 workloads × 64ch; ZERO window tasks) —
+the lowering map's §3 SE-window read was a T=1-dump misread, corrected
+in the map's header. The org-vs-ref conv-band task records are
+byte-identical; the +22/+322 DPU-task delta decomposes exactly into the
+org's +20/+320 identity-copy pairs before every conv + 12 ODU
+NTHW_8→NTHW_16 re-classings (10 ELTWISE against the org's own pinned
+rule) + 4 singleton shifts (`r26-task-form-census.md`;
+`scripts/lfmr26-task-diff.py`).
+
+**THE CONST DIFF (the weights exculpated):** every weight VALUE
+byte-identical across the blobs (the conv band, attention, MLP, lm_head,
+embeddings, machinery consts); the 312,320-B pool delta reconciles
+exactly (20 ref-only 313,088 B − 1 org-only 768 B) and decomposes
+entirely into the NCE weight-table descriptor arrays (CMX address words,
+self-consistent per blob, verified against each blob's own DMA
+deposition) + a descriptor-population delta (19×2,304-entry ref tables
+vs the org's 11 + one 768-B own) (`r26-const-diff.md`;
+`scripts/lfmr26-const-diff.py`).
+
+**THE LANDING MEASUREMENT (the band-exposure probe, wave 2):** three
+(then six, `--bx`) Result nodes added to a COPY of the export expose the
+band's intermediates; the SAME patched IR runs on CPU (the truth) and on
+the NPU (both compilers' blobs). ALL GATES GREEN (CPU parity bit-exact,
+the flat form verified at op-census AND task-record level, NPU
+continuity bit-identical to the recorded dumps — every fingerprint
+reproduces). THE VERDICT: **the conv band is exonerated at EVERY
+stage on BOTH carriers** — CPU-conv(the blob's own Concat) ≡ the blob's
+conv_out at corr 1.0000 every row (the faithfulness check
+self-validated against the export's own weights); the gate's multiply
+is faithful (alpha products match); **the entry tensor is the
+mask-gated norm output** (Multiply_1 id=94 — the in_proj input):
+normgated t0 = 0.85 (alpha 0.126) → B/x 0.14/0.12 → conv_in 0.09 →
+the conv_out rows 1-2 = 0.22/0.43 → the L0-K rows 0-1 = 0.20/0.60
+fingerprint — one collapsed row spread by the kernel-3 window, verified
+at the source. The shared defect's form at the source: a per-TOKEN
+attenuation continuum (`1→0.126, 768→0.840, 803→0.857, 523→0.933,
+1098→0.969, 779→0.964, … 810/3771→1.000` — keyed by token, not
+position), the mid-attenuation rows carrying ~30/2048 exact-zeroed
+mid-magnitude channels + per-channel wildness (a quantization/
+conversion class), the collapsed row amplified orthogonal garbage (rms
+1.34×, sign agreement ≈ chance, no echo). **The org's ×4 = a bit-exact
+×2 at normgated** (every element exactly 2× the reference's — pure
+exponent+1, zero residual, 32,768/32,768) squared by the faithful gate
+(`normgated ×2 → {B ×2, x ×2} → conv_in ×4` → the state ×4); two
+DISTINCT defects at one tensor — the org carries the shared garbling
+bit-identically PLUS the clean ×2 overlay (`r26-bandx-evidence.md`;
+`scripts/lfmr26-bandx-{patch,cpu,diff}.py` +
+`examples/lfmr26_band_probe.rs`; the ×2 supersedes the census's
+write-out-chain verdict — the state write-out faithfully carries a
+value that arrived 4× too big).
+
+**NEXT (the hunt's continuation):** (1) the RMS statistic — the
+wave-3 bracket exposes the RMSNorm internals (ids 59-94; the per-row
+RMS statistic is the only per-row scalar in the path — the prime
+suspect) + the per-layer compounding test (is the same attenuation
+firing at every layer's norm?); (2) the org's ×2 bounded to the
+norm-band output staging (ACTIVATIONS_SCALE_FACTOR=8.0=2³ mishandling
+the prime suspect) — the marshalling-convergence round's precise entry,
+with the shave-params census (182 transposed stride/shape words + 60
+nibble-swapped config words) as the named suspects; (3) the conv band
+needs NO further hunting — the exoneration is bit-proven.
+
+**GATES (the final tree, the r15 probe-only precedent):** vpux_gate_check
+7 passed / 3 perf-ignored (the corpus byte gates); vpux_wave4_ie_check 5;
+vpux_wave4_ffn_gate 2; vpux_wave6_backend_check 4; vpux_wave7_nce_check 7;
+vpux_wave7_vpu_default_hw_check 4; the ds IE-exit census wall 1 passed
+(38.6 s); the qwen full-blob wall IDENTICAL (1 passed, 870.36 s); the ds
+shave-exit wall IDENTICAL (1 passed, 858.37 s); the full cargo
+test --release GREEN — 1,623 passed / 0 failed / 17 ignored (the exact
+standing census); fmt clean; clippy clean in the
+exact CI form (the frozen allowlist). No compiler source touched — the
+instruments are examples/ + scripts/ only; the LFM decode-recompile
+gate is inert by construction (the corpus blob gates prove the compiler
+binary unchanged). Evidence: `~/.cache/zeolite/refdump/lfm/r26-{conv-lowering-map,pf-evidence,
+const-diff,task-form-census,bandx-evidence}.md` + the `r26-*` dumps.
+Full record: zeolite#1 (this round's comment).
 ## 2027-01-01n — the commit-gate round (org practice 22, the owner's
 ## 2027-01-01 tool-gating ruling at `org@e8b7581`): the tracked
 ## `.githooks/pre-commit` mirroring ci.yml's lint set, the debt pass
