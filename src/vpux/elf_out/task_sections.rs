@@ -2790,10 +2790,12 @@ fn emit_dpu_tasks(
         // MILE-47: buildPPETask's fpScaleData (expand_dpu_config_invariant
         // _ppe.cpp:438-441) — the PPE attr's quantScale[0] as f32. The
         // AVEPOOL tasks carry configureAttrForAvgPool's avgFactor ×
-        // staticScale product (the 224-record PPE class); absent on the
-        // conv/eltwise forms (None = the golden's default register
-        // values — conv is table-driven, eltwise's computeQuantScale is
-        // 1.0 non-quantized).
+        // staticScale product (the 224-record PPE class); the ELTWISE
+        // tasks carry the halved permute scale on NCE.Permute->ADD
+        // forms (retrievePermuteQuantizePPEAttribute, ppe_factory.cpp:
+        // 307-313) and the computeQuantScale 1.0 otherwise; absent =
+        // the PPETask default (hpp:24). CONV is table-driven (the
+        // register stays at the golden default).
         let fp_scale = match ctx.get_attr(inner, "ppe_quant_scale") {
             Some(crate::vpux::ir::Attribute::FloatArray(v)) => v.first().copied().map(|f| f as f32),
             _ => None,
@@ -3472,10 +3474,18 @@ fn emit_dpu_tasks(
             // - elop_scale = a=b=1 (configureEltwiseCfg's identity fp
             //   scales for a plain f16 add, :244-260; the golden's
             //   0x00010001);
-            // - ppe_scale_ctrl = 3 + ppe_fp_scale = 1.0f (configureFpPPE's
-            //   ELTWISE class, expand_dpu_config_invariant_ppe.cpp:88-94 —
-            //   the STATIC fp scale override, table-driven never for
-            //   eltwise; the golden's 0x3 / 0x3f800000);
+            // - ppe_scale_ctrl = 3 + ppe_fp_scale = fpScaleData
+            //   (configureFpPPE's ELTWISE/AVEPOOL-only static-scale arm,
+            //   expand_dpu_config_invariant_ppe.cpp:88-91:
+            //   `config.scaleMult.scaleStatic = ppeTask.fpScaleData`;
+            //   fpScaleData defaults to 1.0f
+            //   (expand_dpu_config_invariant_ppe.hpp:24) and is
+            //   overwritten by the PPEIntAttr's quantScale[0] in
+            //   evalPPETasks (:438-441) — the NCE.Permute->ADD eltwise
+            //   carries the halved permute scale
+            //   (retrievePermuteQuantizePPEAttribute, ppe_factory.cpp:
+            //   307-313), the AvgPool the avgFactor product, the plain
+            //   Add the computeQuantScale 1.0; fp_scale None = 1.0f);
             // - the variant's weight words (dpu.cpp:242-249, the ELTWISE
             //   arm of the weight_start reloc): weight_start = operand B
             //   >> 4 (the task's "weights" slot IS the second input),
@@ -3494,7 +3504,7 @@ fn emit_dpu_tasks(
                     (*invp).registers.wt_offset = 0;
                     (*invp).registers.elop_scale = 0x0001_0001;
                     (*invp).registers.ppe_scale_ctrl = 3;
-                    (*invp).registers.ppe_fp_scale = 0x3f80_0000; // 1.0f
+                    (*invp).registers.ppe_fp_scale = spec.fp_scale.unwrap_or(1.0f32).to_bits();
                 }
                 var.registers.weight_size = (spec.c_in * spec.in_h * spec.in_w) as u32;
                 var.registers.weight_num =

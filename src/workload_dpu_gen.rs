@@ -148,8 +148,10 @@ pub struct DpuConvSpec {
     /// into ppe_fp_scale with ppe_scale_ctrl = 3. The AvgPool value is
     /// configureAttrForAvgPool's avgFactor × staticScale product (the
     /// decompression chains: [6,1] → 1/6, [2,1]{static 12.0} → 6.0);
-    /// ELTWISE keeps computeQuantScale's 1.0 on non-quantized types;
-    /// CONV is table-driven (the register stays at the golden default).
+    /// the ELTWISE value is the halved permute scale on NCE.Permute→ADD
+    /// forms (retrievePermuteQuantizePPEAttribute, ppe_factory.cpp:
+    /// 307-313) and the computeQuantScale 1.0 otherwise; CONV is
+    /// table-driven (the register stays at the golden default).
     pub fp_scale: Option<f32>,
 }
 
